@@ -270,6 +270,31 @@ bool IsProtectedServiceView(std::wstring_view name) noexcept {
         L"BEDaisy",
         L"FACEIT",
         L"FACEITService",
+
+        // Wave 53 Part A6 — Hardware Power / Storage / Intel PROSet Wi-Fi Protection
+        L"intelppm",
+        L"cphs",
+        L"stornvme",
+        L"EvtEng",
+        L"RegSrvc",
+        L"ZeroConfigService",
+
+        // Wave 53 Part A6 — Office / Print / File-Share / RDP / VPN / SmartCard / BitLocker Protection
+        L"Spooler",
+        L"PrintNotify",
+        L"LanmanServer",
+        L"LanmanWorkstation",
+        L"TermService",
+        L"UmRdpService",
+        L"SessionEnv",
+        L"RasMan",
+        L"SstpSvc",
+        L"IKEEXT",
+        L"PolicyAgent",
+        L"SCardSvr",
+        L"ScDeviceEnum",
+        L"BDESVC",
+        L"ClickToRunSvc",
     };
 
     for (const auto svc : kExactProtectedServices) {
@@ -279,14 +304,23 @@ bool IsProtectedServiceView(std::wstring_view name) noexcept {
         }
     }
 
-    // Wave 50 + Wave 52: Protect all Bluetooth (Bth*) and Anti-Cheat prefix services
+    // Wave 50 + Wave 52 + Wave 53 A6: Protect Bluetooth (Bth*), Intel Storage (iaStor*),
+    // Intel Display/CUI (igdkmd*/igfxcui*), Intel PROSet Wi-Fi, and Anti-Cheat prefixes
     if (StartsWithIgnoreCase(name, L"bth") ||
+        StartsWithIgnoreCase(name, L"iastor") ||
+        StartsWithIgnoreCase(name, L"igdkmd") ||
+        StartsWithIgnoreCase(name, L"igfxcui") ||
+        StartsWithIgnoreCase(name, L"intel(r) proset") ||
         StartsWithIgnoreCase(name, L"easyanticheat") ||
         StartsWithIgnoreCase(name, L"faceit") ||
         StartsWithIgnoreCase(name, L"battleye") ||
         StartsWithIgnoreCase(name, L"beclient") ||
         (baseName.size() != name.size() &&
          (StartsWithIgnoreCase(baseName, L"bth") ||
+          StartsWithIgnoreCase(baseName, L"iastor") ||
+          StartsWithIgnoreCase(baseName, L"igdkmd") ||
+          StartsWithIgnoreCase(baseName, L"igfxcui") ||
+          StartsWithIgnoreCase(baseName, L"intel(r) proset") ||
           StartsWithIgnoreCase(baseName, L"easyanticheat") ||
           StartsWithIgnoreCase(baseName, L"faceit") ||
           StartsWithIgnoreCase(baseName, L"battleye") ||
@@ -602,6 +636,24 @@ bool IsAllowedNetworkTuningParam(std::wstring_view keyView, std::wstring_view va
         return false;
     }
 
+    // Wave 53 Part A6: Narrow Parameters exemptions for LanmanServer/LanmanWorkstation/stornvme
+    // Root service Start/ImagePath/ServiceDll remain 100% hard-blocked!
+    if (PathEndsWithIgnoreCase(keyView, L"\\Services\\LanmanServer\\Parameters") ||
+        EqualsIgnoreCase(keyView, L"Services\\LanmanServer\\Parameters")) {
+        return EqualsIgnoreCase(valView, L"SMB1") ||
+               EqualsIgnoreCase(valView, L"SizReqBuf");
+    }
+    if (PathEndsWithIgnoreCase(keyView, L"\\Services\\LanmanWorkstation\\Parameters") ||
+        EqualsIgnoreCase(keyView, L"Services\\LanmanWorkstation\\Parameters")) {
+        return EqualsIgnoreCase(valView, L"MaxCmds");
+    }
+    if (PathEndsWithIgnoreCase(keyView, L"\\Services\\stornvme\\Parameters\\Device") ||
+        EqualsIgnoreCase(keyView, L"Services\\stornvme\\Parameters\\Device")) {
+        return EqualsIgnoreCase(valView, L"ForcedUnitAccess") ||
+               EqualsIgnoreCase(valView, L"IoQueueDepth") ||
+               EqualsIgnoreCase(valView, L"IdlePowerMode");
+    }
+
     return false;
 }
 
@@ -653,7 +705,7 @@ bool IsProtectedProcess(const std::wstring& exeName) noexcept {
         return false;
     }
 
-    static constexpr std::array<std::wstring_view, 32> kExactProtectedProcesses = {
+    static constexpr std::array<std::wstring_view, 42> kExactProtectedProcesses = {
         L"csrss",
         L"lsass",
         L"winlogon",
@@ -686,6 +738,17 @@ bool IsProtectedProcess(const std::wstring& exeName) noexcept {
         L"wlanext",
         L"esif_uf",
         L"IntelCpHDCPSvc",
+        // Wave 53 Part A6 — Print / Office / Intel PROSet / Intel CUI / RDP / SmartCard
+        L"spoolsv",
+        L"OfficeClickToRun",
+        L"EvtEng",
+        L"RegSrvc",
+        L"ZeroConfigService",
+        L"igfxCUIService",
+        L"IntelCpHeciSvc",
+        L"cphs",
+        L"rdpclip",
+        L"PrintIsolationHost",
     };
 
     for (const auto proc : kExactProtectedProcesses) {
@@ -916,10 +979,23 @@ bool ValidateTweakDef(const TweakDef& def, std::string& outViolationReason) noex
         for (size_t i = 0; i < def.actions.size(); ++i) {
             const TweakAction& act = def.actions[i];
 
-            if (act.kind == ActionKind::ServiceStartMode ||
-                act.kind == ActionKind::PerUserServiceDisable ||
-                act.kind == ActionKind::ConditionalServiceDisable ||
-                !act.serviceName.empty()) {
+            if (act.kind == ActionKind::ServiceDelayedAutoStart) {
+                // ServiceDelayedAutoStart ONLY sets DelayedAutostart=1 (never disables, never stops, never mutates Start).
+                // Allow only explicitly safe non-kernel user/office services (WSearch, Spooler, SCardSvr) or non-protected services.
+                const bool allowedDelayed =
+                    EqualsIgnoreCase(act.serviceName, L"WSearch") ||
+                    EqualsIgnoreCase(act.serviceName, L"Spooler") ||
+                    EqualsIgnoreCase(act.serviceName, L"SCardSvr") ||
+                    !IsProtectedService(act.serviceName);
+                if (!allowedDelayed) {
+                    outViolationReason = "Protected service blocked for DelayedAutoStart in tweak [" + def.id +
+                                         "]: " + WideToUtf8Simple(act.serviceName);
+                    return false;
+                }
+            } else if (act.kind == ActionKind::ServiceStartMode ||
+                       act.kind == ActionKind::PerUserServiceDisable ||
+                       act.kind == ActionKind::ConditionalServiceDisable ||
+                       !act.serviceName.empty()) {
                 if (IsProtectedService(act.serviceName)) {
                     outViolationReason = "Protected service blocked in tweak [" + def.id +
                                          "]: " + WideToUtf8Simple(act.serviceName);

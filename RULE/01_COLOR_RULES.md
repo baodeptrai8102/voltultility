@@ -64,3 +64,20 @@ Giữ tuyệt đối ngôn ngữ sáng Trắng – Xanh băng nhạt, 1 màu nh�
   - `HC52_LAYER_BASE_BG` `#EEF4FB` · `HC52_LAYER_BASE_BORDER` `#C5D8ED`
   - `HC52_LAYER_HC_BG` `#E3F0FE` · `HC52_LAYER_HC_BORDER` `#69B2FA`
   - `HC52_LAYER_OD_BG` `#DCEBFE` · `HC52_LAYER_OD_BORDER` `#2B84E6`
+
+## 8. Bộ Token v3.1 — Bộ An Toàn, Nhãn "Mới" & Chẩn Đoán (`W53_*`, Wave 53)
+Tiếp nối bảng màu sáng Trắng – Xanh băng nhạt, tương phản chữ `>= 4.5:1`, KHÔNG phụ thuộc duy nhất vào màu (luôn kèm nhãn chữ rõ ràng), KHÔNG neon / glassmorphism / `PushLayer`:
+- **Nhãn "Mới" (`W53_NEW_*`) & Thanh giới thiệu không chặn (`W53_BANNER_*`):**
+  - `W53_NEW_BG` `#E0F0FF` · `W53_NEW_BORDER` `#93C5FD` · `W53_NEW_TEXT` `#1D4ED8` *(tương phản `~6.0:1`, luôn đi kèm chữ `"Mới"`)* · `W53_NEW_DOT` `#2563EB`
+  - `W53_BANNER_BG` `#F0F7FF` · `W53_BANNER_BORDER` `#B8D8FA` · `W53_BANNER_ACCENT` `#1E63B3`
+- **Nhãn phạm vi ảnh hưởng (`Affects`) & Cảnh báo máy công ty (`W53_CORP_*`):**
+  - Hiển thị (`Display`): `W53_AFFECT_DISPLAY_BG` `#EEF4FF` · `W53_AFFECT_DISPLAY_BORDER` `#BFD7FE` · `W53_AFFECT_DISPLAY_TEXT` `#1D4ED8`
+  - Mạng (`Network`): `W53_AFFECT_NET_BG` `#ECFEFF` · `W53_AFFECT_NET_BORDER` `#A5F3FC` · `W53_AFFECT_NET_TEXT` `#0E7490`
+  - Chuyên gia (`Expert`): `W53_AFFECT_EXPERT_BG` `#FEF2F2` · `W53_AFFECT_EXPERT_BORDER` `#FECACA` · `W53_AFFECT_EXPERT_TEXT` `#B91C1C`
+  - Máy công ty (`Corporate`): `W53_CORP_BG` `#FEF6E7` · `W53_CORP_BORDER` `#FCD99B` · `W53_CORP_TEXT` `#92400E`
+- **Hộp xác nhận hoàn tác (`ConfirmRevert`) & Màn hình Cứu hộ Safe Mode (`W53_RESCUE_*`):**
+  - `W53_CONFIRM_SCRIM` `#16263A` (alpha `0.34`) · `W53_CONFIRM_RING_TRACK` `#DCEAF9` · `W53_CONFIRM_RING_FILL` `#2B84E6`
+  - `W53_RESCUE_BG` `#F7FAFE` · `W53_RESCUE_BORDER` `#B8D4F4` · `W53_RESCUE_ACCENT` `#B45309`
+- **Chẩn đoán & Thông số Phần cứng 4 trạng thái (Phần C):**
+  - `W53_HEALTH_OK` `#15803D` · `W53_HEALTH_WARN` `#B45309` · `W53_HEALTH_CRIT` `#B91C1C` · `W53_HEALTH_UNKNOWN` `#64748B`
+  - `W53_SPEC_KEY_TEXT` `#5A728E` · `W53_SPEC_DIVIDER` `#E3EFFB` · `W53_SPEC_GROUP_BG` `#F3F8FE`

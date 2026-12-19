@@ -92,6 +92,8 @@ struct ParsedCliArgs {
     bool         wave51FinalTest   = false;
     bool         wave52Stage1Test  = false;
     bool         wave52Stage2Test  = false;
+    bool         wave52FinalTest   = false;
+    std::wstring openHyperCoreCapturePng;
     std::wstring wave48MockBaseUrl;
     std::wstring updatedToVersion;
 };
@@ -135,6 +137,16 @@ ParsedCliArgs ParseCommandLineArgs() {
             out.wave52Stage1Test = true;
         } else if (low == L"--wave52-stage2-test") {
             out.wave52Stage2Test = true;
+        } else if (low == L"--wave52-final-test") {
+            out.wave52FinalTest = true;
+        } else if (low.rfind(L"--open-hypercore-capture=", 0) == 0) {
+            const std::wstring rawArg(argv[i]);
+            const size_t eqPos = rawArg.find(L'=');
+            if (eqPos != std::wstring::npos && eqPos + 1 < rawArg.size()) {
+                out.openHyperCoreCapturePng = rawArg.substr(eqPos + 1);
+            }
+        } else if (low == L"--open-hypercore-capture" && i + 1 < argc) {
+            out.openHyperCoreCapturePng = argv[++i];
         } else if (low == L"--updated-to" && i + 1 < argc) {
             out.updatedToVersion = argv[++i];
         }
@@ -2543,6 +2555,482 @@ bool RunWave52Stage2TestSync() {
     return overallPass && reportWriteOk;
 }
 
+std::wstring GetExeDirectoryMainW() {
+    wchar_t buf[MAX_PATH * 2]{};
+    const DWORD len = ::GetModuleFileNameW(nullptr, buf, static_cast<DWORD>(_countof(buf)));
+    if (len == 0 || len >= _countof(buf)) {
+        return L".";
+    }
+    std::wstring p(buf, len);
+    const size_t slash = p.find_last_of(L"\\/");
+    return (slash == std::wstring::npos) ? L"." : p.substr(0, slash);
+}
+
+bool SimulateExternalRegDwordTamper(HKEY root,
+                                    const std::wstring& subKey,
+                                    const std::wstring& valueName,
+                                    DWORD tamperVal) noexcept {
+    if (volt::IsProtectedRegistryTarget(root, subKey, valueName)) {
+        return false;
+    }
+    HKEY rawKey = nullptr;
+    if (::RegCreateKeyExW(
+            root,
+            subKey.c_str(),
+            0,
+            nullptr,
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE | KEY_QUERY_VALUE | KEY_WOW64_64KEY,
+            nullptr,
+            &rawKey,
+            nullptr) != ERROR_SUCCESS || !rawKey) {
+        return false;
+    }
+    volt::ScopedRegKey key(rawKey);
+    return ::RegSetValueExW(
+               key.Get(),
+               valueName.c_str(),
+               0,
+               REG_DWORD,
+               reinterpret_cast<const BYTE*>(&tamperVal),
+               sizeof(tamperVal)) == ERROR_SUCCESS;
+}
+
+bool RunWave52FinalTestSync() {
+    auto& backup = volt::BackupManager::Instance();
+    auto& orch   = volt::HyperCoreOrchestrator::Instance();
+    const auto preUserEnabledMap = backup.GetUserEnabledTweaks();
+
+    std::wstring configDir = backup.GetConfigDir();
+    if (!configDir.empty() && configDir.back() != L'\\') {
+        configDir.push_back(L'\\');
+    }
+
+    std::ostringstream log;
+    log << std::fixed << std::setprecision(2);
+    log << "=== VOLT v3.0 Wave 52 FINAL Master Live Verification (Stages 1-5) ===\n";
+
+    // ------------------------------------------------------------------------
+    // [Gate 1] Stage 1 Layered Ownership + Timer Lease + Hybrid VSS Gate 5 (05_bcd_store.bcd immutability)
+    // ------------------------------------------------------------------------
+    std::wstring layeredReport;
+    const bool gate1LayeredOk = volt::HyperCoreOrchestrator::RunLayeredOwnershipSelfTestSync(layeredReport);
+    std::wstring vssReport;
+    const bool gate1VssOk = volt::VoltHybridVssEngine::RunGate5SelfTestSync(vssReport);
+    const bool gate1Ok = gate1LayeredOk && gate1VssOk;
+    log << "[Gate 1] Layered Ownership + Timer Lease + Hybrid VSS Gate 5: "
+        << (gate1Ok ? "PASS" : "FAIL")
+        << " (layered=" << (gate1LayeredOk ? "1" : "0")
+        << ", hybridVssGate5=" << (gate1VssOk ? "1" : "0") << ")\n";
+
+    // ------------------------------------------------------------------------
+    // [Gate 2] Stage 2 9-Zone Catalog + Hardware Gating + 4 Presets + Real PID Forecast
+    // ------------------------------------------------------------------------
+    const volt::HardwareProfile hwProfile = volt::HardwareProfileDetector::Refresh();
+    const volt::HardwareSnapshot hw       = volt::HardwareProbe::CaptureSync();
+    volt::TweakEngine engine;
+    engine.Initialize(hw);
+    (void)engine.VerifyAllStatesFast();
+
+    const volt::CompatReport compat = orch.RunCompatScanSync();
+    const volt::DriftReport drift0  = orch.RunDriftCheckSync();
+    const std::vector<volt::HyperCorePlanItem> catalog0 =
+        orch.BuildLiveCatalogSync(engine, hw, &compat, &drift0);
+
+    const volt::Stage2CatalogAudit stage2Audit = orch.BuildStage2VerificationSummarySync(engine);
+
+    std::unordered_map<std::string, volt::HyperCorePlanItem> hcMap;
+    hcMap.reserve(catalog0.size());
+    for (const auto& it : catalog0) {
+        hcMap.emplace(it.id, it);
+    }
+    std::unordered_map<std::string, volt::TweakViewItem> twMap;
+    for (const auto& tv : engine.GetItemsSnapshot()) {
+        twMap.emplace(tv.id, tv);
+    }
+
+    const bool wifiLocked = hwProfile.isWifiDriverLocked();
+    const bool s3Supported =
+        (twMap.find("adv_modern_standby_off") != twMap.end()) && twMap["adv_modern_standby_off"].applicable;
+    const bool hwGateOk =
+        (hcMap.find("hc_gpu_nv_drs") != hcMap.end() && hcMap["hc_gpu_nv_drs"].applicable == hw.hasNvidiaGpu) &&
+        (hcMap.find("hc_cpu_pcore_pin") != hcMap.end() &&
+         hcMap["hc_cpu_pcore_pin"].applicable == volt::DynamicPriorityEngine::IsHybridCpuSupported()) &&
+        (hcMap.find("hc_power_modern_standby_off") != hcMap.end() &&
+         hcMap["hc_power_modern_standby_off"].optInOnly &&
+         hcMap["hc_power_modern_standby_off"].applicable == s3Supported) &&
+        (!wifiLocked ||
+         (hcMap["hc_net_lan_nagle_off"].locked && hcMap["hc_net_lan_eee_flow"].locked && hcMap["hc_net_lan_lso_green"].locked)) &&
+        (!compat.hasWslOrDockerOrHyperV || hcMap["hc_sec_hyperv_off"].locked);
+
+    bool presetsOk = true;
+    static constexpr std::array<volt::HyperCorePreset, 4> kAllPresets = {
+        volt::HyperCorePreset::GamePc,
+        volt::HyperCorePreset::Emulator,
+        volt::HyperCorePreset::BatteryBalance,
+        volt::HyperCorePreset::WorkStream,
+    };
+    for (const auto p : kAllPresets) {
+        auto draft = catalog0;
+        for (auto& d : draft) {
+            d.liveState     = volt::HyperCoreItemLiveState::NotApplied;
+            d.draftSelected = false;
+        }
+        volt::HyperCoreOrchestrator::ApplyPresetToDraft(draft, p, hwProfile);
+        int sel = 0;
+        for (const auto& d : draft) {
+            if (!d.draftSelected) continue;
+            ++sel;
+            if (d.optInOnly || d.risk == volt::HyperCoreRisk::Risky || !d.applicable || d.locked) {
+                presetsOk = false;
+            }
+        }
+        if (sel <= 0) {
+            presetsOk = false;
+        }
+    }
+
+    bool forecastTiersOk = true;
+    std::ostringstream fcLog;
+    for (const auto lvl : {volt::HyperCoreLevel::Basic, volt::HyperCoreLevel::Medium, volt::HyperCoreLevel::High}) {
+        auto draft = catalog0;
+        volt::HyperCoreOrchestrator::ApplyLevelToDraft(draft, lvl);
+        const auto fc = orch.ForecastProcessDeltaSync(draft);
+        if (fc.certainDelta < 0 || fc.estimatedHigh < fc.estimatedLow || fc.svchostDelta < 0) {
+            forecastTiersOk = false;
+        }
+        fcLog << " L" << static_cast<int>(lvl) << "=" << fc.certainDelta
+              << "(" << fc.estimatedLow << "-" << fc.estimatedHigh << ",svc=" << fc.svchostDelta << ")";
+    }
+
+    const bool gate2CatalogOk = stage2Audit.allPassed && hwGateOk && presetsOk && forecastTiersOk;
+    log << "[Gate 2] 9-Zone Catalog + Hardware Gating + 4 Presets + Real PID Forecast: "
+        << (gate2CatalogOk ? "PASS" : "FAIL")
+        << " (total=" << stage2Audit.totalItems
+        << ", basic/med/high=" << stage2Audit.basicCount << "/" << stage2Audit.mediumCount << "/" << stage2Audit.highCount
+        << ", hwGate=" << (hwGateOk ? "1" : "0")
+        << ", presets=" << (presetsOk ? "1" : "0")
+        << ", forecast=" << fcLog.str() << ")\n";
+
+    // ------------------------------------------------------------------------
+    // [Gate 3] LIVE Safe Non-Reboot Apply -> Read-Back -> Live DriftGuard Tamper -> 100% Peel Rollback
+    // ------------------------------------------------------------------------
+    const volt::HyperCoreTelemetrySnapshot beforeSnap =
+        volt::HyperCoreBenchmark::CaptureTelemetrySync(true, nullptr, false);
+
+    struct RegCandidate {
+        const char*    hcId;
+        HKEY           root;
+        const wchar_t* subKey;
+        const wchar_t* valueName;
+        DWORD          expectedVal;
+        DWORD          tamperVal;
+    };
+    static const std::array<RegCandidate, 4> kRegCandidates = {{
+        {"hc_net_throttling_off", HKEY_LOCAL_MACHINE,
+         L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile",
+         L"NetworkThrottlingIndex", 0xFFFFFFFFU, 10U},
+        {"hc_cpu_win32_prio", HKEY_LOCAL_MACHINE,
+         L"SYSTEM\\CurrentControlSet\\Control\\PriorityControl",
+         L"Win32PrioritySeparation", 0x26U, 0x02U},
+        {"hc_win_bg_apps_off", HKEY_CURRENT_USER,
+         L"Software\\Microsoft\\Windows\\CurrentVersion\\BackgroundAccessApplications",
+         L"GlobalUserDisabled", 1U, 0U},
+        {"hc_storage_ntfs_fast", HKEY_LOCAL_MACHINE,
+         L"SYSTEM\\CurrentControlSet\\Control\\FileSystem",
+         L"NtfsDisableLastAccessUpdate", 1U, 0U},
+    }};
+
+    const RegCandidate* chosenReg = nullptr;
+    for (const auto& rc : kRegCandidates) {
+        const auto it = hcMap.find(rc.hcId);
+        if (it != hcMap.end() && it->second.applicable && !it->second.locked &&
+            !it->second.requiresReboot && it->second.liveState == volt::HyperCoreItemLiveState::NotApplied) {
+            chosenReg = &rc;
+            break;
+        }
+    }
+    if (chosenReg == nullptr) {
+        // Fallback if all 4 were already applied: pick first applicable non-locked layered item
+        for (const auto& rc : kRegCandidates) {
+            const auto it = hcMap.find(rc.hcId);
+            if (it != hcMap.end() && it->second.applicable && !it->second.locked && !it->second.requiresReboot) {
+                chosenReg = &rc;
+                break;
+            }
+        }
+    }
+
+    struct SvcCandidate {
+        const char*    hcId;
+        const char*    tweakId;
+        const wchar_t* svcName;
+    };
+    static constexpr std::array<SvcCandidate, 4> kSvcCandidates = {{
+        {"hc_win_ssdp_off",           "ov_svc_ssdp_off",      L"SSDPSRV"},
+        {"hc_win_whesvc_off",         "ov_svc_whesvc_off",    L"whesvc"},
+        {"hc_win_inventory_off",      "ov_svc_inventory_off", L"InventorySvc"},
+        {"hc_win_telemetry_services", "ov_svc_diag_wer",      L"DiagTrack"},
+    }};
+
+    const SvcCandidate* chosenSvc = nullptr;
+    volt::ServiceState preSvcState{};
+    for (const auto& sc : kSvcCandidates) {
+        const auto it = hcMap.find(sc.hcId);
+        if (it != hcMap.end() && it->second.applicable && !it->second.locked &&
+            !it->second.requiresReboot && it->second.liveState == volt::HyperCoreItemLiveState::NotApplied) {
+            const auto st = volt::WinService::QueryState(sc.svcName);
+            if (st.exists && st.startType != SERVICE_DISABLED) {
+                chosenSvc   = &sc;
+                preSvcState = st;
+                break;
+            }
+        }
+    }
+
+    std::optional<DWORD> preRegVal;
+    bool liveApplyOk    = false;
+    bool liveReadBackOk = false;
+    bool driftDetectOk  = false;
+    bool driftNoAutoOk  = false;
+    bool peelRestoreOk  = false;
+    bool svcApplyOk     = true;
+    bool svcRevertOk    = true;
+    bool auditLogOk     = false;
+    int  forecastDelta  = 0;
+
+    if (chosenReg != nullptr) {
+        preRegVal = volt::WinRegistry::ReadDword(chosenReg->root, chosenReg->subKey, chosenReg->valueName);
+
+        // Build minimal safe non-reboot draft
+        std::vector<volt::HyperCorePlanItem> liveDraft = catalog0;
+        for (auto& d : liveDraft) {
+            d.draftSelected = (d.liveState == volt::HyperCoreItemLiveState::Applied);
+            if (d.id == chosenReg->hcId) {
+                // Force liveState=NotApplied if fallback was already applied so ApplyDraftPlanSync executes Layer 1
+                d.liveState     = volt::HyperCoreItemLiveState::NotApplied;
+                d.draftSelected = true;
+            }
+            if (chosenSvc != nullptr && d.id == chosenSvc->hcId) {
+                d.draftSelected = true;
+            }
+        }
+
+        const auto fcLive = orch.ForecastProcessDeltaSync(liveDraft);
+        forecastDelta = fcLive.certainDelta;
+
+        // 3a. Live Apply via ApplyDraftPlanSync
+        const auto applyRes = orch.ApplyDraftPlanSync(engine, liveDraft);
+        liveApplyOk = applyRes.ok && (applyRes.succeeded >= 1) && (applyRes.failed == 0);
+
+        // 3b. Read-back verification
+        const auto afterApplyReg =
+            volt::WinRegistry::ReadDword(chosenReg->root, chosenReg->subKey, chosenReg->valueName);
+        liveReadBackOk = afterApplyReg.has_value() && (*afterApplyReg == chosenReg->expectedVal);
+
+        if (chosenSvc != nullptr) {
+            const auto afterSvc = volt::WinService::QueryState(chosenSvc->svcName);
+            svcApplyOk = afterSvc.exists && (afterSvc.startType == SERVICE_DISABLED);
+        }
+
+        const std::string hcAuditTxt =
+            volt::ReadUtf8FileSafe(configDir + L"hypercore_audit.log").value_or("");
+        auditLogOk = !hcAuditTxt.empty();
+
+        // 3c. Live DriftGuard Tamper Test (flip registry value behind HyperCore's back!)
+        const bool tampered = SimulateExternalRegDwordTamper(
+            chosenReg->root, chosenReg->subKey, chosenReg->valueName, chosenReg->tamperVal);
+        const volt::DriftReport driftTamper = orch.RunDriftCheckSync();
+        const auto afterDriftCheckReg =
+            volt::WinRegistry::ReadDword(chosenReg->root, chosenReg->subKey, chosenReg->valueName);
+        driftDetectOk = tampered && !driftTamper.driftedItemIds.empty();
+        driftNoAutoOk = afterDriftCheckReg.has_value() && (*afterDriftCheckReg == chosenReg->tamperVal);
+
+        // 3d. Peel HyperCore Layer -> MUST restore exact pre-test original registry value!
+        const auto peelRes = orch.PeelHyperCoreLayerSync();
+        const auto afterPeelReg =
+            volt::WinRegistry::ReadDword(chosenReg->root, chosenReg->subKey, chosenReg->valueName);
+        const bool regExactMatch =
+            (afterPeelReg.has_value() == preRegVal.has_value()) &&
+            (!preRegVal.has_value() || *afterPeelReg == *preRegVal);
+        peelRestoreOk = peelRes.ok && regExactMatch;
+
+        // 3e. Revert TweakEngine-backed service item cleanly back to exact pre-test startType
+        if (chosenSvc != nullptr) {
+            const auto revSvcRes = engine.SetTweakEnabled(chosenSvc->tweakId, false);
+            const auto afterRevSvc = volt::WinService::QueryState(chosenSvc->svcName);
+            svcRevertOk = revSvcRes.ok && afterRevSvc.exists && (afterRevSvc.startType == preSvcState.startType);
+            if (preUserEnabledMap.find(chosenSvc->tweakId) == preUserEnabledMap.end()) {
+                (void)backup.UnmarkTweakUserEnabled(chosenSvc->tweakId);
+            }
+            (void)backup.SaveUserEnabledTweaksAtomic();
+        }
+    }
+
+    const bool gate3LiveDriftPeelOk =
+        (chosenReg != nullptr) && liveApplyOk && liveReadBackOk && svcApplyOk &&
+        auditLogOk && driftDetectOk && driftNoAutoOk && peelRestoreOk && svcRevertOk;
+
+    log << "[Gate 3] Live Apply + Read-Back + DriftGuard Tamper + Peel 100% Rollback: "
+        << (gate3LiveDriftPeelOk ? "PASS" : "FAIL")
+        << " (regItem=" << (chosenReg ? chosenReg->hcId : "<none>")
+        << ", svcItem=" << (chosenSvc ? chosenSvc->hcId : "<none>")
+        << ", forecastDelta=" << forecastDelta
+        << ", apply=" << (liveApplyOk ? "1" : "0")
+        << ", readBack=" << (liveReadBackOk ? "1" : "0")
+        << ", svcApply=" << (svcApplyOk ? "1" : "0")
+        << ", hcAuditLog=" << (auditLogOk ? "1" : "0")
+        << ", driftDetected=" << (driftDetectOk ? "1" : "0")
+        << ", driftNoAutoReapply=" << (driftNoAutoOk ? "1" : "0")
+        << ", peelExactRestore=" << (peelRestoreOk ? "1" : "0")
+        << ", svcExactRevert=" << (svcRevertOk ? "1" : "0") << ")\n";
+
+    // ------------------------------------------------------------------------
+    // [Gate 4] Live HealthGate + 18/18 Function-Level SafetyWhitelist Locks
+    // ------------------------------------------------------------------------
+    const volt::HealthGateReport hg = orch.RunHealthGateOnceSync();
+    const bool gate4HealthOk =
+        hg.ran && hg.audioRenderOk && hg.networkUpAndRouteOk && hg.shellSearchStartOk && !hg.needsAttention;
+
+    static constexpr std::array<const wchar_t*, 14> kWl14Services = {
+        L"Audiosrv", L"AudioEndpointBuilder", L"audiosvchost", L"RtkAudUService64", L"IntelAudioService",
+        L"WlanSvc", L"wlanext", L"esif_uf", L"IntelCpHDCPSvc",
+        L"vgc", L"vgk", L"EasyAntiCheat_EOS", L"BattlEye", L"FaceitService",
+    };
+    static constexpr std::array<const wchar_t*, 4> kWl4Processes = {
+        L"BEClient_x64.exe", L"UniKeyNT.exe", L"EVKey64.exe", L"ctfmon.exe",
+    };
+    int wlPassCount = 0;
+    for (const wchar_t* s : kWl14Services) {
+        if (volt::IsProtectedService(s) && volt::SafetyWhitelist::IsProtectedServiceOrDriver(s)) {
+            ++wlPassCount;
+        }
+    }
+    for (const wchar_t* p : kWl4Processes) {
+        if (volt::IsProtectedProcess(p)) {
+            ++wlPassCount;
+        }
+    }
+    const bool gate4WhitelistOk = (wlPassCount == 18);
+    const bool gate4Ok = gate4HealthOk && gate4WhitelistOk;
+    log << "[Gate 4] Live HealthGate + SafetyWhitelist (18/18): "
+        << (gate4Ok ? "PASS" : "FAIL")
+        << " (audio=" << (hg.audioRenderOk ? "1" : "0")
+        << ", netRoute=" << (hg.networkUpAndRouteOk ? "1" : "0")
+        << ", shellStartSearch=" << (hg.shellSearchStartOk ? "1" : "0")
+        << ", whitelist=" << wlPassCount << "/18)\n";
+
+    // ------------------------------------------------------------------------
+    // [Gate 5] Real After Telemetry + Export Persistent .HTML & .TXT Proof Report to <exeDir>/reports
+    // ------------------------------------------------------------------------
+    const volt::HyperCoreTelemetrySnapshot afterSnap =
+        volt::HyperCoreBenchmark::CaptureTelemetrySync(true, nullptr, false);
+
+    volt::HyperCoreReportRequest repReq{};
+    repReq.hw                    = hw;
+    repReq.hwProfile             = hwProfile;
+    repReq.windowsBuild          = std::wstring(drift0.currentBuild.begin(), drift0.currentBuild.end());
+    repReq.appliedLevel          = volt::HyperCoreLevel::Basic;
+    repReq.appliedPreset         = volt::HyperCorePreset::BatteryBalance;
+    repReq.items                 = catalog0;
+    repReq.beforeSnap            = beforeSnap;
+    repReq.afterSnap             = afterSnap;
+    repReq.anyAppliedNeedsReboot = false;
+
+    const volt::HyperCoreReportResult expRes = volt::HyperCoreBenchmark::ExportReportSync(repReq);
+
+    const std::wstring reportsDir = GetExeDirectoryMainW() + L"\\reports";
+    std::error_code fsEc;
+    std::filesystem::create_directories(std::filesystem::path(reportsDir), fsEc);
+    const std::wstring keptHtmlPath = reportsDir + L"\\VOLT_HyperCore_Report_Wave52.html";
+    const std::wstring keptTxtPath  = reportsDir + L"\\VOLT_HyperCore_Report_Wave52.txt";
+
+    bool keptHtmlCopied = false;
+    bool keptTxtCopied  = false;
+    if (expRes.ok && !expRes.htmlPath.empty() && !expRes.txtPath.empty()) {
+        keptHtmlCopied = (::CopyFileW(expRes.htmlPath.c_str(), keptHtmlPath.c_str(), FALSE) != FALSE);
+        keptTxtCopied  = (::CopyFileW(expRes.txtPath.c_str(), keptTxtPath.c_str(), FALSE) != FALSE);
+        // Remove Desktop copies so user Desktop stays clean while <exeDir>\reports\ retains the proof files
+        if (expRes.htmlPath != keptHtmlPath) {
+            (void)::DeleteFileW(expRes.htmlPath.c_str());
+        }
+        if (expRes.txtPath != keptTxtPath) {
+            (void)::DeleteFileW(expRes.txtPath.c_str());
+        }
+    }
+
+    const std::string htmlContent = keptHtmlCopied ? volt::ReadUtf8FileSafe(keptHtmlPath).value_or("") : "";
+    const std::string txtContent  = keptTxtCopied  ? volt::ReadUtf8FileSafe(keptTxtPath).value_or("")  : "";
+    std::string rawHtmlHit;
+    std::string rawTxtHit;
+    const bool gate5ReportOk =
+        beforeSnap.valid && afterSnap.valid &&
+        expRes.ok && keptHtmlCopied && keptTxtCopied &&
+        (htmlContent.size() > 500U) && (txtContent.size() > 500U) &&
+        HasUtf8NonAsciiBytes(htmlContent) && HasUtf8NonAsciiBytes(txtContent) &&
+        !HasRawExposedTokenUtf8(htmlContent, rawHtmlHit) &&
+        !HasRawExposedTokenUtf8(txtContent, rawTxtHit);
+
+    log << "[Gate 5] Real Before/After Telemetry & Proof Report (<exeDir>\\reports\\): "
+        << (gate5ReportOk ? "PASS" : "FAIL")
+        << " (beforeWinProc=" << beforeSnap.winProcessCount
+        << ", afterWinProc=" << afterSnap.winProcessCount
+        << ", beforeSvcHost=" << beforeSnap.svchostCount
+        << ", afterSvcHost=" << afterSnap.svchostCount
+        << ", p50Us=" << afterSnap.schedJitterP50Us
+        << ", p99Us=" << afterSnap.schedJitterP99Us
+        << ", timerMs=" << afterSnap.timerResMs
+        << ", htmlBytes=" << htmlContent.size()
+        << ", txtBytes=" << txtContent.size()
+        << ", htmlPath=" << WideToUtf8(keptHtmlPath)
+        << ", txtPath=" << WideToUtf8(keptTxtPath) << ")\n";
+
+    // ------------------------------------------------------------------------
+    // [Gate 6] Refresh config\tweak_audit.log (267/0/0/0/0) + Clean State + Write config\wave52_audit.log
+    // ------------------------------------------------------------------------
+    (void)engine.VerifyAllStatesFast();
+    const bool tweakAuditWriteOk = engine.WriteAuditLog();
+    const std::string tweakAuditTxt = volt::ReadUtf8FileSafe(configDir + L"tweak_audit.log").value_or("");
+    const bool tweakAudit267Ok =
+        tweakAuditWriteOk &&
+        (engine.GetTotalCount() == 267) &&
+        (tweakAuditTxt.find("TotalTweaks = 267") != std::string::npos) &&
+        (tweakAuditTxt.find("StubTweaks = 0") != std::string::npos) &&
+        (tweakAuditTxt.find("DuplicateIds = 0") != std::string::npos) &&
+        (tweakAuditTxt.find("SafetyWhitelistViolations = 0") != std::string::npos) &&
+        (tweakAuditTxt.find("ExposedCommandStringsInUI = 0") != std::string::npos);
+
+    volt::ProToolsEngine::Instance().ShutdownAllLiveTools();
+    orch.ReleaseTimer05MsLease("overdrive");
+    orch.ReleaseTimer05MsLease("hypercore");
+    orch.ReleaseTimer05MsLease("protools");
+    const bool cleanStateOk = !orch.IsTimer05MsHeldByAny();
+
+    const bool gate6AuditCleanOk = tweakAudit267Ok && cleanStateOk;
+    log << "[Gate 6] TweakEngine Audit (267/0/0/0/0) + Clean System State: "
+        << (gate6AuditCleanOk ? "PASS" : "FAIL")
+        << " (total=" << engine.GetTotalCount()
+        << ", audit267=" << (tweakAudit267Ok ? "1" : "0")
+        << ", timer05MsHeld=" << (orch.IsTimer05MsHeldByAny() ? "1" : "0") << ")\n";
+
+    const bool overallPass =
+        gate1Ok && gate2CatalogOk && gate3LiveDriftPeelOk &&
+        gate4Ok && gate5ReportOk && gate6AuditCleanOk;
+    log << "=== WAVE 52 FINAL MASTER VERIFICATION RESULT: " << (overallPass ? "PASS" : "FAIL") << " ===\n";
+
+    const std::string detailBlock = log.str();
+    const bool wave52LogOk = backup.WriteWave52AuditLog(
+        true,
+        gate1LayeredOk,
+        gate3LiveDriftPeelOk && gate4HealthOk,
+        gate2CatalogOk && gate4WhitelistOk,
+        gate1VssOk,
+        gate5ReportOk && gate6AuditCleanOk,
+        detailBlock);
+
+    return overallPass && wave52LogOk;
+}
+
 } // namespace
 
 namespace volt {
@@ -2658,6 +3146,15 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
         return ok ? 0 : 1;
     }
 
+    // 1l. Wave 52 FINAL Master Live Verification CLI handler (--wave52-final-test)
+    if (cli.wave52FinalTest) {
+        (void)volt::EnableStartupPrivileges();
+        ScopedComInit comGuardSelfTest;
+        (void)volt::BackupManager::Instance();
+        const bool ok = RunWave52FinalTestSync();
+        return ok ? 0 : 1;
+    }
+
     // 2. Single-instance guard BEFORE privilege/COM/D2D init (< 5ms exit on duplicate + UIPI tray wake)
     const UINT wakeMsg = ::RegisterWindowMessageW(volt::kWakeMessageName);
     gInstanceMutex.Reset(::CreateMutexW(nullptr, TRUE, volt::kSingleInstanceMutex));
@@ -2681,7 +3178,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
 
     // 5. Create and run main window event-driven message loop (0.0% CPU when idle)
     volt::MainWindow window;
-    if (!window.Create(hInstance, nCmdShow, cli.startMinimized, cli.forceAuth, cli.updatedToVersion)) {
+    if (!window.Create(
+            hInstance,
+            nCmdShow,
+            cli.openHyperCoreCapturePng.empty() ? cli.startMinimized : false,
+            cli.forceAuth,
+            cli.updatedToVersion,
+            cli.openHyperCoreCapturePng)) {
         volt::ReleaseSingleInstanceMutex();
         return 1;
     }

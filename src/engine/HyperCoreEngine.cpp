@@ -52,7 +52,7 @@ constexpr GUID kGuidPerfBoostPol = {
     0x45bcc044UL, 0xd885U, 0x43e2U, {0x86, 0x05, 0xee, 0x0e, 0xc6, 0xe9, 0x6b, 0x59},
 };
 constexpr GUID kGuidPerfEpp = {
-    0x36687f9eUL, 0xe3a5U, 0x4dbfU, {0xb1, 0xdc, 0x15, 0xeb, 0x38, 0x1c, 0x50, 0xef},
+    0x36687f9eUL, 0xe3a5U, 0x4dbfU, {0xb1, 0xdc, 0x15, 0xeb, 0x38, 0x1c, 0x68, 0x63},
 };
 constexpr GUID kSubgroupPcie = {
     0x501a4d13UL, 0x42afU, 0x4429U, {0x9f, 0xd1, 0xa8, 0x21, 0x8c, 0x26, 0x8e, 0x20},
@@ -67,7 +67,7 @@ constexpr GUID kGuidWirelessPower = {
     0x12bbebe6UL, 0x58d6U, 0x4636U, {0x95, 0xbb, 0x32, 0x17, 0xef, 0x86, 0x7c, 0x1a},
 };
 constexpr GUID kSubgroupUsb = {
-    0x2a737441UL, 0x1930U, 0x4402U, {0x8d, 0x77, 0xb2, 0xbe, 0xbb, 0x30, 0xa8, 0xa1},
+    0x2a737441UL, 0x1930U, 0x4402U, {0x8d, 0x77, 0xb2, 0xbe, 0xbb, 0xa3, 0x08, 0xa3},
 };
 constexpr GUID kGuidUsbSuspend = {
     0x48e6b7a6UL, 0x50f5U, 0x4782U, {0xa5, 0xd4, 0x53, 0xbb, 0x8f, 0x07, 0xe2, 0x26},
@@ -239,7 +239,7 @@ HyperCoreOpResult HyperCoreEngine::EnableOrSwitchTierSync(HyperCoreTier tier) {
         if (orch.ApplyLayerRegDword(OwnershipLayer::HyperCore, HKEY_LOCAL_MACHINE, mmGames, L"Priority", 6U, "hc_cpu_mmcss_games")) ++applied;
         if (orch.ApplyLayerRegString(OwnershipLayer::HyperCore, HKEY_LOCAL_MACHINE, mmGames, L"SFIO Priority", L"High", "hc_cpu_mmcss_games")) ++applied;
         if (orch.ApplyLayerRegString(OwnershipLayer::HyperCore, HKEY_LOCAL_MACHINE, mmGames, L"Scheduling Category", L"High", "hc_cpu_mmcss_games")) ++applied;
-        if (orch.ApplyLayerRegDword(OwnershipLayer::HyperCore, HKEY_LOCAL_MACHINE, mmProfile, L"SystemResponsiveness", 0U, "hc_cpu_mmcss_games")) ++applied;
+        if (orch.ApplyLayerRegDword(OwnershipLayer::HyperCore, HKEY_LOCAL_MACHINE, mmProfile, L"SystemResponsiveness", 10U, "hc_cpu_mmcss_games")) ++applied;
         if (orch.ApplyLayerRegDword(OwnershipLayer::HyperCore, HKEY_LOCAL_MACHINE, mmProfile, L"NetworkThrottlingIndex", 0xFFFFFFFFU, "hc_net_throttling_off")) ++applied;
         appliedIds.push_back("hc_cpu_mmcss_games");
         appliedIds.push_back("hc_net_throttling_off");
@@ -379,7 +379,7 @@ HyperCoreOpResult HyperCoreEngine::EnableOrSwitchTierSync(HyperCoreTier tier) {
             const std::optional<DWORD> dcPcie = isDesktop ? std::optional<DWORD>(0U) : std::nullopt;
             if (orch.ApplyLayerPowerSetting(OwnershipLayer::HyperCore, scheme, kSubgroupProcessor, kGuidIdleDisable, 0U, 0U)) ++applied;
             if (orch.ApplyLayerPowerSetting(OwnershipLayer::HyperCore, scheme, kSubgroupProcessor, kGuidCpMinCores, 100U, dcCorePark)) ++applied;
-            if (orch.ApplyLayerPowerSetting(OwnershipLayer::HyperCore, scheme, kSubgroupProcessor, kGuidProcThrottleMin, isDesktop ? 100U : 80U, 5U)) ++applied;
+            if (orch.ApplyLayerPowerSetting(OwnershipLayer::HyperCore, scheme, kSubgroupProcessor, kGuidProcThrottleMin, isDesktop ? 100U : 5U, 5U)) ++applied;
             if (orch.ApplyLayerPowerSetting(OwnershipLayer::HyperCore, scheme, kSubgroupProcessor, kGuidProcThrottleMax, 100U, 100U)) ++applied;
             if (orch.ApplyLayerPowerSetting(OwnershipLayer::HyperCore, scheme, kSubgroupProcessor, kGuidPerfBoostMode, 2U, dcBoost)) ++applied;
             if (orch.ApplyLayerPowerSetting(OwnershipLayer::HyperCore, scheme, kSubgroupProcessor, kGuidPerfBoostPol, 100U, std::nullopt)) ++applied;

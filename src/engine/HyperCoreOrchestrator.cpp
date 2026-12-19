@@ -31,6 +31,7 @@
 #include "engine/PowerProfileEngine.h"
 #include "engine/ProToolsEngine.h"
 #include "engine/TweakEngine.h"
+#include "engine/VoltHybridVssEngine.h"
 #include "engine/WinRegistry.h"
 #include "engine/WinService.h"
 
@@ -81,7 +82,7 @@ constexpr GUID kGuidPerfBoostPol = {
     0x45bcc044UL, 0xd885U, 0x43e2U, {0x86, 0x05, 0xee, 0x0e, 0xc6, 0xe9, 0x6b, 0x59},
 };
 constexpr GUID kGuidPerfEpp = {
-    0x36687f9eUL, 0xe3a5U, 0x4dbfU, {0xb1, 0xdc, 0x15, 0xeb, 0x38, 0x1c, 0x50, 0xef},
+    0x36687f9eUL, 0xe3a5U, 0x4dbfU, {0xb1, 0xdc, 0x15, 0xeb, 0x38, 0x1c, 0x68, 0x63},
 };
 constexpr GUID kSubgroupPcie = {
     0x501a4d13UL, 0x42afU, 0x4429U, {0x9f, 0xd1, 0xa8, 0x21, 0x8c, 0x26, 0x8e, 0x20},
@@ -96,7 +97,7 @@ constexpr GUID kGuidWirelessPower = {
     0x12bbebe6UL, 0x58d6U, 0x4636U, {0x95, 0xbb, 0x32, 0x17, 0xef, 0x86, 0x7c, 0x1a},
 };
 constexpr GUID kSubgroupUsb = {
-    0x2a737441UL, 0x1930U, 0x4402U, {0x8d, 0x77, 0xb2, 0xbe, 0xbb, 0x30, 0xa8, 0xa1},
+    0x2a737441UL, 0x1930U, 0x4402U, {0x8d, 0x77, 0xb2, 0xbe, 0xbb, 0xa3, 0x08, 0xa3},
 };
 constexpr GUID kGuidUsbSuspend = {
     0x48e6b7a6UL, 0x50f5U, 0x4782U, {0xa5, 0xd4, 0x53, 0xbb, 0x8f, 0x07, 0xe2, 0x26},
@@ -2425,7 +2426,7 @@ bool HyperCoreOrchestrator::IsItemAppliedLiveUnlocked(const std::string& itemId)
     if (itemId == "hc_cpu_mmcss_games") {
         auto v1 = WinRegistry::ReadDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile\\Tasks\\Games", L"GPU Priority");
         auto v2 = WinRegistry::ReadDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile", L"SystemResponsiveness");
-        return v1.has_value() && *v1 == 8U && v2.has_value() && *v2 == 0U;
+        return v1.has_value() && *v1 == 8U && v2.has_value() && *v2 == 10U;
     }
     if (itemId == "hc_gpu_mpo_off") {
         auto v = WinRegistry::ReadDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\Dwm", L"OverlayTestMode");
@@ -2780,6 +2781,37 @@ std::vector<HyperCorePlanItem> HyperCoreOrchestrator::BuildLiveCatalogSync(
         it.locked = locked || !applicable;
         it.lockReason = std::move(lockReason);
         it.targetServices = std::move(targetSvcs);
+
+        // Fail-safe A1.1 classification defaults (overridden by authoritative TweakViewItem when TweakEngine is passed)
+        if (it.zone == HyperCoreZoneId::Gpu) {
+            it.affects = TweakAffects::Display;
+            it.requiresConfirmRevert = true;
+            it.safeSet = false;
+        } else if (it.zone == HyperCoreZoneId::Network) {
+            it.affects = TweakAffects::Network;
+            it.requiresNetProbe = true;
+            it.safeSet = false;
+        } else if (it.zone == HyperCoreZoneId::Storage) {
+            it.affects = TweakAffects::Storage;
+            it.expertOnly = true;
+            it.safeSet = false;
+        } else if (it.zone == HyperCoreZoneId::Security) {
+            it.affects = TweakAffects::Boot;
+            it.expertOnly = true;
+            it.safeSet = false;
+        } else if (it.id == "hc_cpu_bcd_timer" || it.id == "hc_ram_svchost_split" ||
+                   it.id == "hc_ram_paging_exec" || it.id == "hc_ram_disable_paging_exec" ||
+                   it.id == "hc_ram_mem_comp_off" || it.id == "hc_win_aux_drivers" ||
+                   it.id == "hc_power_fast_startup_off" || it.id == "hc_power_hibernate_off" ||
+                   it.id == "hc_power_modern_standby_off") {
+            it.affects = TweakAffects::Boot;
+            it.expertOnly = true;
+            it.safeSet = false;
+        } else {
+            it.affects = TweakAffects::None;
+            it.safeSet = (!it.optInOnly && it.risk == HyperCoreRisk::Safe);
+        }
+
         if (driftedSet.find(it.id) != driftedSet.end()) {
             it.liveState = HyperCoreItemLiveState::Drifted;
         } else if (it.id == "hc_cpu_timer_05ms") {
@@ -3186,6 +3218,10 @@ std::vector<HyperCorePlanItem> HyperCoreOrchestrator::BuildLiveCatalogSync(
 
     for (auto& it : items) {
         if (it.tweakId.empty()) {
+            // Direct safeSet actions (hc_cpu_timer_05ms, hc_ram_standby_purge)
+            it.affects = TweakAffects::None;
+            it.safeSet = true;
+            it.expertOnly = false;
             continue;
         }
         const auto found = tweakMap.find(it.tweakId);
@@ -3193,6 +3229,15 @@ std::vector<HyperCorePlanItem> HyperCoreOrchestrator::BuildLiveCatalogSync(
             continue;
         }
         const TweakViewItem& tv = *found->second;
+
+        // Propagate authoritative Wave 53 A1/A2/B fields from TweakEngine!
+        it.affects = tv.affects;
+        it.safeSet = tv.safeSet && (tv.affects == TweakAffects::None);
+        it.expertOnly = tv.expertOnly;
+        it.requiresConfirmRevert = tv.requiresConfirmRevert;
+        it.requiresNetProbe = tv.requiresNetProbe;
+        it.activeOutsideGate = tv.activeOutsideGate;
+        it.addedInVersion = tv.addedInVersion;
 
         // Inherit real runtime applicability and hardware locks from TweakEngine!
         if (!tv.applicable) {
@@ -3222,6 +3267,18 @@ std::vector<HyperCorePlanItem> HyperCoreOrchestrator::BuildLiveCatalogSync(
     return items;
 }
 
+namespace {
+bool IsAutoEligibleForDefaultTierOrPreset(const HyperCorePlanItem& it) noexcept {
+    return it.applicable &&
+           !it.locked &&
+           it.safeSet &&
+           (it.affects == TweakAffects::None) &&
+           !it.optInOnly &&
+           !it.expertOnly &&
+           (it.risk != HyperCoreRisk::Risky);
+}
+} // namespace
+
 void HyperCoreOrchestrator::ApplyLevelToDraft(std::vector<HyperCorePlanItem>& items, HyperCoreLevel level) {
     for (auto& it : items) {
         if (!it.applicable || it.locked) {
@@ -3232,8 +3289,8 @@ void HyperCoreOrchestrator::ApplyLevelToDraft(std::vector<HyperCorePlanItem>& it
             it.draftSelected = false;
             continue;
         }
-        if (it.optInOnly || it.risk == HyperCoreRisk::Risky) {
-            // HARD RULE: RISKY / opt-in items NEVER auto-turn on with Basic/Medium/High!
+        if (!IsAutoEligibleForDefaultTierOrPreset(it)) {
+            // WAVE 53 A1.1 HARD RULE: Non-safeSet / affects!=None / expertOnly / Risky NEVER auto-turn on!
             it.draftSelected = (it.liveState == HyperCoreItemLiveState::Applied);
             continue;
         }
@@ -3248,8 +3305,17 @@ void HyperCoreOrchestrator::ApplyPresetToDraft(std::vector<HyperCorePlanItem>& i
         case HyperCorePreset::GamePc:
             ApplyLevelToDraft(items, hwProfile.isDesktopPowerProfile() ? HyperCoreLevel::High : HyperCoreLevel::Medium);
             for (auto& it : items) {
-                if (!it.applicable || it.locked || it.optInOnly || it.risk == HyperCoreRisk::Risky) continue;
-                if (it.zone == HyperCoreZoneId::GameApps || it.id == "hc_cpu_timer_05ms" || it.id == "hc_gpu_nv_drs") {
+                if (!IsAutoEligibleForDefaultTierOrPreset(it)) continue;
+                if (it.zone == HyperCoreZoneId::GameApps || it.id == "hc_cpu_timer_05ms") {
+                    it.draftSelected = true;
+                }
+            }
+            break;
+        case HyperCorePreset::DesktopPc:
+            ApplyLevelToDraft(items, HyperCoreLevel::High);
+            for (auto& it : items) {
+                if (!IsAutoEligibleForDefaultTierOrPreset(it)) continue;
+                if (it.zone == HyperCoreZoneId::Cpu || it.zone == HyperCoreZoneId::GameApps) {
                     it.draftSelected = true;
                 }
             }
@@ -3261,7 +3327,7 @@ void HyperCoreOrchestrator::ApplyPresetToDraft(std::vector<HyperCorePlanItem>& i
                     it.draftSelected = false;
                 }
                 if ((it.id == "hc_game_ifeo_prio" || it.id == "hc_cpu_timer_05ms") &&
-                    it.applicable && !it.locked) {
+                    IsAutoEligibleForDefaultTierOrPreset(it)) {
                     it.draftSelected = true;
                 }
             }
@@ -3269,14 +3335,28 @@ void HyperCoreOrchestrator::ApplyPresetToDraft(std::vector<HyperCorePlanItem>& i
         case HyperCorePreset::BatteryBalance:
             ApplyLevelToDraft(items, HyperCoreLevel::Basic);
             for (auto& it : items) {
-                if (!it.applicable || it.locked || it.optInOnly || it.risk == HyperCoreRisk::Risky) continue;
+                if (!IsAutoEligibleForDefaultTierOrPreset(it)) continue;
                 if (it.id == "hc_win_oem_bloat" || it.id == "hc_win_bg_apps_off" ||
                     it.id == "hc_win_intel_gfx_app" || it.id == "hc_game_bg_updaters_off") {
                     it.draftSelected = true;
                 }
                 if (hwProfile.profile == HyperCoreMachineProfile::Laptop &&
                     (it.id == "hc_cpu_unpark_cores" || it.id == "hc_power_high_perf")) {
-                    // Keep laptop cool & power-frugal in Battery Balance preset
+                    it.draftSelected = false;
+                }
+            }
+            break;
+        case HyperCorePreset::Office:
+            ApplyLevelToDraft(items, HyperCoreLevel::Basic);
+            for (auto& it : items) {
+                if (!IsAutoEligibleForDefaultTierOrPreset(it)) continue;
+                if (it.id == "hc_win_oem_bloat" || it.id == "hc_win_bg_apps_off" ||
+                    it.id == "hc_game_bg_updaters_off") {
+                    it.draftSelected = true;
+                }
+                // Office strictly preserves Search, Print, Hardware Accel & avoids aggressive gaming tweaks
+                if (it.id == "hc_cpu_timer_05ms" || it.id == "hc_game_hw_accel_off" ||
+                    it.id == "hc_win_deep_services" || it.id == "hc_win_sysmain_off") {
                     it.draftSelected = false;
                 }
             }
@@ -3305,7 +3385,7 @@ HyperCoreLevel HyperCoreOrchestrator::InferDraftLevel(const std::vector<HyperCor
             bool expected = false;
             if (lvl == HyperCoreLevel::Original) {
                 expected = false;
-            } else if (it.optInOnly || it.risk == HyperCoreRisk::Risky) {
+            } else if (!IsAutoEligibleForDefaultTierOrPreset(it)) {
                 expected = (it.liveState == HyperCoreItemLiveState::Applied);
             } else {
                 expected = (static_cast<int>(it.minLevel) <= static_cast<int>(lvl));
@@ -3727,10 +3807,36 @@ HyperCoreApplyResult HyperCoreOrchestrator::ApplyDraftPlanSync(
     const bool wifiLocked = hwProf.isWifiDriverLocked();
 
     std::vector<const HyperCorePlanItem*> toExecute;
+    // Wave 53 A4: Enforce VoltHybridVssEngine restore point before first apply of session!
+    // If VSS fails, restrict apply strictly to Basic safeSet items (with First-Touch Registry backup).
+    bool vssLimitedToBasicOnly = false;
+    bool hasAnyEnable = false;
+    for (const auto& it : draftItems) {
+        if (it.applicable && !it.locked && it.draftSelected && it.liveState != HyperCoreItemLiveState::Applied) {
+            hasAnyEnable = true;
+            break;
+        }
+    }
+    if (hasAnyEnable) {
+        std::wstring vssNotice;
+        if (!EnsureSessionVssBeforeApplySync(&vssNotice)) {
+            vssLimitedToBasicOnly = true;
+            res.errorDetail = vssNotice.empty()
+                                  ? L"Không tạo được điểm khôi phục hệ thống: chỉ cho phép áp nhóm Cơ bản an toàn kèm sao lưu Registry."
+                                  : vssNotice;
+        }
+    }
+
     for (const auto& it : draftItems) {
         if (!it.applicable || it.locked) continue;
         const bool isCurrentlyApplied = (it.liveState == HyperCoreItemLiveState::Applied);
         if (it.draftSelected != isCurrentlyApplied) {
+            if (vssLimitedToBasicOnly && it.draftSelected &&
+                !(it.minLevel == HyperCoreLevel::Basic && it.safeSet && it.affects == TweakAffects::None)) {
+                ++res.skipped;
+                res.itemLogs.push_back("[SKIP:NO_VSS] " + it.id);
+                continue;
+            }
             toExecute.push_back(&it);
         }
     }
@@ -3789,7 +3895,7 @@ HyperCoreApplyResult HyperCoreOrchestrator::ApplyDraftPlanSync(
                      ApplyLayerRegDword(OwnershipLayer::HyperCore, HKEY_LOCAL_MACHINE, mmG, L"Priority", 6U, it.id) &&
                      ApplyLayerRegString(OwnershipLayer::HyperCore, HKEY_LOCAL_MACHINE, mmG, L"Scheduling Category", L"High", it.id) &&
                      ApplyLayerRegString(OwnershipLayer::HyperCore, HKEY_LOCAL_MACHINE, mmG, L"SFIO Priority", L"High", it.id) &&
-                     ApplyLayerRegDword(OwnershipLayer::HyperCore, HKEY_LOCAL_MACHINE, mmP, L"SystemResponsiveness", 0U, it.id);
+                     ApplyLayerRegDword(OwnershipLayer::HyperCore, HKEY_LOCAL_MACHINE, mmP, L"SystemResponsiveness", 10U, it.id);
             verified = itemOk;
         } else if (targetEnable && it.id == "hc_cpu_win32_prio") {
             itemOk = ApplyLayerRegDword(OwnershipLayer::HyperCore, HKEY_LOCAL_MACHINE,
@@ -3904,7 +4010,7 @@ HyperCoreApplyResult HyperCoreOrchestrator::ApplyDraftPlanSync(
                 const std::optional<DWORD> dcPcie = isDesktop ? std::optional<DWORD>(0U) : std::nullopt;
                 (void)ApplyLayerPowerSetting(OwnershipLayer::HyperCore, *activePtr, kSubgroupProcessor, kGuidIdleDisable, 0U, 0U, it.id);
                 (void)ApplyLayerPowerSetting(OwnershipLayer::HyperCore, *activePtr, kSubgroupProcessor, kGuidCpMinCores, 100U, dcCorePark, it.id);
-                (void)ApplyLayerPowerSetting(OwnershipLayer::HyperCore, *activePtr, kSubgroupProcessor, kGuidProcThrottleMin, isDesktop ? 100U : 80U, 5U, it.id);
+                (void)ApplyLayerPowerSetting(OwnershipLayer::HyperCore, *activePtr, kSubgroupProcessor, kGuidProcThrottleMin, isDesktop ? 100U : 5U, 5U, it.id);
                 (void)ApplyLayerPowerSetting(OwnershipLayer::HyperCore, *activePtr, kSubgroupProcessor, kGuidProcThrottleMax, 100U, 100U, it.id);
                 (void)ApplyLayerPowerSetting(OwnershipLayer::HyperCore, *activePtr, kSubgroupProcessor, kGuidPerfBoostMode, 2U, dcBoost, it.id);
                 (void)ApplyLayerPowerSetting(OwnershipLayer::HyperCore, *activePtr, kSubgroupProcessor, kGuidPerfBoostPol, 100U, std::nullopt, it.id);
@@ -4229,6 +4335,136 @@ bool HyperCoreOrchestrator::RunLayeredOwnershipSelfTestSync(std::wstring& outRep
     report += "Stage1OrchestratorOverall = " + std::string(overall ? "PASS\n" : "FAIL\n");
     outReport = Utf8ToWide(report);
     return overall;
+}
+
+// ============================================================================
+// Wave 53 Part A: PowerCfg GUID Audit, Legacy Risky Notice, VSS Gate & Offline Snapshot
+// ============================================================================
+
+std::vector<EnginePowerGuidAuditEntry> HyperCoreOrchestrator::AuditEnginePowerCfgGuidsSync() {
+    std::vector<EnginePowerGuidAuditEntry> out;
+    GUID* activePtr = nullptr;
+    if (::PowerGetActiveScheme(nullptr, &activePtr) != ERROR_SUCCESS || activePtr == nullptr) {
+        return out;
+    }
+    ScopedLocalMem guard(activePtr);
+
+    auto probeSetting = [&](const char* owner, const GUID& sub, const GUID& setting) {
+        EnginePowerGuidAuditEntry e{};
+        e.owner = owner;
+        e.subgroupGuid = GuidToString(sub);
+        e.settingGuid = GuidToString(setting);
+        DWORD acVal = 0;
+        e.supportedOnActiveScheme =
+            (::PowerReadACValueIndex(nullptr, activePtr, &sub, &setting, &acVal) == ERROR_SUCCESS);
+        out.push_back(std::move(e));
+    };
+
+    // Every canonical GUID used by BoostEngine, PowerProfileEngine & HyperCoreOrchestrator
+    probeSetting("EngineCore", kSubgroupProcessor, kGuidIdleDisable);
+    probeSetting("EngineCore", kSubgroupProcessor, kGuidCpMinCores);
+    probeSetting("EngineCore", kSubgroupProcessor, kGuidProcThrottleMin);
+    probeSetting("EngineCore", kSubgroupProcessor, kGuidProcThrottleMax);
+    probeSetting("EngineCore", kSubgroupProcessor, kGuidPerfBoostMode);
+    probeSetting("EngineCore", kSubgroupProcessor, kGuidPerfBoostPol);
+    probeSetting("EngineCore", kSubgroupProcessor, kGuidPerfEpp);
+    probeSetting("EngineCore", kSubgroupPcie, kGuidPcieAspm);
+    probeSetting("EngineCore", kSubgroupWireless, kGuidWirelessPower);
+    probeSetting("EngineCore", kSubgroupUsb, kGuidUsbSuspend);
+    probeSetting("EngineCore", kSubgroupDisk, kGuidDiskIdle);
+    probeSetting("EngineCore", kSubgroupDisk, kGuidAhciLpm);
+    probeSetting("EngineCore", kSubgroupDisk, kGuidNvmeIdle);
+    return out;
+}
+
+LegacyRiskyNotice HyperCoreOrchestrator::DetectLegacyRiskyEnabledItemsSync(TweakEngine& tweakEngine) const {
+    LegacyRiskyNotice notice{};
+    const HardwareSnapshot hw = HardwareProbe::DetectFast();
+    const CompatReport compat = RunCompatScanSync();
+    const DriftReport drift = RunDriftCheckSync();
+    const std::vector<HyperCorePlanItem> catalog = BuildLiveCatalogSync(tweakEngine, hw, &compat, &drift);
+
+    for (const auto& it : catalog) {
+        const bool isLiveOn = (it.liveState == HyperCoreItemLiveState::Applied) || it.activeOutsideGate;
+        if (!isLiveOn) {
+            continue;
+        }
+        if (it.affects != TweakAffects::None || !it.safeSet || it.activeOutsideGate) {
+            notice.items.push_back(it);
+        }
+    }
+
+    notice.count = static_cast<int>(notice.items.size());
+    if (notice.count > 0) {
+        notice.bannerTextVi = L"Phát hiện " + std::to_wstring(notice.count) +
+                              L" tinh chỉnh đang bật có thể ảnh hưởng ổn định hệ thống — bấm Xem và khôi phục nếu cần.";
+    }
+    return notice;
+}
+
+OfflineRecoverySnapshot HyperCoreOrchestrator::ExportOfflineRecoverySnapshot() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    EnsureLoadedLocked();
+    OfflineRecoverySnapshot snap{};
+    snap.origPowerSchemeGuid = backup_.origPowerSchemeGuid;
+
+    snap.regEntries.reserve(backup_.regLayers.size());
+    for (const auto& [k, r] : backup_.regLayers) {
+        OfflineRecoveryRegEntry e{};
+        e.hiveName = r.hiveName;
+        e.subKey = r.subKey;
+        e.valueName = r.valueName;
+        e.origExisted = r.origExisted;
+        e.origType = r.origType;
+        e.origDword = r.origDword;
+        e.origStr = r.origStr;
+        snap.regEntries.push_back(std::move(e));
+    }
+
+    snap.serviceEntries.reserve(backup_.serviceLayers.size());
+    for (const auto& [k, s] : backup_.serviceLayers) {
+        OfflineRecoveryServiceEntry e{};
+        e.name = s.name;
+        e.origStartType = s.origStartType;
+        e.origWasRunning = s.origWasRunning;
+        snap.serviceEntries.push_back(std::move(e));
+    }
+    return snap;
+}
+
+bool HyperCoreOrchestrator::EnsureSessionVssBeforeApplySync(std::wstring* outStatusVi) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (sessionVssAttempted_) {
+            if (outStatusVi != nullptr && !sessionVssReady_) {
+                *outStatusVi = L"Không tạo được điểm khôi phục hệ thống trong phiên này: chỉ cho phép áp nhóm Cơ bản an toàn kèm sao lưu Registry.";
+            }
+            return sessionVssReady_;
+        }
+    }
+
+    const HybridOpResult vssRes = VoltHybridVssEngine::CreateBackupSync(
+        VoltHybridVssEngine::GenerateDefaultName(L"VOLT_Truoc_Khi_Toi_Uu"),
+        false,
+        nullptr);
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    sessionVssAttempted_ = true;
+    sessionVssReady_ = vssRes.success;
+    if (outStatusVi != nullptr) {
+        if (vssRes.success) {
+            *outStatusVi = L"Đã tạo điểm khôi phục hệ thống an toàn trước khi tối ưu.";
+        } else {
+            *outStatusVi = L"Không tạo được điểm khôi phục hệ thống: chỉ cho phép áp nhóm Cơ bản an toàn kèm sao lưu Registry.";
+        }
+    }
+    return sessionVssReady_;
+}
+
+void HyperCoreOrchestrator::ResetSessionVssFlagForTest() noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    sessionVssAttempted_ = false;
+    sessionVssReady_ = false;
 }
 
 } // namespace volt

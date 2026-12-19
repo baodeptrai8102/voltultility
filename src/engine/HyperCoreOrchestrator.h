@@ -10,6 +10,7 @@
 
 #include "core/HardwareProfileDetector.h"
 #include "engine/HardwareProbe.h"
+#include "engine/TweakTypes.h"
 
 #include <array>
 #include <atomic>
@@ -54,6 +55,8 @@ enum class HyperCorePreset : int {
     Emulator = 2,
     BatteryBalance = 3,
     WorkStream = 4,
+    Office = 5,
+    DesktopPc = 6,
 };
 
 enum class HyperCoreItemLiveState : int {
@@ -91,6 +94,13 @@ struct HyperCorePlanItem {
     std::wstring lockReason;
     HyperCoreItemLiveState liveState = HyperCoreItemLiveState::NotApplied;
     bool draftSelected = false;
+    TweakAffects affects = TweakAffects::None;
+    bool safeSet = false;         // Fail-safe default FALSE — tiers/presets ONLY auto-select safeSet && affects==None!
+    bool expertOnly = false;
+    bool requiresConfirmRevert = false;
+    bool requiresNetProbe = false;
+    bool activeOutsideGate = false;
+    std::string addedInVersion = "baseline";
     std::string lastBeforeVal;
     std::string lastAfterVal;
     std::vector<std::wstring> targetServices; // For real PID-based ProcessForecastResult
@@ -238,6 +248,41 @@ struct Stage2CatalogAudit {
     ProcessForecastResult highTierForecast{};
     bool allPassed = false;
     std::wstring report;
+};
+
+struct EnginePowerGuidAuditEntry {
+    std::string owner;
+    std::string subgroupGuid;
+    std::string settingGuid;
+    bool supportedOnActiveScheme = false;
+};
+
+struct LegacyRiskyNotice {
+    int count = 0;
+    std::vector<HyperCorePlanItem> items;
+    std::wstring bannerTextVi;
+};
+
+struct OfflineRecoveryRegEntry {
+    std::string hiveName; // "HKLM" or "HKCU"
+    std::wstring subKey;
+    std::wstring valueName;
+    bool origExisted = false;
+    DWORD origType = REG_DWORD;
+    DWORD origDword = 0;
+    std::wstring origStr;
+};
+
+struct OfflineRecoveryServiceEntry {
+    std::wstring name;
+    DWORD origStartType = SERVICE_DEMAND_START;
+    bool origWasRunning = false;
+};
+
+struct OfflineRecoverySnapshot {
+    std::string origPowerSchemeGuid;
+    std::vector<OfflineRecoveryRegEntry> regEntries;
+    std::vector<OfflineRecoveryServiceEntry> serviceEntries;
 };
 
 // Wave 52 Single Source of Truth for HYPERCORE + Layered Ownership Map (Original -> HyperCore -> Overdrive).
@@ -405,9 +450,14 @@ public:
                                  bool& outNeedsReboot,
                                  std::wstring& outLastUpdated);
 
-    // Stage 1 & Stage 2 Self-Tests
+    // Stage 1 & Stage 2 Self-Tests + Wave 53 Part A SafetyNet Hooks
     static bool RunLayeredOwnershipSelfTestSync(std::wstring& outReport);
     Stage2CatalogAudit BuildStage2VerificationSummarySync(TweakEngine& tweakEngine);
+    static std::vector<EnginePowerGuidAuditEntry> AuditEnginePowerCfgGuidsSync();
+    LegacyRiskyNotice DetectLegacyRiskyEnabledItemsSync(TweakEngine& tweakEngine) const;
+    OfflineRecoverySnapshot ExportOfflineRecoverySnapshot() const;
+    bool EnsureSessionVssBeforeApplySync(std::wstring* outStatusVi = nullptr);
+    void ResetSessionVssFlagForTest() noexcept;
 
 private:
     HyperCoreOrchestrator();
@@ -526,6 +576,8 @@ private:
     mutable PersistentStateStore state_{};
     bool overdriveActive_ = false;
     std::wstring overdriveTimestamp_;
+    bool sessionVssAttempted_ = false;
+    bool sessionVssReady_ = false;
 
     mutable std::mutex timerMutex_;
     std::unordered_set<std::string> timerOwners_;

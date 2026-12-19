@@ -778,8 +778,18 @@ std::wstring BackupManager::GetWave52AuditLogPath() const {
     return GetConfigDir() + L"\\wave52_audit.log";
 }
 
+std::wstring BackupManager::GetWave53AuditLogPath() const {
+    return GetConfigDir() + L"\\wave53_audit.log";
+}
+
 std::wstring BackupManager::GetHyperCoreAuditLogPath() const {
     return GetConfigDir() + L"\\hypercore_audit.log";
+}
+
+std::wstring BackupManager::GetRecoveryRootDir() const {
+    const std::wstring dir = GetConfigDir() + L"\\recovery";
+    (void)::CreateDirectoryW(dir.c_str(), nullptr);
+    return dir;
 }
 
 std::wstring BackupManager::GetLastRestoreVerifyLogPath() const {
@@ -920,6 +930,14 @@ std::wstring BackupManager::GetWave51AuditLogPathLocked() const {
 
 std::wstring BackupManager::GetWave52AuditLogPathLocked() const {
     return configDir_ + L"\\wave52_audit.log";
+}
+
+std::wstring BackupManager::GetWave53AuditLogPathLocked() const {
+    return configDir_ + L"\\wave53_audit.log";
+}
+
+std::wstring BackupManager::GetExpertModePathLocked() const {
+    return configDir_ + L"\\expert_mode.json";
 }
 
 std::wstring BackupManager::GetHyperCoreAuditLogPathLocked() const {
@@ -1488,6 +1506,59 @@ bool BackupManager::WriteWave52AuditLog(bool builtStaticMtZeroWarn,
     }
     std::lock_guard<std::mutex> lock(mutex_);
     return AtomicWriteFile(GetWave52AuditLogPathLocked(), report);
+}
+
+bool BackupManager::WriteWave53AuditLog(const std::string& report) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return AtomicWriteFile(GetWave53AuditLogPathLocked(), report);
+}
+
+bool BackupManager::WriteWave53AuditLog(bool builtStaticMtZeroWarn,
+                                        bool partASafetyNetPass,
+                                        bool partBVersionBadgesPass,
+                                        bool partCInventoryHealthPass,
+                                        bool zeroIdleAndWhitelistPass,
+                                        const std::string& detailBlock) const {
+    std::string report;
+    report.reserve(640 + detailBlock.size());
+    report.append("Wave53BuiltStaticMtZeroWarn = ");
+    report.append(builtStaticMtZeroWarn ? "true\n" : "false\n");
+    report.append("Wave53PartASafetyNetVerified = ");
+    report.append(partASafetyNetPass ? "true\n" : "false\n");
+    report.append("Wave53PartBVersionAndNewBadgesVerified = ");
+    report.append(partBVersionBadgesPass ? "true\n" : "false\n");
+    report.append("Wave53PartCInventoryAndHealthCheckVerified = ");
+    report.append(partCInventoryHealthPass ? "true\n" : "false\n");
+    report.append("Wave53ZeroCpuIdleAndZeroWhitelistViolations = ");
+    report.append(zeroIdleAndWhitelistPass ? "true\n" : "false\n");
+    if (!detailBlock.empty()) {
+        report.append("\n");
+        report.append(detailBlock);
+        if (report.back() != '\n') {
+            report.push_back('\n');
+        }
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    return AtomicWriteFile(GetWave53AuditLogPathLocked(), report);
+}
+
+bool BackupManager::GetExpertModeEnabled() const {
+    std::string content;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!ReadWholeFile(GetExpertModePathLocked(), content)) {
+            return false; // Fail-safe default: Expert Mode OFF
+        }
+    }
+    return content.find("\"expertMode\": true") != std::string::npos ||
+           content.find("\"expertMode\":true") != std::string::npos;
+}
+
+bool BackupManager::SetExpertModeEnabled(bool enabled) const {
+    const std::string json = std::string("{\n  \"expertMode\": ") +
+                             (enabled ? "true" : "false") + "\n}\n";
+    std::lock_guard<std::mutex> lock(mutex_);
+    return AtomicWriteFile(GetExpertModePathLocked(), json);
 }
 
 bool BackupManager::AppendPartitionAuditLog(const std::string& entry) const {

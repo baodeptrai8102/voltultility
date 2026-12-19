@@ -1125,7 +1125,7 @@ int RunUninstallMode() {
                 nullptr,
                 nullptr,
                 FALSE,
-                CREATE_NO_WINDOW | DETACHED_PROCESS,
+                CREATE_NO_WINDOW,
                 nullptr,
                 nullptr,
                 &si,
@@ -1351,8 +1351,8 @@ int RunSilentUpgradeMode(const std::wstring& requestedDir) {
         return 1;
     }
 
-    // 1. Wait up to 15 seconds for any running VOLT.exe to exit cleanly
-    WaitForRunningVoltToExit(targetDir, 15000u);
+    // 1. Wait briefly for old VOLT.exe to exit cleanly, then close any lingering tray instance
+    WaitForRunningVoltToExit(targetDir, 4500u);
 
     // 2. Atomically extract VOLT.exe, preserve config/* & %ProgramData%\VOLT_Engine\vss_vault\,
     //    update Uninstall.exe & HKLM Uninstall\VOLTEngine_v3\DisplayVersion -> kVoltVersionFull

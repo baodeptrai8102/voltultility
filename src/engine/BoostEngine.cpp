@@ -81,9 +81,9 @@ constexpr GUID kGuidPerfBoostMode = {
     0xbe337238U, 0x0d82U, 0x4146U, {0xa9, 0x60, 0x4f, 0x37, 0x49, 0xd4, 0x70, 0xc7},
 };
 
-// PERFEPP (Energy Performance Preference): {36687f9e-e3a5-4dbf-b1dc-15eb381c50ef}
+// PERFEPP (Energy Performance Preference): {36687f9e-e3a5-4dbf-b1dc-15eb381c6863}
 constexpr GUID kGuidPerfEpp = {
-    0x36687f9eU, 0xe3a5U, 0x4dbfU, {0xb1, 0xdc, 0x15, 0xeb, 0x38, 0x1c, 0x50, 0xef},
+    0x36687f9eU, 0xe3a5U, 0x4dbfU, {0xb1, 0xdc, 0x15, 0xeb, 0x38, 0x1c, 0x68, 0x63},
 };
 
 // GUID_WLAN_SUBGROUP: {19cbb8fa-5279-450e-9fac-8a3d5fedd0c1}
@@ -2558,7 +2558,7 @@ TurboStatus BoostEngine::ActivateTurboSync(const TurboOptions& opts,
                                 modifiedPowerScheme_,
                                 kGuidSubgroupProcessor,
                                 kGuidProcThrottleMin,
-                                isDesktop ? 100u : 80u,
+                                isDesktop ? 100u : 5u,
                                 5u,
                                 "overdrive_proc_throttle_min")) {
                             wroteAnyPowerIndex = true;
@@ -2786,7 +2786,7 @@ TurboStatus BoostEngine::ActivateTurboSync(const TurboOptions& opts,
                         HKEY_LOCAL_MACHINE,
                         kRegMmSystemProfileSubKey,
                         kRegSysRespValue,
-                        0u,
+                        10u,
                         "overdrive_sys_responsiveness");
                 }
             }

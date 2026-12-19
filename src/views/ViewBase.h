@@ -533,6 +533,10 @@ public:
         (void)vk;
         return false;
     }
+    virtual bool OnKeyUp(WPARAM vk) {
+        (void)vk;
+        return false;
+    }
     virtual void OnDeactivate() {}
     virtual void OnDiscardDeviceResources() noexcept {}
     virtual bool WantsHandCursor() const noexcept { return false; }

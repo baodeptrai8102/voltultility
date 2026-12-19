@@ -118,6 +118,7 @@ public:
     bool OnMouseWheel(float delta, const D2D1_RECT_F& bounds) override;
     bool OnChar(wchar_t ch) override;
     bool OnKeyDown(WPARAM vk) override;
+    bool OnKeyUp(WPARAM vk) override;
     void OnDeactivate() override;
     void OnDiscardDeviceResources() noexcept override;
     bool WantsHandCursor() const noexcept override;

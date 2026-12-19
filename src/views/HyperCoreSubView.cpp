@@ -1,17 +1,84 @@
 #include "views/HyperCoreSubView.h"
 
-#include "ui/IconRenderer.h"
+#include "ui/Theme.h"
 
 #include <algorithm>
 #include <cmath>
-#include <string_view>
+#include <cwchar>
+#include <unordered_set>
 #include <utility>
 
 namespace volt {
-
 namespace {
 
 constexpr float kPi = 3.14159265358979323846f;
+
+constexpr float kOnboardingDurSec  = 0.70f;
+constexpr float kSliderSnapDurSec  = 0.18f;
+constexpr float kDrawerSlideDurSec = 0.26f;
+constexpr float kHoldConfirmDurSec = 0.90f;
+constexpr float kHoldReleaseDurSec = 0.16f;
+constexpr float kApplyStepDurSec   = 0.22f;
+constexpr float kDotFadeDurSec     = 0.70f;
+
+constexpr float kTopBarH           = 86.0f;
+constexpr float kAlertBarH         = 34.0f;
+constexpr float kBottomBarH        = 64.0f;
+constexpr float kSectionGap        = 10.0f;
+constexpr float kDrawerHeaderH     = 74.0f;
+constexpr float kScrollbarW        = 5.0f;
+
+constexpr std::array<const wchar_t*, 4> kSliderSnapLabels = {
+    L"Gốc",
+    L"Cơ bản",
+    L"Trung bình",
+    L"Cao",
+};
+
+constexpr std::array<const wchar_t*, 4> kPresetChipLabels = {
+    L"Game PC",
+    L"Giả lập",
+    L"Cân bằng pin",
+    L"Làm việc",
+};
+
+constexpr std::array<const wchar_t*, kHyperCoreZoneCount> kZoneShortLabels = {
+    L"Bộ xử lý",
+    L"Đồ họa",
+    L"Bộ nhớ",
+    L"Lưu trữ",
+    L"Mạng",
+    L"Windows lõi",
+    L"Game & Ứng dụng",
+    L"Lớp bảo vệ",
+    L"Nhiệt & Nguồn",
+};
+
+constexpr std::array<const wchar_t*, kHyperCoreZoneCount> kZoneHoverHints = {
+    L"Bộ xử lý: ưu tiên nhân xử lý, giảm độ trễ phản hồi và xung nhịp ổn định.",
+    L"Đồ họa: tối ưu hàng đợi khung hình, chế độ trình điều khiển và độ trễ hiển thị.",
+    L"Bộ nhớ: cân chỉnh tách nhóm dịch vụ và quản lý bộ nhớ theo dung lượng RAM thật.",
+    L"Lưu trữ: giữ ổ cứng SSD/NVMe phản hồi nhanh và cắt trạng thái ngủ sâu không cần thiết.",
+    L"Mạng: giảm độ trễ gói tin, bảo vệ tuyệt đối trình điều khiển Wi-Fi trên laptop.",
+    L"Windows lõi: giảm dịch vụ nền, tác vụ đo đạc và phần mềm hãng chạy ngầm.",
+    L"Game & Ứng dụng: ưu tiên tiến trình trò chơi, tắt lớp phủ và trình cập nhật nền.",
+    L"Lớp bảo vệ: tùy chọn rủi ro cao, luôn mặc định tắt và yêu cầu giữ 0,9 giây để xác nhận.",
+    L"Nhiệt & Nguồn: gói năng lượng, quản lý cổng kết nối và gợi ý cấu hình phần cứng.",
+};
+
+float EaseOutCubic(float t) noexcept {
+    const float u = 1.0f - (std::clamp)(t, 0.0f, 1.0f);
+    return 1.0f - u * u * u;
+}
+
+float EaseInOutCubic(float t) noexcept {
+    const float c = (std::clamp)(t, 0.0f, 1.0f);
+    if (c < 0.5f) {
+        return 4.0f * c * c * c;
+    }
+    const float f = -2.0f * c + 2.0f;
+    return 1.0f - (f * f * f) * 0.5f;
+}
 
 template <typename T>
 void SafeRelease(T*& ptr) noexcept {
@@ -21,231 +88,9 @@ void SafeRelease(T*& ptr) noexcept {
     }
 }
 
-struct TierBtnSpec {
-    DeepKernelTier tier;
-    const wchar_t* label;
-    const wchar_t* tag;
-};
-
-constexpr std::array<TierBtnSpec, 3> kTierBtnSpecs = {{
-    {DeepKernelTier::Basic,  L"Cơ bản",                 L"An toàn"},
-    {DeepKernelTier::Medium, L"Trung bình",             L"Cân bằng"},
-    {DeepKernelTier::High,   L"Cao — 54–70 Processes",  L"Tối đa FPS"}
-}};
-
-struct ModuleCardSpec {
-    const wchar_t* title;
-    const wchar_t* detail;
-    const wchar_t* subCheckALabel;
-    const wchar_t* subCheckBLabel;
-    const wchar_t* rightTag;
-};
-
-constexpr std::array<ModuleCardSpec, 6> kModuleSpecs = {{
-    {
-        L"Gỡ App rác Microsoft (Debloat)",
-        L"Gỡ 28+ ứng dụng UWP rác, bảo vệ 100% Store, Xbox và thành phần hệ thống lõi.",
-        L"Gỡ OneDrive",
-        nullptr,
-        L"28+ App UWP"
-    },
-    {
-        L"Giảm Process sâu (54–70) & Driver phụ",
-        L"Gộp tiến trình hệ thống theo RAM, tắt tác vụ nền và dịch vụ không cần thiết.",
-        L"Tắt Spooler",
-        L"Tắt Windows Update nền",
-        L"54–70 Proc"
-    },
-    {
-        L"Gỡ lớp bảo mật tăng tốc CPU",
-        L"Tắt ảo hóa bộ nhớ lõi và giới hạn giảm xung để đẩy cao khung hình game.",
-        L"Policy Defender",
-        L"Tắt Hypervisor",
-        L"Cần khởi động lại"
-    },
-    {
-        L"Đẩy tối đa CPU (PowrProf + Kernel)",
-        L"Mở khóa toàn bộ nhân CPU theo đúng 3 hồ sơ máy và tối ưu độ trễ nhân.",
-        L"Dynamic Priority Win32",
-        nullptr,
-        L"Win32 Native"
-    },
-    {
-        L"Đẩy tối đa GPU (HAGS + MSI + Hãng)",
-        L"Bật lập lịch phần cứng GPU, ngắt MSI và tinh chỉnh chuẩn từng hãng card.",
-        nullptr,
-        nullptr,
-        L"HAGS + MSI"
-    },
-    {
-        L"RAM, SSD NVMe & Mạng (3 Hồ sơ)",
-        L"Tối ưu bộ nhớ đệm, chống ngủ NVMe, giảm trễ Input & khóa driver Wi-Fi an toàn.",
-        L"Tắt Hibernation",
-        L"Tối ưu NIC LAN dây",
-        L"RAMMap + Sync64"
-    }
-}};
-
-ID2D1PathGeometry* BuildHexagonGeo(ID2D1Factory* factory, float radius) noexcept {
-    if (!factory) {
-        return nullptr;
-    }
-    ID2D1PathGeometry* geo = nullptr;
-    if (FAILED(factory->CreatePathGeometry(&geo)) || !geo) {
-        return nullptr;
-    }
-    ID2D1GeometrySink* sink = nullptr;
-    if (FAILED(geo->Open(&sink)) || !sink) {
-        geo->Release();
-        return nullptr;
-    }
-    for (int i = 0; i < 6; ++i) {
-        const float rad = (-90.0f + static_cast<float>(i) * 60.0f) * (kPi / 180.0f);
-        const D2D1_POINT_2F pt = D2D1::Point2F(radius * std::cos(rad), radius * std::sin(rad));
-        if (i == 0) {
-            sink->BeginFigure(pt, D2D1_FIGURE_BEGIN_HOLLOW);
-        } else {
-            sink->AddLine(pt);
-        }
-    }
-    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
-    const HRESULT hr = sink->Close();
-    sink->Release();
-    if (FAILED(hr)) {
-        geo->Release();
-        return nullptr;
-    }
-    return geo;
-}
-
-ID2D1PathGeometry* BuildInnerDiamondGeo(ID2D1Factory* factory, float radius) noexcept {
-    if (!factory) {
-        return nullptr;
-    }
-    ID2D1PathGeometry* geo = nullptr;
-    if (FAILED(factory->CreatePathGeometry(&geo)) || !geo) {
-        return nullptr;
-    }
-    ID2D1GeometrySink* sink = nullptr;
-    if (FAILED(geo->Open(&sink)) || !sink) {
-        geo->Release();
-        return nullptr;
-    }
-    sink->BeginFigure(D2D1::Point2F(0.0f, -radius), D2D1_FIGURE_BEGIN_HOLLOW);
-    sink->AddLine(D2D1::Point2F(radius, 0.0f));
-    sink->AddLine(D2D1::Point2F(0.0f, radius));
-    sink->AddLine(D2D1::Point2F(-radius, 0.0f));
-    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
-    const HRESULT hr = sink->Close();
-    sink->Release();
-    if (FAILED(hr)) {
-        geo->Release();
-        return nullptr;
-    }
-    return geo;
-}
-
-ID2D1PathGeometry* BuildPowerArcGeo(ID2D1Factory* factory, float radius) noexcept {
-    if (!factory) {
-        return nullptr;
-    }
-    ID2D1PathGeometry* geo = nullptr;
-    if (FAILED(factory->CreatePathGeometry(&geo)) || !geo) {
-        return nullptr;
-    }
-    ID2D1GeometrySink* sink = nullptr;
-    if (FAILED(geo->Open(&sink)) || !sink) {
-        geo->Release();
-        return nullptr;
-    }
-    const float startRad = -50.0f * (kPi / 180.0f);
-    const float endRad   = 230.0f * (kPi / 180.0f);
-    const D2D1_POINT_2F p0 = D2D1::Point2F(radius * std::cos(startRad), radius * std::sin(startRad));
-    const D2D1_POINT_2F p1 = D2D1::Point2F(radius * std::cos(endRad), radius * std::sin(endRad));
-
-    sink->BeginFigure(p0, D2D1_FIGURE_BEGIN_HOLLOW);
-    sink->AddArc(D2D1::ArcSegment(
-        p1,
-        D2D1::SizeF(radius, radius),
-        0.0f,
-        D2D1_SWEEP_DIRECTION_CLOCKWISE,
-        D2D1_ARC_SIZE_LARGE
-    ));
-    sink->EndFigure(D2D1_FIGURE_END_OPEN);
-
-    const HRESULT hr = sink->Close();
-    sink->Release();
-    if (FAILED(hr)) {
-        geo->Release();
-        return nullptr;
-    }
-    return geo;
-}
-
-ID2D1PathGeometry* BuildSpinnerArcGeo(ID2D1Factory* factory, float radius) noexcept {
-    if (!factory) {
-        return nullptr;
-    }
-    ID2D1PathGeometry* geo = nullptr;
-    if (FAILED(factory->CreatePathGeometry(&geo)) || !geo) {
-        return nullptr;
-    }
-    ID2D1GeometrySink* sink = nullptr;
-    if (FAILED(geo->Open(&sink)) || !sink) {
-        geo->Release();
-        return nullptr;
-    }
-    const float endRad = 150.0f * (kPi / 180.0f);
-    sink->BeginFigure(D2D1::Point2F(0.0f, -radius), D2D1_FIGURE_BEGIN_HOLLOW);
-    sink->AddArc(D2D1::ArcSegment(
-        D2D1::Point2F(radius * std::cos(endRad), radius * std::sin(endRad)),
-        D2D1::SizeF(radius, radius),
-        0.0f,
-        D2D1_SWEEP_DIRECTION_CLOCKWISE,
-        D2D1_ARC_SIZE_LARGE
-    ));
-    sink->EndFigure(D2D1_FIGURE_END_OPEN);
-
-    const HRESULT hr = sink->Close();
-    sink->Release();
-    if (FAILED(hr)) {
-        geo->Release();
-        return nullptr;
-    }
-    return geo;
-}
-
-ID2D1PathGeometry* BuildMiniCheckGeo(ID2D1Factory* factory) noexcept {
-    if (!factory) {
-        return nullptr;
-    }
-    ID2D1PathGeometry* geo = nullptr;
-    if (FAILED(factory->CreatePathGeometry(&geo)) || !geo) {
-        return nullptr;
-    }
-    ID2D1GeometrySink* sink = nullptr;
-    if (FAILED(geo->Open(&sink)) || !sink) {
-        geo->Release();
-        return nullptr;
-    }
-    sink->BeginFigure(D2D1::Point2F(-3.4f, 0.2f), D2D1_FIGURE_BEGIN_HOLLOW);
-    sink->AddLine(D2D1::Point2F(-1.0f, 2.7f));
-    sink->AddLine(D2D1::Point2F(3.6f, -2.5f));
-    sink->EndFigure(D2D1_FIGURE_END_OPEN);
-
-    const HRESULT hr = sink->Close();
-    sink->Release();
-    if (FAILED(hr)) {
-        geo->Release();
-        return nullptr;
-    }
-    return geo;
-}
-
-IDWriteTextFormat* CreateTrimmedFormat(IDWriteFactory* dw,
-                                       float fontSize,
-                                       DWRITE_FONT_WEIGHT weight,
-                                       IDWriteInlineObject** outEllipsis) noexcept {
+IDWriteTextFormat* CreateFmt(IDWriteFactory* dw,
+                             float sizePx,
+                             DWRITE_FONT_WEIGHT weight) noexcept {
     if (!dw) {
         return nullptr;
     }
@@ -256,7 +101,7 @@ IDWriteTextFormat* CreateTrimmedFormat(IDWriteFactory* dw,
         weight,
         DWRITE_FONT_STYLE_NORMAL,
         DWRITE_FONT_STRETCH_NORMAL,
-        fontSize,
+        sizePx,
         L"vi-VN",
         &fmt
     );
@@ -267,120 +112,208 @@ IDWriteTextFormat* CreateTrimmedFormat(IDWriteFactory* dw,
             weight,
             DWRITE_FONT_STYLE_NORMAL,
             DWRITE_FONT_STRETCH_NORMAL,
-            fontSize,
+            sizePx,
             L"vi-VN",
             &fmt
         );
     }
-    if (FAILED(hr) || !fmt) {
-        return nullptr;
-    }
-    fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-    fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-
-    if (outEllipsis != nullptr) {
-        IDWriteInlineObject* sign = nullptr;
-        if (SUCCEEDED(dw->CreateEllipsisTrimmingSign(fmt, &sign)) && sign) {
-            const DWRITE_TRIMMING trim{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0u, 0u};
-            fmt->SetTrimming(&trim, sign);
-            *outEllipsis = sign;
+    if (SUCCEEDED(hr) && fmt) {
+        fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        IDWriteInlineObject* ellipsis = nullptr;
+        if (SUCCEEDED(dw->CreateEllipsisTrimmingSign(fmt, &ellipsis)) && ellipsis) {
+            DWRITE_TRIMMING trimming{};
+            trimming.granularity = DWRITE_TRIMMING_GRANULARITY_CHARACTER;
+            (void)fmt->SetTrimming(&trimming, ellipsis);
+            ellipsis->Release();
         }
     }
     return fmt;
 }
 
-float MeasureStaticWidth(IDWriteFactory* dw, std::wstring_view text, IDWriteTextFormat* fmt) noexcept {
-    if (!dw || !fmt || text.empty()) {
-        return 0.0f;
-    }
-    IDWriteTextLayout* layout = nullptr;
-    if (FAILED(dw->CreateTextLayout(
-            text.data(),
-            static_cast<UINT32>(text.size()),
-            fmt,
-            1200.0f,
-            40.0f,
-            &layout)) || !layout) {
-        return 0.0f;
-    }
-    DWRITE_TEXT_METRICS tm{};
-    float w = 0.0f;
-    if (SUCCEEDED(layout->GetMetrics(&tm))) {
-        w = std::ceil(tm.widthIncludingTrailingWhitespace);
-    }
-    layout->Release();
-    return w;
-}
-
-ID2D1LinearGradientBrush* CreateTwoStopGradient(ID2D1HwndRenderTarget* rt,
-                                                const D2D1_COLOR_F& c0,
-                                                const D2D1_COLOR_F& c1) noexcept {
+ID2D1LinearGradientBrush* CreateVertGrad(ID2D1RenderTarget* rt,
+                                         const D2D1_COLOR_F& topCol,
+                                         const D2D1_COLOR_F& botCol) noexcept {
     if (!rt) {
         return nullptr;
     }
     const D2D1_GRADIENT_STOP stops[2] = {
-        {0.0f, c0},
-        {1.0f, c1}
+        {0.0f, topCol},
+        {1.0f, botCol},
     };
-    ID2D1GradientStopCollection* stopCol = nullptr;
-    if (FAILED(rt->CreateGradientStopCollection(stops, 2, &stopCol)) || !stopCol) {
+    ID2D1GradientStopCollection* coll = nullptr;
+    if (FAILED(rt->CreateGradientStopCollection(stops, 2, &coll)) || !coll) {
         return nullptr;
     }
-    ID2D1LinearGradientBrush* brush = nullptr;
+    ID2D1LinearGradientBrush* br = nullptr;
     const D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES props = D2D1::LinearGradientBrushProperties(
         D2D1::Point2F(0.0f, 0.0f),
-        D2D1::Point2F(100.0f, 0.0f)
+        D2D1::Point2F(0.0f, 1.0f)
     );
-    const HRESULT hr = rt->CreateLinearGradientBrush(props, stopCol, &brush);
-    stopCol->Release();
-    if (FAILED(hr) || !brush) {
-        return nullptr;
-    }
-    return brush;
+    (void)rt->CreateLinearGradientBrush(props, coll, &br);
+    coll->Release();
+    return br;
 }
 
-void DrawCornerBracket(const UiResources& ui,
-                       float vx,
-                       float vy,
-                       float dx,
-                       float dy,
-                       const D2D1_COLOR_F& color,
-                       ID2D1StrokeStyle* stroke) noexcept {
-    if (!ui.rt || !ui.brush) {
+void FillGradRoundRect(const UiResources& ui,
+                       ID2D1LinearGradientBrush* br,
+                       const D2D1_RECT_F& r,
+                       float radius,
+                       const D2D1_COLOR_F& fallback) noexcept {
+    if (!ui.rt || r.right <= r.left || r.bottom <= r.top) {
         return;
     }
-    const D2D1_COLOR_F eff = draw::ApplyContentAlpha(ui, color);
-    if (eff.a <= 0.001f) {
+    const float op = (std::clamp)(ui.contentAlpha, 0.0f, 1.0f);
+    if (op <= 0.001f) {
         return;
     }
-    ui.brush->SetColor(eff);
-    ui.rt->DrawLine(D2D1::Point2F(vx, vy + dy), D2D1::Point2F(vx, vy), ui.brush, 1.4f, stroke);
-    ui.rt->DrawLine(D2D1::Point2F(vx, vy), D2D1::Point2F(vx + dx, vy), ui.brush, 1.4f, stroke);
+    if (br) {
+        br->SetStartPoint(D2D1::Point2F(r.left, r.top));
+        br->SetEndPoint(D2D1::Point2F(r.left, r.bottom));
+        br->SetOpacity(op);
+        ui.rt->FillRoundedRectangle(D2D1::RoundedRect(r, radius, radius), br);
+    } else {
+        draw::FillRoundRect(ui, r, radius, fallback);
+    }
 }
 
-D2D1_COLOR_F TierDotColor(DeepKernelTier tier) noexcept {
-    switch (tier) {
-        case DeepKernelTier::Basic:  return Theme::HC32_TIER1_ACCENT;
-        case DeepKernelTier::Medium: return Theme::HC32_TIER2_ACCENT;
-        case DeepKernelTier::High:
-        default:                     return Theme::HC32_TIER3_END;
+void AddLineSeg(ID2D1GeometrySink* sink, float x1, float y1, float x2, float y2) noexcept {
+    sink->BeginFigure(D2D1::Point2F(x1, y1), D2D1_FIGURE_BEGIN_HOLLOW);
+    sink->AddLine(D2D1::Point2F(x2, y2));
+    sink->EndFigure(D2D1_FIGURE_END_OPEN);
+}
+
+void AddRectWire(ID2D1GeometrySink* sink, float l, float t, float r, float b) noexcept {
+    sink->BeginFigure(D2D1::Point2F(l, t), D2D1_FIGURE_BEGIN_HOLLOW);
+    sink->AddLine(D2D1::Point2F(r, t));
+    sink->AddLine(D2D1::Point2F(r, b));
+    sink->AddLine(D2D1::Point2F(l, b));
+    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+}
+
+std::wstring FormatRiskVietnamese(HyperCoreRisk risk) {
+    switch (risk) {
+    case HyperCoreRisk::Safe:  return L"An toàn";
+    case HyperCoreRisk::Warn:  return L"Cảnh báo";
+    case HyperCoreRisk::Risky: return L"Rủi ro";
+    default:                   return L"An toàn";
+    }
+}
+
+std::wstring CleanHardwareDisplayText(std::wstring s) {
+    static constexpr std::array<std::wstring_view, 4> kTokens = {
+        L"(R)", L"(TM)", L"(r)", L"(tm)"
+    };
+    for (std::wstring_view tok : kTokens) {
+        size_t pos = 0;
+        while ((pos = s.find(tok, pos)) != std::wstring::npos) {
+            s.erase(pos, tok.size());
+        }
+    }
+    size_t dbl = 0;
+    while ((dbl = s.find(L"  ", dbl)) != std::wstring::npos) {
+        s.erase(dbl, 1u);
+    }
+    while (!s.empty() && s.front() == L' ') {
+        s.erase(s.begin());
+    }
+    while (!s.empty() && s.back() == L' ') {
+        s.pop_back();
+    }
+    return s;
+}
+
+std::wstring FormatShortCpuName(const std::wstring& raw) {
+    if (raw.empty()) {
+        return L"Bộ xử lý";
+    }
+    std::wstring s = CleanHardwareDisplayText(raw);
+    const size_t atPos = s.find(L'@');
+    if (atPos != std::wstring::npos && atPos > 4u) {
+        s.resize(atPos);
+    }
+    while (!s.empty() && s.back() == L' ') {
+        s.pop_back();
+    }
+    if (s.size() > 22u) {
+        const size_t corePos = s.find(L"Core");
+        if (corePos != std::wstring::npos) {
+            s = s.substr(corePos);
+        } else {
+            const size_t ryzenPos = s.find(L"Ryzen");
+            if (ryzenPos != std::wstring::npos) {
+                s = s.substr(ryzenPos);
+            }
+        }
+    }
+    if (s.size() > 22u) {
+        s.resize(22u);
+    }
+    return s;
+}
+
+std::wstring FormatDouble1(double v, const wchar_t* unit) {
+    wchar_t buf[64]{};
+    ::swprintf_s(buf, L"%.1f %s", v, unit);
+    return buf;
+}
+
+std::wstring FormatDouble2(double v, const wchar_t* unit) {
+    wchar_t buf[64]{};
+    ::swprintf_s(buf, L"%.2f %s", v, unit);
+    return buf;
+}
+
+std::wstring FormatBootSec(int64_t ms) {
+    if (ms < 0) {
+        return L"Chưa có dữ liệu";
+    }
+    wchar_t buf[64]{};
+    ::swprintf_s(buf, L"%.1f giây", static_cast<double>(ms) / 1000.0);
+    return buf;
+}
+
+float ComputeItemRowHeight(const HyperCorePlanItem& item) noexcept {
+    if (!item.applicable || item.locked) {
+        return 88.0f;
+    }
+    if (item.risk == HyperCoreRisk::Risky && !item.viRiskNote.empty()) {
+        return 106.0f;
+    }
+    return 82.0f;
+}
+
+bool IsLiveApplied(HyperCoreItemLiveState s) noexcept {
+    return s == HyperCoreItemLiveState::Applied || s == HyperCoreItemLiveState::Partial;
+}
+
+int LevelToSnapIndex(HyperCoreLevel lvl) noexcept {
+    switch (lvl) {
+    case HyperCoreLevel::Original: return 0;
+    case HyperCoreLevel::Basic:    return 1;
+    case HyperCoreLevel::Medium:   return 2;
+    case HyperCoreLevel::High:     return 3;
+    case HyperCoreLevel::Custom:
+    default:                       return 2;
+    }
+}
+
+HyperCoreLevel SnapIndexToLevel(int idx) noexcept {
+    switch ((std::clamp)(idx, 0, 3)) {
+    case 0:  return HyperCoreLevel::Original;
+    case 1:  return HyperCoreLevel::Basic;
+    case 2:  return HyperCoreLevel::Medium;
+    case 3:  return HyperCoreLevel::High;
+    default: return HyperCoreLevel::Original;
     }
 }
 
 } // namespace
 
-// ============================================================================
-// Lifecycle & Public State
-// ============================================================================
-
 HyperCoreSubView::HyperCoreSubView() {
-    status_.machineProfile  = HyperCoreMachineProfile::Laptop;
-    status_.wifiDriverLocked = true;
-    status_.networkDriverLocked = true;
-    status_.hardwareBadge   = HardwareProfileDetector::ProfileDisplayBadge(HyperCoreMachineProfile::Laptop);
-    status_.gpuVendorLabel  = L"Đang nhận diện GPU";
-    status_.activePowerSchemeName = L"Đang đọc gói nguồn...";
+    for (size_t i = 0; i < kHyperCoreZoneCount; ++i) {
+        zoneSnapshots_[i].zone = static_cast<HyperCoreZoneId>(i);
+        zoneSnapshots_[i].viTitle = kZoneShortLabels[i];
+    }
 }
 
 HyperCoreSubView::~HyperCoreSubView() {
@@ -392,338 +325,192 @@ void HyperCoreSubView::SetCallbacks(HyperCoreSubViewCallbacks cb) {
     callbacks_ = std::move(cb);
 }
 
-void HyperCoreSubView::SetStatus(const DeepKernelStatus& status) {
-    const bool wasActive = status_.active;
-    status_ = status;
-    if (status_.active && (!wasActive || !userEditedSelection_)) {
-        selection_ = status_.applied;
-        userEditedSelection_ = false;
+void HyperCoreSubView::SetCatalogData(std::vector<HyperCorePlanItem> items,
+                                      const std::wstring& machineRecommendation,
+                                      HyperCorePreset recommendedPreset) {
+    items_ = std::move(items);
+    machineRecommendation_ = machineRecommendation;
+    recommendedPreset_ = recommendedPreset;
+    currentLevel_ = HyperCoreOrchestrator::InferDraftLevel(items_);
+    if (currentLevel_ != HyperCoreLevel::Custom) {
+        const float target = static_cast<float>(LevelToSnapIndex(currentLevel_));
+        sliderVisualPos_ = target;
+        sliderAnimStart_ = target;
+        sliderAnimTarget_ = target;
+        sliderAnimating_ = false;
     }
-    // Hard UI double-lock: never permit subDesktopLanNicTuning on Laptop or DesktopWifi
-    if (IsNicLockedOnCurrentProfile()) {
-        selection_.subDesktopLanNicTuning = false;
+    RecomputeZonesAndSummary();
+    RebuildZoneFilteredIndices();
+}
+
+void HyperCoreSubView::SetForecast(const ProcessForecastResult& forecast) {
+    forecast_ = forecast;
+    RecomputeZonesAndSummary();
+}
+
+void HyperCoreSubView::SetLayerStack(const LayerStackInfo& stack) {
+    layerStack_ = stack;
+}
+
+void HyperCoreSubView::SetHealthGateReport(const HealthGateReport& report) {
+    healthGate_ = report;
+}
+
+void HyperCoreSubView::SetDriftReport(const DriftReport& report) {
+    drift_ = report;
+    RecomputeZonesAndSummary();
+}
+
+void HyperCoreSubView::SetCompatReport(const CompatReport& report) {
+    compat_ = report;
+    RecomputeZonesAndSummary();
+}
+
+void HyperCoreSubView::SetHardwareContext(const HardwareSnapshot& hw,
+                                          const HardwareProfile& profile,
+                                          const GameConfigSummary& games,
+                                          const BiosRecommendations& bios) {
+    hwSnapshot_ = hw;
+    hwProfile_ = profile;
+    gameSummary_ = games;
+    biosRecs_ = bios;
+    RecomputeZonesAndSummary();
+}
+
+void HyperCoreSubView::SetTelemetryBefore(const HyperCoreTelemetrySnapshot& snap) {
+    beforeTelemetry_ = snap;
+    ComputeStoppedProcessDots();
+}
+
+void HyperCoreSubView::SetTelemetryAfter(const HyperCoreTelemetrySnapshot& snap) {
+    afterTelemetry_ = snap;
+    ComputeStoppedProcessDots();
+    if (beforeTelemetry_.valid && afterTelemetry_.valid) {
+        dotFadeActive_ = true;
+        dotFadeElapsed_ = 0.0f;
+    }
+}
+
+void HyperCoreSubView::SetApplyProgress(const HyperCoreApplyProgress& progress) {
+    applying_ = (progress.totalSteps > 0 && progress.stepIndex <= progress.totalSteps);
+    if (applying_ && progress.stepIndex > 0) {
+        const size_t zIdx = static_cast<size_t>(progress.currentZone);
+        if (zIdx < kHyperCoreZoneCount) {
+            if (applyProgress_.currentZone != progress.currentZone && applyProgress_.stepIndex > 0) {
+                const size_t prevZ = static_cast<size_t>(applyProgress_.currentZone);
+                if (prevZ < kHyperCoreZoneCount) {
+                    zoneCompletedInApply_[prevZ] = true;
+                }
+            }
+            applyStepZone_ = progress.currentZone;
+            applyStepAnimActive_ = true;
+            applyStepElapsed_ = 0.0f;
+        }
+    }
+    applyProgress_ = progress;
+}
+
+void HyperCoreSubView::SetApplyResult(const HyperCoreApplyResult& result) {
+    applying_ = false;
+    applyStepAnimActive_ = false;
+    zoneCompletedInApply_.fill(false);
+    hasApplyResult_ = true;
+    lastApplyResult_ = result;
+    vssFailedPromptOpen_ = false;
+    vssFailedReason_.clear();
+    SwitchRightMode(RightPaneMode::ResultsAndTelemetry, true);
+}
+
+void HyperCoreSubView::SetVssFailedPrompt(bool open, const std::wstring& reason) {
+    vssFailedPromptOpen_ = open;
+    vssFailedReason_ = reason;
+}
+
+void HyperCoreSubView::SetBusy(bool busy, const std::wstring& statusText) {
+    busy_ = busy;
+    busyText_ = statusText;
+    if (!busy) {
+        applying_ = false;
+    }
+}
+
+void HyperCoreSubView::SetPresentMonAvailable(bool available) noexcept {
+    presentMonAvailable_ = available;
+}
+
+void HyperCoreSubView::SetFpsResult(const GameFpsMeasurementResult& beforeFps,
+                                    const GameFpsMeasurementResult& afterFps) {
+    beforeFps_ = beforeFps;
+    afterFps_ = afterFps;
+}
+
+void HyperCoreSubView::StartOnboardingScanAnimation() noexcept {
+    onboardingAnimActive_ = true;
+    onboardingElapsed_ = 0.0f;
+}
+
+void HyperCoreSubView::SetStatus(const DeepKernelStatus& status) {
+    legacyStatus_ = status;
+    if (!layerStack_.hyperCoreActive && status.active) {
+        layerStack_.hyperCoreActive = true;
     }
 }
 
 void HyperCoreSubView::SetHasHybridBaseline(bool hasBaseline) noexcept {
     hasHybridBaseline_ = hasBaseline;
-}
-
-void HyperCoreSubView::SetBusy(bool busy, const std::wstring& statusText) {
-    busy_     = busy;
-    busyText_ = statusText;
-    if (!busy_) {
-        busySpinnerDeg_ = 0.0f;
-    } else {
-        pressed_ = {};
+    if (hasBaseline) {
+        layerStack_.hasOriginalBackup = true;
     }
 }
 
-bool HyperCoreSubView::IsNicLockedOnCurrentProfile() const noexcept {
-    return status_.wifiDriverLocked || status_.machineProfile != HyperCoreMachineProfile::DesktopLan;
+bool HyperCoreSubView::IsActive() const noexcept {
+    return layerStack_.hyperCoreActive || legacyStatus_.active;
 }
-
-std::wstring HyperCoreSubView::BuildNicLockNoticeReason() const {
-    if (status_.machineProfile == HyperCoreMachineProfile::DesktopWifi) {
-        return L"PC dùng Wi-Fi — Đã khóa tối ưu NIC để chống rớt mạng và lỗi Driver Wi-Fi.";
-    }
-    return L"Đã khóa trên Laptop/Wi-Fi để chống mất mạng và lỗi Driver.";
-}
-
-bool HyperCoreSubView::IsModuleSelected(int idx) const noexcept {
-    switch (idx) {
-        case 0: return selection_.mod1Debloat;
-        case 1: return selection_.mod2DeepProcessStrip;
-        case 2: return selection_.mod3SecurityStrip;
-        case 3: return selection_.mod4MaxCpu;
-        case 4: return selection_.mod5MaxGpu;
-        case 5: return selection_.mod6RamNvmeInput;
-        default: return false;
-    }
-}
-
-bool HyperCoreSubView::IsModuleApplied(int idx) const noexcept {
-    if (!status_.active) {
-        return false;
-    }
-    switch (idx) {
-        case 0: return status_.applied.mod1Debloat;
-        case 1: return status_.applied.mod2DeepProcessStrip;
-        case 2: return status_.applied.mod3SecurityStrip;
-        case 3: return status_.applied.mod4MaxCpu;
-        case 4: return status_.applied.mod5MaxGpu;
-        case 5: return status_.applied.mod6RamNvmeInput;
-        default: return false;
-    }
-}
-
-void HyperCoreSubView::ToggleModule(int idx) noexcept {
-    switch (idx) {
-        case 0:
-            selection_.mod1Debloat = !selection_.mod1Debloat;
-            if (!selection_.mod1Debloat) {
-                selection_.subRemoveOneDrive = false;
-            }
-            break;
-        case 1:
-            selection_.mod2DeepProcessStrip = !selection_.mod2DeepProcessStrip;
-            if (!selection_.mod2DeepProcessStrip) {
-                selection_.subDisableSpooler = false;
-                selection_.subDisableWindowsUpdate = false;
-            }
-            break;
-        case 2:
-            selection_.mod3SecurityStrip = !selection_.mod3SecurityStrip;
-            if (!selection_.mod3SecurityStrip) {
-                selection_.subDefenderPolicy = false;
-                selection_.subDisableHypervisor = false;
-            }
-            break;
-        case 3:
-            selection_.mod4MaxCpu = !selection_.mod4MaxCpu;
-            break;
-        case 4:
-            selection_.mod5MaxGpu = !selection_.mod5MaxGpu;
-            break;
-        case 5:
-            selection_.mod6RamNvmeInput = !selection_.mod6RamNvmeInput;
-            if (!selection_.mod6RamNvmeInput) {
-                selection_.subDisableHibernation = false;
-                selection_.subDesktopLanNicTuning = false;
-            }
-            break;
-        default:
-            break;
-    }
-    userEditedSelection_ = true;
-}
-
-bool HyperCoreSubView::HasSubCheckA(int idx) const noexcept {
-    return idx == 0 || idx == 1 || idx == 2 || idx == 3 || idx == 5;
-}
-
-bool HyperCoreSubView::HasSubCheckB(int idx) const noexcept {
-    return idx == 1 || idx == 2 || idx == 5;
-}
-
-bool HyperCoreSubView::IsSubCheckAEnabled(int idx) const noexcept {
-    switch (idx) {
-        case 0: return selection_.subRemoveOneDrive;
-        case 1: return selection_.subDisableSpooler;
-        case 2: return selection_.subDefenderPolicy;
-        case 3: return selection_.modDynamicPriority;
-        case 5: return selection_.subDisableHibernation;
-        default: return false;
-    }
-}
-
-bool HyperCoreSubView::IsSubCheckBEnabled(int idx) const noexcept {
-    switch (idx) {
-        case 1: return selection_.subDisableWindowsUpdate;
-        case 2: return selection_.subDisableHypervisor;
-        case 5: return !IsNicLockedOnCurrentProfile() && selection_.subDesktopLanNicTuning;
-        default: return false;
-    }
-}
-
-void HyperCoreSubView::ToggleSubCheckA(int idx) noexcept {
-    switch (idx) {
-        case 0:
-            selection_.subRemoveOneDrive = !selection_.subRemoveOneDrive;
-            if (selection_.subRemoveOneDrive) {
-                selection_.mod1Debloat = true;
-            }
-            break;
-        case 1:
-            selection_.subDisableSpooler = !selection_.subDisableSpooler;
-            if (selection_.subDisableSpooler) {
-                selection_.mod2DeepProcessStrip = true;
-            }
-            break;
-        case 2:
-            selection_.subDefenderPolicy = !selection_.subDefenderPolicy;
-            if (selection_.subDefenderPolicy) {
-                selection_.mod3SecurityStrip = true;
-            }
-            break;
-        case 3:
-            selection_.modDynamicPriority = !selection_.modDynamicPriority;
-            break;
-        case 5:
-            selection_.subDisableHibernation = !selection_.subDisableHibernation;
-            if (selection_.subDisableHibernation) {
-                selection_.mod6RamNvmeInput = true;
-            }
-            break;
-        default:
-            break;
-    }
-    userEditedSelection_ = true;
-}
-
-void HyperCoreSubView::ToggleSubCheckB(int idx) {
-    switch (idx) {
-        case 1:
-            selection_.subDisableWindowsUpdate = !selection_.subDisableWindowsUpdate;
-            if (selection_.subDisableWindowsUpdate) {
-                selection_.mod2DeepProcessStrip = true;
-            }
-            userEditedSelection_ = true;
-            break;
-        case 2:
-            selection_.subDisableHypervisor = !selection_.subDisableHypervisor;
-            if (selection_.subDisableHypervisor) {
-                selection_.mod3SecurityStrip = true;
-            }
-            userEditedSelection_ = true;
-            break;
-        case 5:
-            if (IsNicLockedOnCurrentProfile()) {
-                selection_.subDesktopLanNicTuning = false;
-                if (callbacks_.onLockedNotice) {
-                    callbacks_.onLockedNotice(BuildNicLockNoticeReason());
-                }
-                return;
-            }
-            selection_.subDesktopLanNicTuning = !selection_.subDesktopLanNicTuning;
-            if (selection_.subDesktopLanNicTuning) {
-                selection_.mod6RamNvmeInput = true;
-            }
-            userEditedSelection_ = true;
-            break;
-        default:
-            break;
-    }
-}
-
-int HyperCoreSubView::CountSelectedModules() const noexcept {
-    int count = 0;
-    for (int i = 0; i < 6; ++i) {
-        if (IsModuleSelected(i)) {
-            ++count;
-        }
-    }
-    return count;
-}
-
-bool HyperCoreSubView::CanRollback() const noexcept {
-    return status_.active || status_.hasBackup || hasHybridBaseline_;
-}
-
-void HyperCoreSubView::OnDeactivate() {
-    hover_   = {};
-    pressed_ = {};
-}
-
-void HyperCoreSubView::OnDiscardDeviceResources() noexcept {
-    ReleaseDeviceResources();
-}
-
-bool HyperCoreSubView::WantsHandCursor() const noexcept {
-    if (busy_) {
-        return false;
-    }
-    if (hover_.kind == HitKind::BottomRollbackBtn && !CanRollback()) {
-        return false;
-    }
-    if (hover_.kind == HitKind::BottomApplyBtn && CountSelectedModules() == 0) {
-        return false;
-    }
-    return hover_.kind != HitKind::None;
-}
-
-bool HyperCoreSubView::UpdateAnimation(float dtSeconds) {
-    if (!busy_) {
-        return false;
-    }
-    const float dt = (std::clamp)(dtSeconds, 0.0f, 0.05f);
-    busySpinnerDeg_ = std::fmod(busySpinnerDeg_ + 360.0f * dt, 360.0f);
-    return true;
-}
-
-bool HyperCoreSubView::NeedsAnimation() const noexcept {
-    return busy_;
-}
-
-// ============================================================================
-// Cached D2D & DirectWrite Resources (ZERO Per-Frame Allocations in Render!)
-// ============================================================================
 
 void HyperCoreSubView::EnsureIndependentResources(const UiResources& ui) noexcept {
-    if (ui.factory && cachedFactory_ != ui.factory) {
-        SafeRelease(checkGeo_);
-        SafeRelease(spinnerArcGeo_);
-        SafeRelease(powerArcGeo_);
-        SafeRelease(hexInnerGeo_);
-        SafeRelease(hexOuterGeo_);
-        SafeRelease(cachedRoundStroke_);
-
+    if (ui.factory && ui.factory != cachedFactory_) {
+        ReleaseIndependentResources();
         cachedFactory_ = ui.factory;
-        const D2D1_STROKE_STYLE_PROPERTIES props = D2D1::StrokeStyleProperties(
+
+        const D2D1_STROKE_STYLE_PROPERTIES solidProps = D2D1::StrokeStyleProperties(
             D2D1_CAP_STYLE_ROUND,
             D2D1_CAP_STYLE_ROUND,
             D2D1_CAP_STYLE_ROUND,
-            D2D1_LINE_JOIN_ROUND
+            D2D1_LINE_JOIN_ROUND,
+            2.0f,
+            D2D1_DASH_STYLE_SOLID,
+            0.0f
         );
-        (void)ui.factory->CreateStrokeStyle(props, nullptr, 0, &cachedRoundStroke_);
-        hexOuterGeo_   = BuildHexagonGeo(ui.factory, 13.5f);
-        hexInnerGeo_   = BuildInnerDiamondGeo(ui.factory, 6.6f);
-        powerArcGeo_   = BuildPowerArcGeo(ui.factory, 5.8f);
-        spinnerArcGeo_ = BuildSpinnerArcGeo(ui.factory, 5.8f);
-        checkGeo_      = BuildMiniCheckGeo(ui.factory);
+        (void)cachedFactory_->CreateStrokeStyle(solidProps, nullptr, 0, &solidRoundStroke_);
+
+        const float dashes[2] = {4.0f, 3.0f};
+        const D2D1_STROKE_STYLE_PROPERTIES dashProps = D2D1::StrokeStyleProperties(
+            D2D1_CAP_STYLE_ROUND,
+            D2D1_CAP_STYLE_ROUND,
+            D2D1_CAP_STYLE_ROUND,
+            D2D1_LINE_JOIN_ROUND,
+            2.0f,
+            D2D1_DASH_STYLE_CUSTOM,
+            0.0f
+        );
+        (void)cachedFactory_->CreateStrokeStyle(dashProps, dashes, 2, &dashedStroke_);
+
+        BuildZoneGlyphGeometries(cachedFactory_);
     }
 
-    if (ui.dw && cachedDw_ != ui.dw) {
-        for (auto*& sign : ellipsisSigns_) {
-            SafeRelease(sign);
-        }
-        SafeRelease(fmtSubCheck_);
-        SafeRelease(fmtCardDetail_);
-        SafeRelease(fmtCardTitle_);
-        SafeRelease(fmtTierLabel_);
-        SafeRelease(fmtActionBtn_);
-        SafeRelease(fmtPillBold_);
-        SafeRelease(fmtBannerSub_);
-        SafeRelease(fmtBannerTitle_);
+    if (ui.dw && ui.dw != cachedDw_) {
+        SafeRelease(fmtTitle_);
+        SafeRelease(fmtBody_);
+        SafeRelease(fmtBodyBold_);
+        SafeRelease(fmtSmall_);
+        SafeRelease(fmtSmallBold_);
+        cachedDw_ = ui.dw;
 
-        cachedDw_       = ui.dw;
-        fmtBannerTitle_ = CreateTrimmedFormat(ui.dw, 17.0f, DWRITE_FONT_WEIGHT_BOLD,      &ellipsisSigns_[0]);
-        fmtBannerSub_   = CreateTrimmedFormat(ui.dw, 11.4f, DWRITE_FONT_WEIGHT_REGULAR,   &ellipsisSigns_[1]);
-        fmtPillBold_    = CreateTrimmedFormat(ui.dw, 10.4f, DWRITE_FONT_WEIGHT_SEMI_BOLD, &ellipsisSigns_[2]);
-        fmtActionBtn_   = CreateTrimmedFormat(ui.dw, 12.2f, DWRITE_FONT_WEIGHT_SEMI_BOLD, &ellipsisSigns_[3]);
-        fmtTierLabel_   = CreateTrimmedFormat(ui.dw, 12.2f, DWRITE_FONT_WEIGHT_SEMI_BOLD, &ellipsisSigns_[4]);
-        fmtCardTitle_   = CreateTrimmedFormat(ui.dw, 12.8f, DWRITE_FONT_WEIGHT_SEMI_BOLD, &ellipsisSigns_[5]);
-        fmtCardDetail_  = CreateTrimmedFormat(ui.dw, 11.2f, DWRITE_FONT_WEIGHT_REGULAR,   &ellipsisSigns_[6]);
-        fmtSubCheck_    = CreateTrimmedFormat(ui.dw, 11.0f, DWRITE_FONT_WEIGHT_MEDIUM,    &ellipsisSigns_[7]);
-
-        if (fmtBannerTitle_) {
-            const float w = MeasureStaticWidth(ui.dw, L"HYPERCORE EXTREME", fmtBannerTitle_);
-            if (w > 20.0f) {
-                cachedBannerTitleW_ = w;
-            }
-        }
-        if (fmtPillBold_) {
-            for (size_t i = 0; i < kModuleSpecs.size(); ++i) {
-                if (kModuleSpecs[i].rightTag != nullptr) {
-                    const float w = MeasureStaticWidth(ui.dw, kModuleSpecs[i].rightTag, fmtPillBold_);
-                    if (w > 12.0f) {
-                        cachedRightTagWidths_[i] = w + 6.0f;
-                    }
-                }
-            }
-            const float appliedW = MeasureStaticWidth(ui.dw, L"Đã áp dụng", fmtPillBold_);
-            if (appliedW > 12.0f) {
-                cachedAppliedBadgeW_ = appliedW + 16.0f;
-            }
-            const float tamperW = MeasureStaticWidth(ui.dw, L"Tamper bật", fmtPillBold_);
-            if (tamperW > 12.0f) {
-                cachedTamperTagW_ = tamperW + 6.0f;
-            }
-            const float prioW = MeasureStaticWidth(ui.dw, L"Priority BẬT", fmtPillBold_);
-            if (prioW > 12.0f) {
-                cachedPriorityBadgeW_ = prioW + 16.0f;
-            }
-        }
+        fmtTitle_     = CreateFmt(cachedDw_, 14.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+        fmtBody_      = CreateFmt(cachedDw_, 13.0f, DWRITE_FONT_WEIGHT_REGULAR);
+        fmtBodyBold_  = CreateFmt(cachedDw_, 13.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+        fmtSmall_     = CreateFmt(cachedDw_, 12.0f, DWRITE_FONT_WEIGHT_REGULAR);
+        fmtSmallBold_ = CreateFmt(cachedDw_, 12.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
     }
 }
 
@@ -731,1323 +518,2764 @@ void HyperCoreSubView::EnsureDeviceResources(const UiResources& ui) noexcept {
     if (!ui.rt) {
         return;
     }
-    if (cachedRt_ == ui.rt && brBannerBg_ && brPrimaryGrad_ && brPrimaryGradHover_ && brToggleOn_) {
+    if (ui.rt == cachedRt_ && brApplyPrimary_ && brApplyPrimaryHover_) {
         return;
     }
-
     ReleaseDeviceResources();
-    cachedRt_           = ui.rt;
-    brBannerBg_         = CreateTwoStopGradient(ui.rt, Theme::HC36_BANNER_TOP, Theme::HC36_BANNER_BOT);
-    brPrimaryGrad_      = CreateTwoStopGradient(ui.rt, Theme::AUTH36_BTN_GRAD_START, Theme::AUTH36_BTN_GRAD_END);
-    brPrimaryGradHover_ = CreateTwoStopGradient(ui.rt, Theme::ACCENT_PRESSED, Theme::ACCENT_HOVER);
-    brToggleOn_         = CreateTwoStopGradient(ui.rt, Theme::TOGGLE_ON_TOP, Theme::TOGGLE_ON_DEEP_BOT);
+    cachedRt_ = ui.rt;
+    brApplyPrimary_      = CreateVertGrad(ui.rt, Theme::BTN_PRIMARY_TOP, Theme::BTN_PRIMARY_BOTTOM);
+    brApplyPrimaryHover_ = CreateVertGrad(ui.rt, Theme::BTN_PRIMARY_HOVER_TOP, Theme::BTN_PRIMARY_HOVER_BOTTOM);
 }
 
 void HyperCoreSubView::ReleaseIndependentResources() noexcept {
-    for (auto*& sign : ellipsisSigns_) {
-        SafeRelease(sign);
+    for (auto*& geo : zoneGlyphs_) {
+        SafeRelease(geo);
     }
-    SafeRelease(fmtSubCheck_);
-    SafeRelease(fmtCardDetail_);
-    SafeRelease(fmtCardTitle_);
-    SafeRelease(fmtTierLabel_);
-    SafeRelease(fmtActionBtn_);
-    SafeRelease(fmtPillBold_);
-    SafeRelease(fmtBannerSub_);
-    SafeRelease(fmtBannerTitle_);
-    cachedDw_ = nullptr;
-
-    SafeRelease(checkGeo_);
-    SafeRelease(spinnerArcGeo_);
-    SafeRelease(powerArcGeo_);
-    SafeRelease(hexInnerGeo_);
-    SafeRelease(hexOuterGeo_);
-    SafeRelease(cachedRoundStroke_);
+    SafeRelease(solidRoundStroke_);
+    SafeRelease(dashedStroke_);
     cachedFactory_ = nullptr;
+
+    SafeRelease(fmtTitle_);
+    SafeRelease(fmtBody_);
+    SafeRelease(fmtBodyBold_);
+    SafeRelease(fmtSmall_);
+    SafeRelease(fmtSmallBold_);
+    cachedDw_ = nullptr;
 }
 
 void HyperCoreSubView::ReleaseDeviceResources() noexcept {
-    SafeRelease(brToggleOn_);
-    SafeRelease(brPrimaryGradHover_);
-    SafeRelease(brPrimaryGrad_);
-    SafeRelease(brBannerBg_);
+    SafeRelease(brApplyPrimary_);
+    SafeRelease(brApplyPrimaryHover_);
     cachedRt_ = nullptr;
 }
 
-// ============================================================================
-// Responsive Zero-Scrollbar Layout & Hit Testing
-// ============================================================================
-
-HyperCoreSubView::LayoutMetrics HyperCoreSubView::ComputeLayout(const D2D1_RECT_F& bounds) const noexcept {
-    LayoutMetrics m{};
-    const float w = (std::max)(480.0f, bounds.right - bounds.left);
-    const float h = (std::max)(420.0f, bounds.bottom - bounds.top);
-    const bool compact = (h < 600.0f);
-
-    const float rowGap   = compact ? 8.0f : 10.0f;
-    const float bannerH  = compact ? 98.0f : 108.0f;
-    const float tierBarH = compact ? 38.0f : 42.0f;
-    const float actionH  = compact ? 46.0f : 50.0f;
-
-    float y = bounds.top;
-
-    // 1. Top HYPERCORE EXTREME Banner (r = 14px)
-    m.bannerRect = D2D1::RectF(bounds.left, y, bounds.right, y + bannerH);
-    const float bannerCy = (m.bannerRect.top + m.bannerRect.bottom) * 0.5f;
-    m.badgeRect = D2D1::RectF(
-        m.bannerRect.left + 16.0f,
-        bannerCy - 21.0f,
-        m.bannerRect.left + 16.0f + 42.0f,
-        bannerCy + 21.0f
-    );
-
-    const float ctaW = (w >= 940.0f) ? 166.0f : 152.0f;
-    const float ctaH = 42.0f;
-    m.bannerBtnRect = D2D1::RectF(
-        m.bannerRect.right - 16.0f - ctaW,
-        bannerCy - ctaH * 0.5f,
-        m.bannerRect.right - 16.0f,
-        bannerCy + ctaH * 0.5f
-    );
-
-    // Center-right 3 real live telemetry chips stacked cleanly (Processes / Power Scheme / GPU)
-    const float chipW = (w >= 950.0f) ? 246.0f : 216.0f;
-    const float chipR = m.bannerBtnRect.left - 12.0f;
-    const float chipL = chipR - chipW;
-    const float chipH = compact ? 22.0f : 24.0f;
-    const float chipGap = compact ? 4.0f : 5.0f;
-    const float chipTop = bannerCy - (chipH * 3.0f + chipGap * 2.0f) * 0.5f;
-    m.bannerProcChipRect  = D2D1::RectF(chipL, chipTop, chipR, chipTop + chipH);
-    m.bannerPowerChipRect = D2D1::RectF(chipL, chipTop + chipH + chipGap, chipR, chipTop + chipH * 2.0f + chipGap);
-    m.bannerGpuChipRect   = D2D1::RectF(
-        chipL,
-        chipTop + (chipH + chipGap) * 2.0f,
-        chipR,
-        chipTop + chipH * 3.0f + chipGap * 2.0f
-    );
-
-    y += bannerH + rowGap;
-
-    // 2. 3-Tier Selector Row (Cơ bản | Trung bình | Cao — 54–70 Processes)
-    m.tierBarRect = D2D1::RectF(bounds.left, y, bounds.right, y + tierBarH);
-    constexpr float kTierPad = 4.0f;
-    constexpr float kTierGap = 6.0f;
-    const float tierInnerW = (std::max)(240.0f, (m.tierBarRect.right - m.tierBarRect.left) - kTierPad * 2.0f);
-    const float tierBtnW   = (tierInnerW - kTierGap * 2.0f) / 3.0f;
-    for (int i = 0; i < 3; ++i) {
-        const float x0 = m.tierBarRect.left + kTierPad + static_cast<float>(i) * (tierBtnW + kTierGap);
-        const float x1 = (i == 2) ? (m.tierBarRect.right - kTierPad) : (x0 + tierBtnW);
-        m.tierBtnRects[static_cast<size_t>(i)] = D2D1::RectF(
-            x0,
-            m.tierBarRect.top + kTierPad,
-            x1,
-            m.tierBarRect.bottom - kTierPad
-        );
+void HyperCoreSubView::BuildZoneGlyphGeometries(ID2D1Factory* factory) noexcept {
+    if (!factory) {
+        return;
     }
+    for (size_t i = 0; i < kHyperCoreZoneCount; ++i) {
+        SafeRelease(zoneGlyphs_[i]);
+        ID2D1PathGeometry* geo = nullptr;
+        if (FAILED(factory->CreatePathGeometry(&geo)) || !geo) {
+            continue;
+        }
+        ID2D1GeometrySink* sink = nullptr;
+        if (FAILED(geo->Open(&sink)) || !sink) {
+            geo->Release();
+            continue;
+        }
 
-    y += tierBarH + rowGap;
+        switch (static_cast<HyperCoreZoneId>(i)) {
+        case HyperCoreZoneId::Cpu: {
+            // Precision processor die + inner silicon square + 8 micro-pins
+            AddRectWire(sink, -6.5f, -6.5f, 6.5f, 6.5f);
+            AddRectWire(sink, -2.8f, -2.8f, 2.8f, 2.8f);
+            AddLineSeg(sink, -3.0f, -10.0f, -3.0f, -6.5f);
+            AddLineSeg(sink,  3.0f, -10.0f,  3.0f, -6.5f);
+            AddLineSeg(sink, -3.0f,  6.5f,  -3.0f,  10.0f);
+            AddLineSeg(sink,  3.0f,  6.5f,   3.0f,  10.0f);
+            AddLineSeg(sink, -10.0f, -3.0f, -6.5f, -3.0f);
+            AddLineSeg(sink, -10.0f,  3.0f, -6.5f,  3.0f);
+            AddLineSeg(sink,  6.5f, -3.0f,  10.0f, -3.0f);
+            AddLineSeg(sink,  6.5f,  3.0f,  10.0f,  3.0f);
+            break;
+        }
+        case HyperCoreZoneId::Gpu: {
+            // Isometric graphics prism + parallel raster bars
+            sink->BeginFigure(D2D1::Point2F(-9.0f, -4.5f), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink->AddLine(D2D1::Point2F( 6.0f, -4.5f));
+            sink->AddLine(D2D1::Point2F( 9.5f,  4.5f));
+            sink->AddLine(D2D1::Point2F(-5.5f,  4.5f));
+            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+            AddLineSeg(sink, -4.5f, -1.0f, 4.5f, -1.0f);
+            AddLineSeg(sink, -3.0f,  2.0f, 5.5f,  2.0f);
+            break;
+        }
+        case HyperCoreZoneId::Ram: {
+            // Horizontal DIMM memory bar + 3 IC chips + bottom pins
+            AddRectWire(sink, -9.5f, -4.5f, 9.5f, 3.5f);
+            AddRectWire(sink, -7.0f, -2.2f, -3.8f, 1.2f);
+            AddRectWire(sink, -1.6f, -2.2f,  1.6f, 1.2f);
+            AddRectWire(sink,  3.8f, -2.2f,  7.0f, 1.2f);
+            AddLineSeg(sink, -6.5f, 3.5f, -6.5f, 6.8f);
+            AddLineSeg(sink, -2.0f, 3.5f, -2.0f, 6.8f);
+            AddLineSeg(sink,  2.5f, 3.5f,  2.5f, 6.8f);
+            AddLineSeg(sink,  6.5f, 3.5f,  6.5f, 6.8f);
+            break;
+        }
+        case HyperCoreZoneId::Storage: {
+            // Stacked NVMe / SSD wafer deck
+            sink->BeginFigure(D2D1::Point2F(-8.5f, -2.5f), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink->AddLine(D2D1::Point2F( 0.0f, -7.5f));
+            sink->AddLine(D2D1::Point2F( 8.5f, -2.5f));
+            sink->AddLine(D2D1::Point2F( 0.0f,  2.5f));
+            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink->BeginFigure(D2D1::Point2F(-8.5f, 2.2f), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink->AddLine(D2D1::Point2F( 0.0f, 7.2f));
+            sink->AddLine(D2D1::Point2F( 8.5f, 2.2f));
+            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+            break;
+        }
+        case HyperCoreZoneId::Network: {
+            // Precision concentric radio wave arcs + base node
+            sink->BeginFigure(D2D1::Point2F(-8.5f, -1.8f), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink->AddArc(D2D1::ArcSegment(
+                D2D1::Point2F(8.5f, -1.8f),
+                D2D1::SizeF(10.5f, 10.5f),
+                0.0f,
+                D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                D2D1_ARC_SIZE_SMALL
+            ));
+            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+            sink->BeginFigure(D2D1::Point2F(-5.2f, 2.0f), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink->AddArc(D2D1::ArcSegment(
+                D2D1::Point2F(5.2f, 2.0f),
+                D2D1::SizeF(6.5f, 6.5f),
+                0.0f,
+                D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                D2D1_ARC_SIZE_SMALL
+            ));
+            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+            AddRectWire(sink, -1.6f, 5.2f, 1.6f, 8.2f);
+            break;
+        }
+        case HyperCoreZoneId::WindowsCore: {
+            // 2x2 architectural kernel lattice
+            AddRectWire(sink, -8.0f, -8.0f, -1.2f, -1.2f);
+            AddRectWire(sink,  1.2f, -8.0f,  8.0f, -1.2f);
+            AddRectWire(sink, -8.0f,  1.2f, -1.2f,  8.0f);
+            AddRectWire(sink,  1.2f,  1.2f,  8.0f,  8.0f);
+            break;
+        }
+        case HyperCoreZoneId::GameApps: {
+            // Octagonal frame + precision crosshair reticle
+            sink->BeginFigure(D2D1::Point2F(-4.0f, -8.5f), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink->AddLine(D2D1::Point2F( 4.0f, -8.5f));
+            sink->AddLine(D2D1::Point2F( 8.5f, -4.0f));
+            sink->AddLine(D2D1::Point2F( 8.5f,  4.0f));
+            sink->AddLine(D2D1::Point2F( 4.0f,  8.5f));
+            sink->AddLine(D2D1::Point2F(-4.0f,  8.5f));
+            sink->AddLine(D2D1::Point2F(-8.5f,  4.0f));
+            sink->AddLine(D2D1::Point2F(-8.5f, -4.0f));
+            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+            AddLineSeg(sink, -4.2f,  0.0f,  4.2f, 0.0f);
+            AddLineSeg(sink,  0.0f, -4.2f,  0.0f, 4.2f);
+            break;
+        }
+        case HyperCoreZoneId::Security: {
+            // Architectural hexagonal shield + inner chevron
+            sink->BeginFigure(D2D1::Point2F( 0.0f, -9.2f), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink->AddLine(D2D1::Point2F( 7.8f, -5.2f));
+            sink->AddLine(D2D1::Point2F( 7.2f,  2.5f));
+            sink->AddLine(D2D1::Point2F( 0.0f,  9.2f));
+            sink->AddLine(D2D1::Point2F(-7.2f,  2.5f));
+            sink->AddLine(D2D1::Point2F(-7.8f, -5.2f));
+            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink->BeginFigure(D2D1::Point2F(-3.4f, 0.2f), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink->AddLine(D2D1::Point2F(-0.8f, 3.0f));
+            sink->AddLine(D2D1::Point2F( 3.8f, -2.4f));
+            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+            break;
+        }
+        case HyperCoreZoneId::ThermalPower: {
+            // Precision thermal/battery gauge + dual cooling bars (ZERO lightning!)
+            AddRectWire(sink, -8.5f, -5.0f, 6.5f, 5.0f);
+            AddRectWire(sink,  6.5f, -2.2f, 9.2f, 2.2f);
+            AddLineSeg(sink, -5.0f, -2.2f, -5.0f, 2.2f);
+            AddLineSeg(sink, -1.2f, -2.2f, -1.2f, 2.2f);
+            AddLineSeg(sink,  2.6f, -2.2f,  2.6f, 2.2f);
+            break;
+        }
+        default:
+            break;
+        }
 
-    // 3. 2x3 Grid of 6 Independent Deep Module Cards (2 cols x 3 rows)
-    const float actionBarTop = (std::max)(y + 236.0f, bounds.bottom - actionH);
-    const float gridTop      = y;
-    const float gridBottom   = actionBarTop - rowGap;
-    const float gridH        = (std::max)(210.0f, gridBottom - gridTop);
-    const float cardGapX     = compact ? 10.0f : 12.0f;
-    const float cardGapY     = compact ? 8.0f : 10.0f;
-    const float cardW        = (w - cardGapX) * 0.5f;
-    const float cardH        = (gridH - cardGapY * 2.0f) / 3.0f;
+        if (SUCCEEDED(sink->Close())) {
+            zoneGlyphs_[i] = geo;
+        } else {
+            geo->Release();
+        }
+        sink->Release();
+    }
+}
 
-    constexpr float kToggleW = 38.0f;
-    constexpr float kToggleH = 21.0f;
-    for (int r = 0; r < 3; ++r) {
-        for (int c = 0; c < 2; ++c) {
-            const size_t idx = static_cast<size_t>(r * 2 + c);
-            const float x0 = bounds.left + static_cast<float>(c) * (cardW + cardGapX);
-            const float x1 = (c == 1) ? bounds.right : (x0 + cardW);
-            const float y0 = gridTop + static_cast<float>(r) * (cardH + cardGapY);
-            const float y1 = (r == 2) ? gridBottom : (y0 + cardH);
-            const D2D1_RECT_F card = D2D1::RectF(x0, y0, x1, y1);
-            m.cardRects[idx] = card;
+void HyperCoreSubView::RecomputeZonesAndSummary() {
+    zoneSnapshots_ = HyperCoreOrchestrator::BuildZoneSnapshots(items_, hwSnapshot_, compat_, drift_);
 
-            const float headTop = card.top + (compact ? 9.0f : 11.0f);
-            m.cardToggleRects[idx] = D2D1::RectF(
-                card.right - 13.0f - kToggleW,
-                headTop,
-                card.right - 13.0f,
-                headTop + kToggleH
-            );
-
-            const float footBot = card.bottom - (compact ? 5.0f : 6.0f);
-            const float footTop = footBot - 22.0f;
-            const float padL    = card.left + 15.0f;
-            const float padR    = card.right - 13.0f;
-
-            if (idx == 0u) {
-                // Card 1: Gỡ OneDrive (leaves clean space for "28+ App UWP" / "Đã áp dụng")
-                m.cardSubCheckARects[idx] = D2D1::RectF(padL, footTop, (std::min)(padR - 96.0f, padL + 114.0f), footBot);
-            } else if (idx == 1u) {
-                // Card 2: Tắt Spooler + Tắt Windows Update nền (leaves clean space for "54–70 Proc")
-                const float wA = 96.0f;
-                const float wB = (cardW >= 460.0f) ? 170.0f : 158.0f;
-                m.cardSubCheckARects[idx] = D2D1::RectF(padL, footTop, padL + wA, footBot);
-                const float bL = padL + wA + 8.0f;
-                m.cardSubCheckBRects[idx] = D2D1::RectF(bL, footTop, (std::min)(padR - 86.0f, bL + wB), footBot);
-            } else if (idx == 2u) {
-                // Card 3: Policy Defender + Tắt Hypervisor (leaves full room for "Cần khởi động lại" / WSL badge)
-                const float wA = 112.0f;
-                const float wB = 106.0f;
-                m.cardSubCheckARects[idx] = D2D1::RectF(padL, footTop, padL + wA, footBot);
-                const float bL = padL + wA + 8.0f;
-                m.cardSubCheckBRects[idx] = D2D1::RectF(bL, footTop, (std::min)(padR - 114.0f, bL + wB), footBot);
-            } else if (idx == 3u) {
-                // Card 4: Dynamic Priority Win32 toggle pill right after "0% CPU ảo" badge (width 78 + 8 = 86px)
-                const float aL = padL + 86.0f;
-                m.cardSubCheckARects[idx] = D2D1::RectF(aL, footTop, (std::min)(padR - 94.0f, aL + 168.0f), footBot);
-            } else if (idx == 5u) {
-                // Card 6: Tắt Hibernation + Double-Locked NIC Driver control + full "RAMMap + Sync64" pill (ZERO truncation!)
-                const float wA = 108.0f;
-                m.cardSubCheckARects[idx] = D2D1::RectF(padL, footTop, padL + wA, footBot);
-                const float bL = padL + wA + 8.0f;
-                const float reserveRight = (std::max)(114.0f, cachedRightTagWidths_[5] + 6.0f);
-                const float desiredB = IsNicLockedOnCurrentProfile() ? 158.0f : 140.0f;
-                const float maxBR = (std::max)(bL + 96.0f, padR - reserveRight);
-                m.cardSubCheckBRects[idx] = D2D1::RectF(bL, footTop, (std::min)(maxBR, bL + desiredB), footBot);
+    HyperCoreDraftSummary s{};
+    for (const auto& item : items_) {
+        if (!item.applicable || item.locked) {
+            continue;
+        }
+        const bool liveOn = IsLiveApplied(item.liveState);
+        if (item.draftSelected != liveOn) {
+            ++s.changeCount;
+            if (item.draftSelected) {
+                ++s.applyCount;
+                if (item.requiresReboot) {
+                    s.needsReboot = true;
+                }
+                if (static_cast<int>(item.risk) > static_cast<int>(s.highestRisk)) {
+                    s.highestRisk = item.risk;
+                }
+            } else {
+                ++s.revertCount;
+                if (item.requiresReboot) {
+                    s.needsReboot = true;
+                }
             }
         }
     }
+    s.certainProcDelta  = forecast_.certainDelta;
+    s.estimatedProcLow  = forecast_.estimatedLow;
+    s.estimatedProcHigh = forecast_.estimatedHigh;
+    s.inferredLevel     = HyperCoreOrchestrator::InferDraftLevel(items_);
 
-    // 4. Bottom Action Bar (+ Tạo điểm VSS trước | Khôi phục gốc 100% | Áp dụng cấu hình đã chọn)
-    m.actionBarRect = D2D1::RectF(bounds.left, actionBarTop, bounds.right, actionBarTop + actionH);
-    const float barCy = (m.actionBarRect.top + m.actionBarRect.bottom) * 0.5f;
-    constexpr float kActBtnH = 34.0f;
-    const float btnTop = barCy - kActBtnH * 0.5f;
-    const float btnBot = barCy + kActBtnH * 0.5f;
+    if (s.changeCount == 0) {
+        s.summaryLine = machineRecommendation_.empty()
+            ? L"Kéo cần gạt cường độ hoặc chọn một vùng trên bản đồ để lập kế hoạch."
+            : machineRecommendation_;
+    } else {
+        std::wstring procPart;
+        if (forecast_.exact && forecast_.certainDelta > 0) {
+            procPart = L"Giảm khoảng " + std::to_wstring(forecast_.certainDelta) + L" tiến trình";
+        } else if (forecast_.estimatedHigh > 0) {
+            if (forecast_.estimatedLow == forecast_.estimatedHigh) {
+                procPart = L"Ước lượng giảm " + std::to_wstring(forecast_.estimatedHigh) + L" tiến trình";
+            } else {
+                procPart = L"Ước lượng giảm " + std::to_wstring(forecast_.estimatedLow) +
+                           L"–" + std::to_wstring(forecast_.estimatedHigh) + L" tiến trình";
+            }
+        } else {
+            procPart = L"Tối ưu phản hồi hệ thống";
+        }
+        s.summaryLine =
+            L"Sẽ đổi " + std::to_wstring(s.changeCount) + L" mục  •  " +
+            procPart + L"  •  Khởi động lại: " + (s.needsReboot ? L"Có" : L"Không") +
+            L"  •  Rủi ro cao nhất: " + FormatRiskVietnamese(s.highestRisk);
+    }
 
-    const float vssW      = (w >= 920.0f) ? 204.0f : 186.0f;
-    const float applyW    = (w >= 920.0f) ? 202.0f : 186.0f;
-    const float rollbackW = (w >= 920.0f) ? 162.0f : 148.0f;
+    draftSummary_ = std::move(s);
+}
 
-    m.vssBtnRect = D2D1::RectF(m.actionBarRect.left + 12.0f, btnTop, m.actionBarRect.left + 12.0f + vssW, btnBot);
-    m.applyBtnRect = D2D1::RectF(m.actionBarRect.right - 12.0f - applyW, btnTop, m.actionBarRect.right - 12.0f, btnBot);
-    m.rollbackBtnRect = D2D1::RectF(
-        m.applyBtnRect.left - 10.0f - rollbackW,
-        btnTop,
-        m.applyBtnRect.left - 10.0f,
-        btnBot
-    );
+void HyperCoreSubView::ApplySliderLevel(HyperCoreLevel level, bool notifyDraft) {
+    activePreset_ = HyperCorePreset::None;
+    currentLevel_ = level;
+    HyperCoreOrchestrator::ApplyLevelToDraft(items_, level);
+    RecomputeZonesAndSummary();
+
+    const float targetPos = static_cast<float>(LevelToSnapIndex(level));
+    sliderAnimStart_ = sliderVisualPos_;
+    sliderAnimTarget_ = targetPos;
+    sliderAnimElapsed_ = 0.0f;
+    sliderAnimating_ = (std::fabs(sliderAnimTarget_ - sliderAnimStart_) > 0.01f);
+    if (!sliderAnimating_) {
+        sliderVisualPos_ = targetPos;
+    }
+
+    if (notifyDraft && callbacks_.onDraftChanged) {
+        callbacks_.onDraftChanged(items_);
+    }
+}
+
+void HyperCoreSubView::ApplyPurposePreset(HyperCorePreset preset) {
+    activePreset_ = preset;
+    HyperCoreOrchestrator::ApplyPresetToDraft(items_, preset, hwProfile_);
+    currentLevel_ = HyperCoreOrchestrator::InferDraftLevel(items_);
+    RecomputeZonesAndSummary();
+
+    if (currentLevel_ != HyperCoreLevel::Custom) {
+        const float targetPos = static_cast<float>(LevelToSnapIndex(currentLevel_));
+        sliderAnimStart_ = sliderVisualPos_;
+        sliderAnimTarget_ = targetPos;
+        sliderAnimElapsed_ = 0.0f;
+        sliderAnimating_ = (std::fabs(sliderAnimTarget_ - sliderAnimStart_) > 0.01f);
+        if (!sliderAnimating_) {
+            sliderVisualPos_ = targetPos;
+        }
+    }
+    if (callbacks_.onDraftChanged) {
+        callbacks_.onDraftChanged(items_);
+    }
+}
+
+void HyperCoreSubView::ToggleItemInDraft(int itemIndex) {
+    if (itemIndex < 0 || static_cast<size_t>(itemIndex) >= items_.size()) {
+        return;
+    }
+    auto& item = items_[static_cast<size_t>(itemIndex)];
+    if (!item.applicable || item.locked) {
+        return;
+    }
+    item.draftSelected = !item.draftSelected;
+    activePreset_ = HyperCorePreset::None;
+    currentLevel_ = HyperCoreOrchestrator::InferDraftLevel(items_);
+    if (currentLevel_ != HyperCoreLevel::Custom) {
+        const float targetPos = static_cast<float>(LevelToSnapIndex(currentLevel_));
+        sliderAnimStart_ = sliderVisualPos_;
+        sliderAnimTarget_ = targetPos;
+        sliderAnimElapsed_ = 0.0f;
+        sliderAnimating_ = (std::fabs(sliderAnimTarget_ - sliderAnimStart_) > 0.01f);
+    }
+    RecomputeZonesAndSummary();
+    if (callbacks_.onDraftChanged) {
+        callbacks_.onDraftChanged(items_);
+    }
+}
+
+void HyperCoreSubView::SelectZone(HyperCoreZoneId zone, bool animateSlide) {
+    const bool changed = (selectedZone_ != zone) || (rightMode_ != RightPaneMode::ZoneDetail);
+    selectedZone_ = zone;
+    rightMode_ = RightPaneMode::ZoneDetail;
+    focusedRowIdx_ = -1;
+    detailScroll_.ResetToTop();
+    RebuildZoneFilteredIndices();
+    if (animateSlide && changed) {
+        drawerSlideActive_ = true;
+        drawerSlideElapsed_ = 0.0f;
+    }
+}
+
+void HyperCoreSubView::SwitchRightMode(RightPaneMode mode, bool animateSlide) {
+    if (rightMode_ != mode) {
+        rightMode_ = mode;
+        if (mode == RightPaneMode::ResultsAndTelemetry) {
+            resultsScroll_.ResetToTop();
+        }
+        if (animateSlide) {
+            drawerSlideActive_ = true;
+            drawerSlideElapsed_ = 0.0f;
+        }
+    }
+}
+
+void HyperCoreSubView::StartHold(HoldTargetKind kind, int itemIndex, bool fromKeyboard) noexcept {
+    holdKind_ = kind;
+    holdItemIndex_ = itemIndex;
+    holdActive_ = true;
+    holdFromKeyboard_ = fromKeyboard;
+}
+
+void HyperCoreSubView::CancelHold() noexcept {
+    holdActive_ = false;
+    holdFromKeyboard_ = false;
+}
+
+void HyperCoreSubView::ConfirmHoldAction() {
+    const HoldTargetKind kind = holdKind_;
+    const int idx = holdItemIndex_;
+    holdKind_ = HoldTargetKind::None;
+    holdItemIndex_ = -1;
+    holdActive_ = false;
+    holdFromKeyboard_ = false;
+    holdProgress_ = 0.0f;
+
+    if (kind == HoldTargetKind::RiskyItemRow) {
+        ToggleItemInDraft(idx);
+    } else if (kind == HoldTargetKind::PeelHyperCore) {
+        if (callbacks_.onPeelHyperCore) {
+            callbacks_.onPeelHyperCore();
+        } else if (callbacks_.onRollbackAll) {
+            callbacks_.onRollbackAll();
+        }
+    } else if (kind == HoldTargetKind::RestoreAllOriginal) {
+        if (callbacks_.onRestoreAllOriginal) {
+            callbacks_.onRestoreAllOriginal();
+        } else if (callbacks_.onRollbackAll) {
+            callbacks_.onRollbackAll();
+        }
+    }
+}
+
+void HyperCoreSubView::RebuildZoneFilteredIndices() {
+    selectedZoneItemIndices_.clear();
+    for (size_t i = 0; i < items_.size(); ++i) {
+        if (items_[i].zone == selectedZone_) {
+            selectedZoneItemIndices_.push_back(static_cast<int>(i));
+        }
+    }
+}
+
+void HyperCoreSubView::ComputeStoppedProcessDots() {
+    dotStoppedFlags_.clear();
+    if (!beforeTelemetry_.valid || beforeTelemetry_.processDots.empty()) {
+        return;
+    }
+    dotStoppedFlags_.assign(beforeTelemetry_.processDots.size(), 0u);
+    if (!afterTelemetry_.valid) {
+        return;
+    }
+    std::unordered_set<uint32_t> afterPids;
+    afterPids.reserve(afterTelemetry_.processDots.size() * 2u + 1u);
+    for (const auto& d : afterTelemetry_.processDots) {
+        afterPids.insert(d.pid);
+    }
+    for (size_t i = 0; i < beforeTelemetry_.processDots.size(); ++i) {
+        if (afterPids.find(beforeTelemetry_.processDots[i].pid) == afterPids.end()) {
+            dotStoppedFlags_[i] = 1u;
+        }
+    }
+}
+
+SmoothScrollController& HyperCoreSubView::ActiveRightScroll() noexcept {
+    return (rightMode_ == RightPaneMode::ZoneDetail) ? detailScroll_ : resultsScroll_;
+}
+
+const SmoothScrollController& HyperCoreSubView::ActiveRightScroll() const noexcept {
+    return (rightMode_ == RightPaneMode::ZoneDetail) ? detailScroll_ : resultsScroll_;
+}
+
+HyperCoreSubView::LayoutMetrics HyperCoreSubView::ComputeLayout(const D2D1_RECT_F& bounds) const {
+    LayoutMetrics m{};
+    const float x0 = bounds.left;
+    const float x1 = (std::max)(x0 + 620.0f, bounds.right);
+    const float y0 = bounds.top;
+    const float y1 = (std::max)(y0 + 380.0f, bounds.bottom);
+    const float totalW = x1 - x0;
+
+    // 1. Top Bar (~86px)
+    m.topBarRect = D2D1::RectF(x0, y0, x1, y0 + kTopBarH);
+    const float topPadX = 14.0f;
+    const float row1Y = y0 + 10.0f;
+    const float row1H = 38.0f;
+
+    // Right side of Row 1: 4 Purpose Chips + Khám lại + Kết quả & Đo
+    const float btnResultsW = 92.0f;
+    const float btnRescanW = 74.0f;
+    const float chipGap = 6.0f;
+    const float chipH = 26.0f;
+    const float chipY = row1Y + 4.0f;
+
+    float rx = x1 - topPadX;
+    m.btnResultsRect = D2D1::RectF(rx - btnResultsW, chipY, rx, chipY + chipH);
+    rx = m.btnResultsRect.left - chipGap;
+    m.btnRescanRect = D2D1::RectF(rx - btnRescanW, chipY, rx, chipY + chipH);
+    rx = m.btnRescanRect.left - chipGap - 4.0f;
+
+    const std::array<float, 4> chipWidths = {66.0f, 58.0f, 92.0f, 70.0f};
+    for (int i = 3; i >= 0; --i) {
+        const float w = chipWidths[static_cast<size_t>(i)];
+        m.presetChipRects[static_cast<size_t>(i)] = D2D1::RectF(rx - w, chipY, rx, chipY + chipH);
+        rx -= w + chipGap;
+    }
+
+    // Left side of Row 1: Intensity Slider (4 snaps + ghost Custom)
+    const float sliderLeft = x0 + topPadX + 16.0f;
+    const float sliderRight = (std::max)(sliderLeft + 160.0f, rx - 22.0f);
+    const float trackY = row1Y + 12.0f;
+    m.sliderTrackRect = D2D1::RectF(sliderLeft, trackY - 3.0f, sliderRight, trackY + 3.0f);
+    const float trackSpan = (std::max)(1.0f, sliderRight - sliderLeft);
+    for (int i = 0; i < 4; ++i) {
+        const float sx = sliderLeft + trackSpan * (static_cast<float>(i) / 3.0f);
+        m.sliderSnapPoints[static_cast<size_t>(i)] = D2D1::Point2F(sx, trackY);
+        const float halfZone = trackSpan / 6.0f;
+        m.sliderSnapHitRects[static_cast<size_t>(i)] = D2D1::RectF(
+            sx - halfZone,
+            row1Y,
+            sx + halfZone,
+            row1Y + row1H
+        );
+    }
+    m.sliderGhostPoint = D2D1::Point2F(sliderLeft + trackSpan * 0.5f, trackY);
+
+    // Row 2 of Top Bar: Live 1-line Draft Summary + optional "Dùng gợi ý" button
+    const float row2Top = y0 + 52.0f;
+    const float row2Bot = y0 + kTopBarH - 6.0f;
+    const bool showUseRec = (draftSummary_.changeCount == 0 && recommendedPreset_ != HyperCorePreset::None && !busy_);
+    if (showUseRec) {
+        const float recBtnW = 94.0f;
+        m.btnUseRecRect = D2D1::RectF(x1 - topPadX - recBtnW, row2Top + 1.0f, x1 - topPadX, row2Bot - 1.0f);
+        m.summaryLineRect = D2D1::RectF(x0 + topPadX, row2Top, m.btnUseRecRect.left - 10.0f, row2Bot);
+    } else {
+        m.summaryLineRect = D2D1::RectF(x0 + topPadX, row2Top, x1 - topPadX, row2Bot);
+    }
+
+    float midTop = m.topBarRect.bottom + kSectionGap;
+
+    // Optional Inline Alert Strip (HealthGate / DriftGuard / VSS Failure)
+    m.hasAlertBar = vssFailedPromptOpen_ || healthGate_.needsAttention || !drift_.driftedItemIds.empty();
+    if (m.hasAlertBar) {
+        m.alertBarRect = D2D1::RectF(x0, midTop, x1, midTop + kAlertBarH);
+        const float aBtnH = 24.0f;
+        const float aBtnTop = midTop + (kAlertBarH - aBtnH) * 0.5f;
+        if (vssFailedPromptOpen_) {
+            m.alertSecondaryBtnRect = D2D1::RectF(x1 - 12.0f - 62.0f, aBtnTop, x1 - 12.0f, aBtnTop + aBtnH);
+            m.alertPrimaryBtnRect = D2D1::RectF(
+                m.alertSecondaryBtnRect.left - 8.0f - 154.0f,
+                aBtnTop,
+                m.alertSecondaryBtnRect.left - 8.0f,
+                aBtnTop + aBtnH
+            );
+        } else {
+            const float pW = healthGate_.needsAttention ? 148.0f : 104.0f;
+            m.alertPrimaryBtnRect = D2D1::RectF(x1 - 12.0f - pW, aBtnTop, x1 - 12.0f, aBtnTop + aBtnH);
+        }
+        midTop = m.alertBarRect.bottom + 8.0f;
+    }
+
+    // 4. Bottom Bar (~64px) — Time Machine Layer Stack + Action Area
+    m.bottomBarRect = D2D1::RectF(x0, y1 - kBottomBarH, x1, y1);
+    {
+        const float bCy = (m.bottomBarRect.top + m.bottomBarRect.bottom) * 0.5f;
+        const float plateH = 30.0f;
+        const float plateTop = bCy - plateH * 0.5f;
+        float lx = x0 + 12.0f;
+        m.layerBaseRect = D2D1::RectF(lx, plateTop, lx + 48.0f, plateTop + plateH);
+        lx = m.layerBaseRect.right + 8.0f;
+        m.layerHcRect = D2D1::RectF(lx, plateTop, lx + 78.0f, plateTop + plateH);
+        lx = m.layerHcRect.right + 8.0f;
+        m.layerOdRect = D2D1::RectF(lx, plateTop, lx + 74.0f, plateTop + plateH);
+        lx = m.layerOdRect.right + 10.0f;
+
+        // Hold-to-Confirm peel HyperCore & Về gốc 100%
+        const float holdBtnH = 32.0f;
+        const float holdTop = bCy - holdBtnH * 0.5f;
+        m.btnPeelHcRect = D2D1::RectF(lx, holdTop, lx + 116.0f, holdTop + holdBtnH);
+        lx = m.btnPeelHcRect.right + 6.0f;
+        m.btnRestoreAllRect = D2D1::RectF(lx, holdTop, lx + 106.0f, holdTop + holdBtnH);
+
+        // Right: Apply/Cancel + VSS Auto Toggle
+        const float actH = 36.0f;
+        const float actTop = bCy - actH * 0.5f;
+        if (applying_) {
+            m.btnCancelRect = D2D1::RectF(x1 - 12.0f - 84.0f, actTop, x1 - 12.0f, actTop + actH);
+            m.btnApplyRect  = D2D1::RectF(m.btnCancelRect.left - 8.0f - 156.0f, actTop, m.btnCancelRect.left - 8.0f, actTop + actH);
+        } else {
+            m.btnApplyRect  = D2D1::RectF(x1 - 12.0f - 178.0f, actTop, x1 - 12.0f, actTop + actH);
+        }
+        const float vssW = 160.0f;
+        const float vssLeft = (std::max)(m.btnRestoreAllRect.right + 8.0f, m.btnApplyRect.left - 10.0f - vssW);
+        m.vssToggleRect = D2D1::RectF(vssLeft, bCy - 14.0f, m.btnApplyRect.left - 10.0f, bCy + 14.0f);
+    }
+
+    // Middle Asymmetric Split: Left Machine Map (~59%) + Right Drawer (~41%)
+    const float midBot = (std::max)(midTop + 220.0f, m.bottomBarRect.top - kSectionGap);
+    const float mapW = std::floor((totalW - kSectionGap) * 0.59f);
+    m.mapRect = D2D1::RectF(x0, midTop, x0 + mapW, midBot);
+    m.drawerRect = D2D1::RectF(m.mapRect.right + kSectionGap, midTop, x1, midBot);
+
+    // 2. Left Machine Map 9-Node Schematic Geometry
+    {
+        const float mw = m.mapRect.right - m.mapRect.left;
+        const float mh = m.mapRect.bottom - m.mapRect.top;
+        const float cx = m.mapRect.left + mw * 0.5f;
+        const float cy = m.mapRect.top + mh * 0.485f;
+        m.mapCenter = D2D1::Point2F(cx, cy);
+
+        const float sx = (std::clamp)(mw / 540.0f, 0.76f, 1.15f);
+        const float sy = (std::clamp)(mh / 410.0f, 0.72f, 1.12f);
+        const float scale = (std::min)(sx, sy);
+
+        m.coreRingRadius     = 84.0f * scale;
+        m.securityRingRadius = 152.0f * scale;
+
+        const float rCpu = 31.0f * scale;
+        const float rOrb = 23.0f * scale;
+        const float rCtx = 22.0f * scale;
+
+        const std::array<D2D1_POINT_2F, kHyperCoreZoneCount> centers = {{
+            D2D1::Point2F(cx,                cy - 4.0f * sy),   // 0 Cpu (center focal)
+            D2D1::Point2F(cx - 134.0f * sx,  cy - 68.0f * sy),  // 1 Gpu
+            D2D1::Point2F(cx + 134.0f * sx,  cy - 68.0f * sy),  // 2 Ram
+            D2D1::Point2F(cx - 150.0f * sx,  cy + 34.0f * sy),  // 3 Storage
+            D2D1::Point2F(cx + 150.0f * sx,  cy + 34.0f * sy),  // 4 Network
+            D2D1::Point2F(cx - 104.0f * sx,  cy + 124.0f * sy), // 5 WindowsCore (inner structural ring)
+            D2D1::Point2F(cx,                cy - 122.0f * sy), // 6 GameApps (upper overlay)
+            D2D1::Point2F(cx + 104.0f * sx,  cy + 124.0f * sy), // 7 Security (outer perimeter ring)
+            D2D1::Point2F(cx,                cy + 124.0f * sy), // 8 ThermalPower (lower power rail)
+        }};
+        m.powerRailY = centers[static_cast<size_t>(HyperCoreZoneId::ThermalPower)].y;
+
+        for (size_t i = 0; i < kHyperCoreZoneCount; ++i) {
+            const float rad = (i == 0u) ? rCpu : ((i <= 4u) ? rOrb : rCtx);
+            const D2D1_POINT_2F pt = centers[i];
+            m.nodes[i].center = pt;
+            m.nodes[i].radius = rad;
+            m.nodes[i].hitRect = D2D1::RectF(pt.x - rad - 8.0f, pt.y - rad - 6.0f, pt.x + rad + 8.0f, pt.y + rad + 22.0f);
+            m.nodes[i].labelRect = D2D1::RectF(pt.x - 68.0f, pt.y + rad + 4.0f, pt.x + 68.0f, pt.y + rad + 22.0f);
+        }
+
+        m.mapCaptionRect = D2D1::RectF(
+            m.mapRect.left + 14.0f,
+            m.mapRect.bottom - 26.0f,
+            m.mapRect.right - 14.0f,
+            m.mapRect.bottom - 6.0f
+        );
+    }
+
+    // 3. Right Dual-Mode Sliding Drawer Geometry
+    {
+        m.drawerHeaderRect = D2D1::RectF(
+            m.drawerRect.left,
+            m.drawerRect.top,
+            m.drawerRect.right,
+            m.drawerRect.top + kDrawerHeaderH
+        );
+        m.drawerViewportRect = D2D1::RectF(
+            m.drawerRect.left + 1.0f,
+            m.drawerHeaderRect.bottom + 1.0f,
+            m.drawerRect.right - 12.0f,
+            m.drawerRect.bottom - 2.0f
+        );
+        const float vpW = (std::max)(160.0f, m.drawerViewportRect.right - m.drawerViewportRect.left);
+        const float vpH = (std::max)(80.0f, m.drawerViewportRect.bottom - m.drawerViewportRect.top);
+        const float curScroll = ActiveRightScroll().CurrentY();
+
+        const float padX = 12.0f;
+        const float cLeft = m.drawerViewportRect.left + padX;
+        const float cRight = m.drawerViewportRect.right - 6.0f;
+        float cy = m.drawerViewportRect.top + 10.0f - curScroll;
+        const float startY = cy;
+
+        if (rightMode_ == RightPaneMode::ZoneDetail) {
+            if (selectedZone_ == HyperCoreZoneId::ThermalPower) {
+                const float cardH = 92.0f;
+                m.detailContextCardRect = D2D1::RectF(cLeft, cy, cRight, cy + cardH);
+                m.detailBiosBtnRect = D2D1::RectF(cRight - 118.0f, cy + cardH - 32.0f, cRight - 10.0f, cy + cardH - 8.0f);
+                cy += cardH + 8.0f;
+            } else if (selectedZone_ == HyperCoreZoneId::GameApps) {
+                const float cardH = 54.0f;
+                m.detailContextCardRect = D2D1::RectF(cLeft, cy, cRight, cy + cardH);
+                cy += cardH + 8.0f;
+            }
+
+            m.detailRows.reserve(selectedZoneItemIndices_.size());
+            for (int itemIdx : selectedZoneItemIndices_) {
+                if (itemIdx < 0 || static_cast<size_t>(itemIdx) >= items_.size()) {
+                    continue;
+                }
+                const auto& item = items_[static_cast<size_t>(itemIdx)];
+                const float rh = ComputeItemRowHeight(item);
+                DrawerRowLayout rl{};
+                rl.itemIndex = itemIdx;
+                rl.rect = D2D1::RectF(cLeft, cy, cRight, cy + rh);
+                rl.isRiskyHold = (item.risk == HyperCoreRisk::Risky && item.applicable && !item.locked);
+                if (rl.isRiskyHold) {
+                    const float hbW = 86.0f;
+                    const float hbH = 28.0f;
+                    const float hbY = cy + (rh - hbH) * 0.5f;
+                    rl.holdBtnRect = D2D1::RectF(cRight - 8.0f - hbW, hbY, cRight - 8.0f, hbY + hbH);
+                }
+                m.detailRows.push_back(rl);
+                cy += rh + 7.0f;
+            }
+        } else {
+            // Mode B: Results, Process Field, Before/After Wipe & Telemetry Table
+            m.resultsBackBtnRect = D2D1::RectF(
+                m.drawerHeaderRect.right - 12.0f - 96.0f,
+                m.drawerHeaderRect.top + 18.0f,
+                m.drawerHeaderRect.right - 12.0f,
+                m.drawerHeaderRect.top + 44.0f
+            );
+
+            if (hasApplyResult_) {
+                const float rcH = lastApplyResult_.needsReboot ? 88.0f : 72.0f;
+                m.resultCardRect = D2D1::RectF(cLeft, cy, cRight, cy + rcH);
+                const float bTop = cy + rcH - 32.0f;
+                const float bBot = cy + rcH - 8.0f;
+                m.resultExportBtnRect = D2D1::RectF(cRight - 10.0f - 108.0f, bTop, cRight - 10.0f, bBot);
+                if (lastApplyResult_.needsReboot) {
+                    m.resultRestartBtnRect = D2D1::RectF(
+                        m.resultExportBtnRect.left - 8.0f - 126.0f,
+                        bTop,
+                        m.resultExportBtnRect.left - 8.0f,
+                        bBot
+                    );
+                }
+                cy += rcH + 10.0f;
+            }
+
+            // Process Field (<=200 dots) + Draggable Before/After Wipe Divider
+            const float pfH = 128.0f;
+            m.processFieldRect = D2D1::RectF(cLeft, cy, cRight, cy + pfH);
+            const float wipeX = m.processFieldRect.left +
+                                (m.processFieldRect.right - m.processFieldRect.left) * wipeRatio_;
+            m.wipeHandleRect = D2D1::RectF(wipeX - 10.0f, cy + 20.0f, wipeX + 10.0f, cy + pfH - 4.0f);
+            cy += pfH + 10.0f;
+
+            // Real Before / After Telemetry Table (8 metric rows + header)
+            const float tblH = 232.0f;
+            m.telemetryTableRect = D2D1::RectF(cLeft, cy, cRight, cy + tblH);
+            cy += tblH + 10.0f;
+
+            // Bottom Benchmark & Export Action Buttons
+            const float btnH = 30.0f;
+            const float gap = 6.0f;
+            const float btnW = (std::max)(80.0f, (vpW - padX - 6.0f - gap * 2.0f) / 3.0f);
+            m.btnRunBenchmarkRect = D2D1::RectF(cLeft, cy, cLeft + btnW, cy + btnH);
+            m.btnRunFpsRect       = D2D1::RectF(m.btnRunBenchmarkRect.right + gap, cy, m.btnRunBenchmarkRect.right + gap + btnW, cy + btnH);
+            m.btnExportBottomRect = D2D1::RectF(m.btnRunFpsRect.right + gap, cy, cRight, cy + btnH);
+            cy += btnH + 12.0f;
+        }
+
+        m.drawerContentHeight = (std::max)(40.0f, (cy - startY) + 18.0f);
+        m.drawerMaxScroll = (std::max)(0.0f, m.drawerContentHeight - vpH);
+
+        const float stRight = m.drawerRect.right - 3.0f;
+        const float stLeft = stRight - kScrollbarW;
+        m.drawerScrollTrack = D2D1::RectF(stLeft, m.drawerViewportRect.top + 4.0f, stRight, m.drawerViewportRect.bottom - 4.0f);
+        if (m.drawerMaxScroll > 0.5f) {
+            const float trH = m.drawerScrollTrack.bottom - m.drawerScrollTrack.top;
+            const float visRatio = (std::clamp)(vpH / m.drawerContentHeight, 0.14f, 1.0f);
+            const float thumbH = (std::max)(28.0f, trH * visRatio);
+            const float sRatio = (std::clamp)(curScroll / m.drawerMaxScroll, 0.0f, 1.0f);
+            const float thumbTop = m.drawerScrollTrack.top + (trH - thumbH) * sRatio;
+            m.drawerScrollThumb = D2D1::RectF(stLeft, thumbTop, stRight, thumbTop + thumbH);
+        }
+    }
 
     return m;
 }
 
-HyperCoreSubView::HitTarget HyperCoreSubView::HitTest(float x,
-                                                      float y,
-                                                      const LayoutMetrics& m) const noexcept {
-    if (draw::PointInRect(x, y, m.bannerBtnRect)) {
-        return {HitKind::BannerToggleBtn, 0};
-    }
-    for (int i = 0; i < 3; ++i) {
-        if (draw::PointInRect(x, y, m.tierBtnRects[static_cast<size_t>(i)])) {
-            return {HitKind::TierBtn, i};
+int HyperCoreSubView::SliderSnapFromX(float x, const LayoutMetrics& m) const noexcept {
+    const float span = (std::max)(1.0f, m.sliderTrackRect.right - m.sliderTrackRect.left);
+    const float norm = (std::clamp)((x - m.sliderTrackRect.left) / span, 0.0f, 1.0f);
+    return (std::clamp)(static_cast<int>(std::lround(norm * 3.0f)), 0, 3);
+}
+
+HyperCoreSubView::HitTarget HyperCoreSubView::HitTest(float x, float y, const LayoutMetrics& m) const {
+    // Alert bar buttons
+    if (m.hasAlertBar) {
+        if (draw::PointInRect(x, y, m.alertPrimaryBtnRect)) {
+            return {HitKind::AlertPrimaryBtn, 0};
+        }
+        if (vssFailedPromptOpen_ && draw::PointInRect(x, y, m.alertSecondaryBtnRect)) {
+            return {HitKind::AlertSecondaryBtn, 0};
         }
     }
-    for (int i = 0; i < 6; ++i) {
-        const size_t idx = static_cast<size_t>(i);
-        if (HasSubCheckA(i) && draw::PointInRect(x, y, m.cardSubCheckARects[idx])) {
-            return {HitKind::ModuleSubCheckA, i};
+
+    // Top Bar controls
+    if (draw::PointInRect(x, y, m.topBarRect)) {
+        if (draw::PointInRect(x, y, m.btnResultsRect)) {
+            return {HitKind::BtnToggleResults, 0};
         }
-        if (HasSubCheckB(i) && draw::PointInRect(x, y, m.cardSubCheckBRects[idx])) {
-            return {HitKind::ModuleSubCheckB, i};
+        if (!busy_ && draw::PointInRect(x, y, m.btnRescanRect)) {
+            return {HitKind::BtnRescan, 0};
         }
-        if (draw::PointInRect(x, y, m.cardRects[idx])) {
-            return {HitKind::ModuleCard, i};
+        for (int i = 0; i < 4; ++i) {
+            if (!busy_ && draw::PointInRect(x, y, m.presetChipRects[static_cast<size_t>(i)])) {
+                return {HitKind::PresetChip, i};
+            }
+        }
+        if (!busy_ && m.btnUseRecRect.right > m.btnUseRecRect.left && draw::PointInRect(x, y, m.btnUseRecRect)) {
+            return {HitKind::BtnUseRecommendation, 0};
+        }
+        for (int i = 0; i < 4; ++i) {
+            if (!busy_ && draw::PointInRect(x, y, m.sliderSnapHitRects[static_cast<size_t>(i)])) {
+                return {HitKind::SliderSnap, i};
+            }
+        }
+        const D2D1_RECT_F wideTrack = D2D1::RectF(
+            m.sliderTrackRect.left - 12.0f,
+            m.sliderTrackRect.top - 12.0f,
+            m.sliderTrackRect.right + 12.0f,
+            m.sliderTrackRect.bottom + 18.0f
+        );
+        if (!busy_ && draw::PointInRect(x, y, wideTrack)) {
+            return {HitKind::SliderTrack, 0};
         }
     }
-    if (draw::PointInRect(x, y, m.vssBtnRect)) {
-        return {HitKind::BottomVssBtn, 0};
+
+    // Bottom Bar controls
+    if (draw::PointInRect(x, y, m.bottomBarRect)) {
+        if (applying_) {
+            if (draw::PointInRect(x, y, m.btnCancelRect)) {
+                return {HitKind::BtnCancelApply, 0};
+            }
+            return {};
+        }
+        if (!busy_ && draftSummary_.changeCount > 0 && draw::PointInRect(x, y, m.btnApplyRect)) {
+            return {HitKind::BtnApplyPlan, 0};
+        }
+        if (!busy_ && draw::PointInRect(x, y, m.vssToggleRect)) {
+            return {HitKind::VssAutoToggle, 0};
+        }
+        if (!busy_ && layerStack_.hyperCoreActive && draw::PointInRect(x, y, m.btnPeelHcRect)) {
+            return {HitKind::BtnPeelHyperCore, 0};
+        }
+        if (!busy_ && (layerStack_.hyperCoreActive || layerStack_.hasOriginalBackup) &&
+            draw::PointInRect(x, y, m.btnRestoreAllRect)) {
+            return {HitKind::BtnRestoreAllOriginal, 0};
+        }
+        return {};
     }
-    if (draw::PointInRect(x, y, m.rollbackBtnRect)) {
-        return {HitKind::BottomRollbackBtn, 0};
+
+    // Left Machine Map nodes
+    if (draw::PointInRect(x, y, m.mapRect)) {
+        for (int i = 0; i < static_cast<int>(kHyperCoreZoneCount); ++i) {
+            if (draw::PointInRect(x, y, m.nodes[static_cast<size_t>(i)].hitRect)) {
+                return {HitKind::MapNode, i};
+            }
+        }
+        return {};
     }
-    if (draw::PointInRect(x, y, m.applyBtnRect)) {
-        return {HitKind::BottomApplyBtn, 0};
+
+    // Right Drawer
+    if (draw::PointInRect(x, y, m.drawerRect)) {
+        if (rightMode_ == RightPaneMode::ResultsAndTelemetry &&
+            draw::PointInRect(x, y, m.resultsBackBtnRect)) {
+            return {HitKind::DrawerBackToDetailBtn, 0};
+        }
+
+        if (m.drawerMaxScroll > 0.5f) {
+            const D2D1_RECT_F thumbHit = D2D1::RectF(
+                m.drawerScrollThumb.left - 5.0f,
+                m.drawerScrollThumb.top,
+                m.drawerScrollThumb.right + 4.0f,
+                m.drawerScrollThumb.bottom
+            );
+            if (draw::PointInRect(x, y, thumbHit)) {
+                return {HitKind::DrawerScrollbarThumb, 0};
+            }
+            const D2D1_RECT_F trackHit = D2D1::RectF(
+                m.drawerScrollTrack.left - 5.0f,
+                m.drawerScrollTrack.top,
+                m.drawerScrollTrack.right + 4.0f,
+                m.drawerScrollTrack.bottom
+            );
+            if (draw::PointInRect(x, y, trackHit)) {
+                return {HitKind::DrawerScrollbarTrack, 0};
+            }
+        }
+
+        if (draw::PointInRect(x, y, m.drawerViewportRect)) {
+            if (rightMode_ == RightPaneMode::ZoneDetail) {
+                if (selectedZone_ == HyperCoreZoneId::ThermalPower && !busy_ &&
+                    draw::PointInRect(x, y, m.detailBiosBtnRect)) {
+                    return {HitKind::DrawerBiosRebootBtn, 0};
+                }
+                for (size_t i = 0; i < m.detailRows.size(); ++i) {
+                    const auto& rl = m.detailRows[i];
+                    if (rl.isRiskyHold && !busy_ && draw::PointInRect(x, y, rl.holdBtnRect)) {
+                        return {HitKind::DrawerRowHoldBtn, rl.itemIndex};
+                    }
+                    if (draw::PointInRect(x, y, rl.rect)) {
+                        return {HitKind::DrawerRow, rl.itemIndex};
+                    }
+                }
+            } else {
+                if (hasApplyResult_) {
+                    if (lastApplyResult_.needsReboot && draw::PointInRect(x, y, m.resultRestartBtnRect)) {
+                        return {HitKind::BtnRestartNow, 0};
+                    }
+                    if (draw::PointInRect(x, y, m.resultExportBtnRect)) {
+                        return {HitKind::BtnExportReport, 0};
+                    }
+                }
+                if (draw::PointInRect(x, y, m.wipeHandleRect) || draw::PointInRect(x, y, m.processFieldRect)) {
+                    return {HitKind::WipeDivider, 0};
+                }
+                if (!busy_ && draw::PointInRect(x, y, m.btnRunBenchmarkRect)) {
+                    return {HitKind::BtnRunBenchmark, 0};
+                }
+                if (!busy_ && presentMonAvailable_ && draw::PointInRect(x, y, m.btnRunFpsRect)) {
+                    return {HitKind::BtnRunFps30s, 0};
+                }
+                if (!busy_ && draw::PointInRect(x, y, m.btnExportBottomRect)) {
+                    return {HitKind::BtnExportReport, 0};
+                }
+            }
+        }
     }
+
     return {};
 }
 
-bool HyperCoreSubView::OnMouseMove(float x, float y, const D2D1_RECT_F& bounds) {
-    const LayoutMetrics m = ComputeLayout(bounds);
-    const HitTarget next = HitTest(x, y, m);
-    if (next != hover_) {
-        hover_ = next;
-        return true;
-    }
-    return false;
-}
-
-bool HyperCoreSubView::OnMouseDown(float x, float y, const D2D1_RECT_F& bounds) {
-    if (busy_) {
-        return false;
-    }
-    const LayoutMetrics m = ComputeLayout(bounds);
-    const HitTarget hit = HitTest(x, y, m);
-    hover_   = hit;
-    pressed_ = hit;
-    return hit.kind != HitKind::None;
-}
-
-bool HyperCoreSubView::OnMouseUp(float x, float y, const D2D1_RECT_F& bounds) {
-    const HitTarget wasPressed = pressed_;
-    pressed_ = {};
-    if (busy_ || wasPressed.kind == HitKind::None) {
-        return false;
-    }
-    const LayoutMetrics m = ComputeLayout(bounds);
-    const HitTarget hit = HitTest(x, y, m);
-    hover_ = hit;
-    if (hit != wasPressed) {
-        return true;
-    }
-
-    switch (hit.kind) {
-        case HitKind::BannerToggleBtn:
-            if (!status_.active) {
-                if (CountSelectedModules() == 0) {
-                    selection_ = DeepKernelSelection::ForTier(selection_.tier);
-                }
-                if (IsNicLockedOnCurrentProfile()) {
-                    selection_.subDesktopLanNicTuning = false;
-                }
-                if (callbacks_.onApplySelection) {
-                    callbacks_.onApplySelection(selection_);
-                }
-            } else {
-                if (callbacks_.onRollbackAll) {
-                    callbacks_.onRollbackAll();
-                }
-            }
-            return true;
-
-        case HitKind::TierBtn:
-            if (hit.index >= 0 && hit.index < 3) {
-                selection_ = DeepKernelSelection::ForTier(static_cast<DeepKernelTier>(hit.index));
-                if (IsNicLockedOnCurrentProfile()) {
-                    selection_.subDesktopLanNicTuning = false;
-                }
-                userEditedSelection_ = true;
-                return true;
-            }
-            break;
-
-        case HitKind::ModuleSubCheckA:
-            if (hit.index >= 0 && hit.index < 6 && HasSubCheckA(hit.index)) {
-                ToggleSubCheckA(hit.index);
-                return true;
-            }
-            break;
-
-        case HitKind::ModuleSubCheckB:
-            if (hit.index >= 0 && hit.index < 6 && HasSubCheckB(hit.index)) {
-                ToggleSubCheckB(hit.index);
-                return true;
-            }
-            break;
-
-        case HitKind::ModuleCard:
-            if (hit.index >= 0 && hit.index < 6) {
-                ToggleModule(hit.index);
-                return true;
-            }
-            break;
-
-        case HitKind::BottomVssBtn:
-            if (callbacks_.onCreateVssBefore) {
-                callbacks_.onCreateVssBefore();
-            }
-            return true;
-
-        case HitKind::BottomRollbackBtn:
-            if (CanRollback() && callbacks_.onRollbackAll) {
-                callbacks_.onRollbackAll();
-            }
-            return true;
-
-        case HitKind::BottomApplyBtn:
-            if (CountSelectedModules() > 0 && callbacks_.onApplySelection) {
-                if (IsNicLockedOnCurrentProfile()) {
-                    selection_.subDesktopLanNicTuning = false;
-                }
-                callbacks_.onApplySelection(selection_);
-            }
-            return true;
-
-        default:
-            break;
-    }
-
-    return false;
-}
-
-// ============================================================================
-// Crisp Vector Icons (ZERO Lightning Icons!)
-// ============================================================================
-
-void HyperCoreSubView::DrawCoreHexBadgeIcon(const UiResources& ui,
-                                            float cx,
-                                            float cy,
-                                            const D2D1_COLOR_F& color) const noexcept {
-    if (!ui.rt || !ui.brush) {
-        return;
-    }
-    const D2D1_COLOR_F eff = draw::ApplyContentAlpha(ui, color);
-    if (eff.a <= 0.001f) {
-        return;
-    }
-
-    draw::FillCircle(ui, cx, cy, 15.0f, Theme::WithAlpha(color, 0.13f));
-    draw::FillCircle(ui, cx, cy, 8.5f, Theme::WithAlpha(color, 0.10f));
-
-    D2D1_MATRIX_3X2_F prevXf{};
-    ui.rt->GetTransform(&prevXf);
-    ui.rt->SetTransform(D2D1::Matrix3x2F::Translation(cx, cy) * prevXf);
-
-    if (hexOuterGeo_) {
-        ui.brush->SetColor(eff);
-        ui.rt->DrawGeometry(hexOuterGeo_, ui.brush, 1.75f, cachedRoundStroke_);
-    }
-    if (hexInnerGeo_) {
-        ui.brush->SetColor(Theme::WithAlpha(eff, eff.a * 0.90f));
-        ui.rt->DrawGeometry(hexInnerGeo_, ui.brush, 1.4f, cachedRoundStroke_);
-    }
-    ui.brush->SetColor(eff);
-    ui.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(0.0f, 0.0f), 2.1f, 2.1f), ui.brush);
-
-    ui.rt->SetTransform(prevXf);
-}
-
-void HyperCoreSubView::DrawPowerRingIcon(const UiResources& ui,
-                                         float cx,
-                                         float cy,
-                                         const D2D1_COLOR_F& color) const noexcept {
-    if (!ui.rt || !ui.brush) {
-        return;
-    }
-    const D2D1_COLOR_F eff = draw::ApplyContentAlpha(ui, color);
-    if (eff.a <= 0.001f) {
-        return;
-    }
-    D2D1_MATRIX_3X2_F prevXf{};
-    ui.rt->GetTransform(&prevXf);
-    ui.rt->SetTransform(D2D1::Matrix3x2F::Translation(cx, cy) * prevXf);
-
-    ui.brush->SetColor(eff);
-    if (powerArcGeo_) {
-        ui.rt->DrawGeometry(powerArcGeo_, ui.brush, 1.85f, cachedRoundStroke_);
-    }
-    ui.rt->DrawLine(D2D1::Point2F(0.0f, -6.8f), D2D1::Point2F(0.0f, -1.4f), ui.brush, 1.85f, cachedRoundStroke_);
-
-    ui.rt->SetTransform(prevXf);
-}
-
-void HyperCoreSubView::DrawBusySpinnerIcon(const UiResources& ui,
-                                           float cx,
-                                           float cy,
-                                           const D2D1_COLOR_F& color) const noexcept {
-    if (!ui.rt || !ui.brush || !spinnerArcGeo_) {
-        return;
-    }
-    const D2D1_COLOR_F eff = draw::ApplyContentAlpha(ui, color);
-    if (eff.a <= 0.001f) {
-        return;
-    }
-    draw::DrawCircle(ui, cx, cy, 5.8f, Theme::WithAlpha(color, 0.25f), 1.85f);
-
-    D2D1_MATRIX_3X2_F prevXf{};
-    ui.rt->GetTransform(&prevXf);
-    ui.rt->SetTransform(
-        D2D1::Matrix3x2F::Rotation(busySpinnerDeg_, D2D1::Point2F(0.0f, 0.0f)) *
-        D2D1::Matrix3x2F::Translation(cx, cy) *
-        prevXf
-    );
-    ui.brush->SetColor(eff);
-    ui.rt->DrawGeometry(spinnerArcGeo_, ui.brush, 1.85f, cachedRoundStroke_);
-    ui.rt->SetTransform(prevXf);
-}
-
-void HyperCoreSubView::DrawCheckMark(const UiResources& ui,
-                                     float cx,
-                                     float cy,
-                                     const D2D1_COLOR_F& color) const noexcept {
-    if (!ui.rt || !ui.brush || !checkGeo_) {
-        return;
-    }
-    const D2D1_COLOR_F eff = draw::ApplyContentAlpha(ui, color);
-    if (eff.a <= 0.001f) {
-        return;
-    }
-    D2D1_MATRIX_3X2_F prevXf{};
-    ui.rt->GetTransform(&prevXf);
-    ui.rt->SetTransform(D2D1::Matrix3x2F::Translation(cx, cy) * prevXf);
-    ui.brush->SetColor(eff);
-    ui.rt->DrawGeometry(checkGeo_, ui.brush, 1.7f, cachedRoundStroke_);
-    ui.rt->SetTransform(prevXf);
-}
-
-void HyperCoreSubView::DrawModuleToggle(const UiResources& ui,
-                                        const D2D1_RECT_F& rect,
-                                        bool checked,
-                                        bool hovered) const noexcept {
-    if (!ui.rt || !ui.brush || rect.right <= rect.left || rect.bottom <= rect.top) {
-        return;
-    }
-    const float h      = rect.bottom - rect.top;
-    const float radius = h * 0.5f;
-    const float alpha  = (std::clamp)(ui.contentAlpha, 0.0f, 1.0f);
-
-    if (checked) {
-        if (brToggleOn_) {
-            brToggleOn_->SetStartPoint(D2D1::Point2F(rect.left, rect.top));
-            brToggleOn_->SetEndPoint(D2D1::Point2F(rect.left, rect.bottom));
-            brToggleOn_->SetOpacity(busy_ ? alpha * 0.55f : alpha);
-            ui.rt->FillRoundedRectangle(D2D1::RoundedRect(rect, radius, radius), brToggleOn_);
-        } else {
-            draw::FillRoundRect(ui, rect, radius, hovered ? Theme::ACCENT_HOVER : Theme::ACCENT_PRIMARY);
-        }
-    } else {
-        draw::FillRoundRect(ui, rect, radius, Theme::TOGGLE_OFF_BG);
-        draw::DrawRoundRect(ui, rect, radius, hovered ? Theme::BORDER_ACTIVE : Theme::TOGGLE_OFF_BORDER, 1.0f);
-    }
-
-    const float thumbR = (std::max)(2.0f, (h - 6.0f) * 0.5f);
-    const float cy     = (rect.top + rect.bottom) * 0.5f;
-    const float cx     = checked ? (rect.right - radius) : (rect.left + radius);
-    draw::FillCircle(ui, cx, cy, thumbR, Theme::TEXT_ON_ACCENT);
-    if (!checked) {
-        draw::DrawCircle(ui, cx, cy, thumbR, Theme::TOGGLE_OFF_BORDER, 1.0f);
-    }
-}
-
-void HyperCoreSubView::DrawSubCheckbox(const UiResources& ui,
-                                       const D2D1_RECT_F& rect,
-                                       const wchar_t* label,
-                                       bool checked,
-                                       bool hovered,
-                                       float footCy) const noexcept {
-    if (!label || rect.right <= rect.left + 16.0f) {
-        return;
-    }
-    constexpr float kBoxSz = 14.5f;
-    const D2D1_RECT_F boxR = D2D1::RectF(
-        rect.left,
-        footCy - kBoxSz * 0.5f,
-        rect.left + kBoxSz,
-        footCy + kBoxSz * 0.5f
-    );
-    if (checked) {
-        draw::FillRoundRect(ui, boxR, 4.0f, Theme::ACCENT_PRIMARY);
-        DrawCheckMark(ui, (boxR.left + boxR.right) * 0.5f, (boxR.top + boxR.bottom) * 0.5f, Theme::TEXT_ON_ACCENT);
-    } else {
-        draw::FillRoundRect(ui, boxR, 4.0f, hovered ? Theme::BG_SURFACE_HOVER : Theme::BG_CARD);
-        draw::DrawRoundRect(ui, boxR, 4.0f, hovered ? Theme::ACCENT_PRIMARY : Theme::AUTH36_INPUT_BORDER, 1.2f);
-    }
-    draw::DrawTextClipped(
-        ui,
-        label,
-        fmtSubCheck_ ? fmtSubCheck_ : ui.fontSmall,
-        D2D1::RectF(boxR.right + 5.0f, rect.top, rect.right, rect.bottom),
-        checked ? Theme::TEXT_PRIMARY : Theme::TEXT_SECONDARY,
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-    );
-}
-
-// ============================================================================
-// Rendering (ZERO Per-Frame D2D/DWrite Allocations, ZERO PushLayer!)
-// ============================================================================
-
 void HyperCoreSubView::Render(const UiResources& ui, const D2D1_RECT_F& bounds) {
-    if (!ui.rt || !ui.brush || bounds.right <= bounds.left || bounds.bottom <= bounds.top) {
+    if (!ui.rt || !ui.brush) {
         return;
     }
-
     EnsureIndependentResources(ui);
     EnsureDeviceResources(ui);
 
-    const LayoutMetrics m = ComputeLayout(bounds);
+    lastBounds_ = bounds;
+    hasLastBounds_ = true;
 
-    const D2D1_ANTIALIAS_MODE prevAa = ui.rt->GetAntialiasMode();
-    ui.rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    LayoutMetrics m = ComputeLayout(bounds);
+    ActiveRightScroll().SetMaxScroll(m.drawerMaxScroll);
+    m = ComputeLayout(bounds);
 
-    RenderBanner(ui, m);
-    RenderTierSelector(ui, m);
-    RenderModuleCards(ui, m);
-    RenderBottomActionBar(ui, m);
+    ui.rt->PushAxisAlignedClip(bounds, D2D1_ANTIALIAS_MODE_ALIASED);
 
-    ui.rt->SetAntialiasMode(prevAa);
+    RenderTopBar(ui, m);
+    if (m.hasAlertBar) {
+        RenderAlertBar(ui, m);
+    }
+    RenderMachineMap(ui, m);
+    RenderRightDrawer(ui, m);
+    RenderBottomBar(ui, m);
+
+    ui.rt->PopAxisAlignedClip();
 }
 
-void HyperCoreSubView::RenderBanner(const UiResources& ui, const LayoutMetrics& m) const {
-    const D2D1_RECT_F& r = m.bannerRect;
-    constexpr float kBannerRadius = 14.0f;
-    const float alpha = (std::clamp)(ui.contentAlpha, 0.0f, 1.0f);
+void HyperCoreSubView::RenderTopBar(const UiResources& ui, const LayoutMetrics& m) const {
+    const D2D1_RECT_F& r = m.topBarRect;
+    draw::FillRoundRect(ui, r, Theme::RADIUS_CARD, Theme::HC52_DRAWER_BG);
+    draw::DrawRoundRect(ui, r, Theme::RADIUS_CARD, Theme::HC52_CANVAS_BORDER, 1.0f);
 
-    // 1. HC36_BANNER_TOP -> HC36_BANNER_BOT gradient surface
-    if (brBannerBg_) {
-        brBannerBg_->SetStartPoint(D2D1::Point2F(r.left, r.top));
-        brBannerBg_->SetEndPoint(D2D1::Point2F(r.left, r.bottom));
-        brBannerBg_->SetOpacity(alpha);
-        ui.rt->FillRoundedRectangle(D2D1::RoundedRect(r, kBannerRadius, kBannerRadius), brBannerBg_);
-    } else {
-        draw::FillRoundRect(ui, r, kBannerRadius, Theme::HC36_BANNER_TOP);
+    // 1. Intensity Slider Track (Gốc – Cơ bản – Trung bình – Cao + ghost Tùy chỉnh)
+    const D2D1_RECT_F& tr = m.sliderTrackRect;
+    draw::FillRoundRect(ui, tr, 3.0f, Theme::HC52_SLIDER_TRACK);
+
+    const float span = (std::max)(1.0f, tr.right - tr.left);
+    const float thumbNorm = (std::clamp)(sliderVisualPos_ / 3.0f, 0.0f, 1.0f);
+    const float thumbX = tr.left + span * thumbNorm;
+    const float trackCy = (tr.top + tr.bottom) * 0.5f;
+
+    if (thumbX > tr.left + 2.0f) {
+        draw::FillRoundRect(ui, D2D1::RectF(tr.left, tr.top, thumbX, tr.bottom), 3.0f, Theme::HC52_SLIDER_FILL);
     }
 
-    const D2D1_COLOR_F bannerBorder = status_.active ? Theme::HC32_BANNER_BORDER_ON : Theme::HC32_BANNER_BORDER;
-    draw::DrawRoundRect(ui, r, kBannerRadius, bannerBorder, 1.25f);
+    for (int i = 0; i < 4; ++i) {
+        const D2D1_POINT_2F pt = m.sliderSnapPoints[static_cast<size_t>(i)];
+        const bool passed = (static_cast<float>(i) <= sliderVisualPos_ + 0.05f);
+        draw::FillCircle(ui, pt.x, pt.y, 4.0f, passed ? Theme::HC52_SLIDER_FILL : Theme::HC52_SLIDER_TRACK);
+        draw::DrawCircle(ui, pt.x, pt.y, 4.0f, passed ? Theme::HC52_SLIDER_THUMB : Theme::HC52_STROKE_IDLE, 1.0f);
 
-    // 2. 4 delicate Cyan/Emerald L-brackets
-    constexpr float kInset = 8.0f;
-    constexpr float kArm   = 9.0f;
-    const D2D1_COLOR_F cornerCol = status_.active
-        ? Theme::WithAlpha(Theme::HC36_PROC_GREEN, 0.85f)
-        : Theme::HC32_CORNER_CYAN;
-    DrawCornerBracket(ui, r.left + kInset,  r.top + kInset,     kArm,  kArm, cornerCol, cachedRoundStroke_);
-    DrawCornerBracket(ui, r.right - kInset, r.top + kInset,    -kArm,  kArm, cornerCol, cachedRoundStroke_);
-    DrawCornerBracket(ui, r.left + kInset,  r.bottom - kInset,  kArm, -kArm, cornerCol, cachedRoundStroke_);
-    DrawCornerBracket(ui, r.right - kInset, r.bottom - kInset, -kArm, -kArm, cornerCol, cachedRoundStroke_);
-
-    // 3. Left 42x42 Core Hex Badge (ZERO lightning!)
-    const D2D1_COLOR_F glowCol = status_.active ? Theme::HC36_PROC_GREEN : Theme::HC32_BADGE_GLOW_OFF;
-    draw::FillRoundRect(ui, m.badgeRect, 11.0f, Theme::HC32_BADGE_BG);
-    draw::DrawRoundRect(ui, m.badgeRect, 11.0f, Theme::WithAlpha(glowCol, 0.45f), 1.0f);
-    DrawCoreHexBadgeIcon(
-        ui,
-        (m.badgeRect.left + m.badgeRect.right) * 0.5f,
-        (m.badgeRect.top + m.badgeRect.bottom) * 0.5f,
-        glowCol
-    );
-
-    // 4. Left Title + Status Pill + Exact 3-Profile Hardware Badge + Subtitle
-    const float textLeft  = m.badgeRect.right + 13.0f;
-    const float textRight = (std::max)(textLeft + 140.0f, m.bannerProcChipRect.left - 12.0f);
-    const float bannerH   = r.bottom - r.top;
-    const float row1Top   = r.top + ((bannerH >= 104.0f) ? 12.0f : 9.0f);
-    const float row1Bot   = row1Top + 23.0f;
-
-    const D2D1_RECT_F titleRect = D2D1::RectF(
-        textLeft,
-        row1Top,
-        (std::min)(textRight, textLeft + cachedBannerTitleW_ + 6.0f),
-        row1Bot
-    );
-    draw::DrawTextClipped(
-        ui,
-        L"HYPERCORE EXTREME",
-        fmtBannerTitle_ ? fmtBannerTitle_ : ui.fontTitle,
-        titleRect,
-        Theme::TEXT_ON_ACCENT,
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-    );
-
-    const float pillL = titleRect.right + 8.0f;
-    constexpr float kStatusPillW = 80.0f;
-    if (pillL + kStatusPillW <= textRight) {
-        const D2D1_RECT_F sPill = D2D1::RectF(pillL, row1Top + 2.0f, pillL + kStatusPillW, row1Bot - 1.0f);
-        if (status_.active) {
-            draw::FillRoundRect(ui, sPill, 10.0f, Theme::HC32_PILL_ON_BG);
-            draw::DrawRoundRect(ui, sPill, 10.0f, Theme::HC32_PILL_ON_BORDER, 1.0f);
-            draw::FillCircle(ui, sPill.left + 9.5f, (sPill.top + sPill.bottom) * 0.5f, 2.6f, Theme::HC36_PROC_GREEN);
-            draw::DrawTextClipped(
-                ui,
-                L"ĐANG BẬT",
-                fmtPillBold_ ? fmtPillBold_ : ui.fontBadge,
-                D2D1::RectF(sPill.left + 16.0f, sPill.top, sPill.right - 5.0f, sPill.bottom),
-                Theme::HC32_PILL_ON_TEXT,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-            );
-        } else {
-            draw::FillRoundRect(ui, sPill, 10.0f, Theme::HC32_PILL_OFF_BG);
-            draw::DrawRoundRect(ui, sPill, 10.0f, Theme::WithAlpha(Theme::HC32_PILL_OFF_TEXT, 0.28f), 1.0f);
-            draw::DrawTextClipped(
-                ui,
-                L"CHƯA BẬT",
-                fmtPillBold_ ? fmtPillBold_ : ui.fontBadge,
-                sPill,
-                Theme::HC32_PILL_OFF_TEXT,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-            );
-        }
-    }
-
-    // Row 2: Exact 1 of 3 Profile Badges from HardwareProfileDetector::ProfileDisplayBadge
-    const std::wstring profileBadge = !status_.hardwareBadge.empty()
-        ? status_.hardwareBadge
-        : HardwareProfileDetector::ProfileDisplayBadge(status_.machineProfile);
-    const bool wifiLocked = IsNicLockedOnCurrentProfile();
-    const float row2Top   = row1Bot + 5.0f;
-    const float row2Bot   = row2Top + 23.0f;
-    const D2D1_RECT_F profR = D2D1::RectF(textLeft, row2Top, textRight, row2Bot);
-    draw::FillRoundRect(
-        ui,
-        profR,
-        7.0f,
-        wifiLocked ? Theme::HC32_BADGE_BG : Theme::HC32_PILL_ON_BG
-    );
-    draw::DrawRoundRect(
-        ui,
-        profR,
-        7.0f,
-        wifiLocked
-            ? Theme::WithAlpha(Theme::HC32_CORNER_CYAN, 0.45f)
-            : Theme::HC32_PILL_ON_BORDER,
-        1.0f
-    );
-    const float profCy = (profR.top + profR.bottom) * 0.5f;
-    if (wifiLocked) {
-        icons::DrawLockMini(
+        const bool isCurrent = (currentLevel_ != HyperCoreLevel::Custom && LevelToSnapIndex(currentLevel_) == i);
+        const D2D1_RECT_F lblR = D2D1::RectF(pt.x - 36.0f, pt.y + 8.0f, pt.x + 36.0f, pt.y + 24.0f);
+        DrawTextNoSnap(
             ui,
-            D2D1::RectF(profR.left + 7.5f, profCy - 5.2f, profR.left + 18.0f, profCy + 5.2f),
-            Theme::HC32_BADGE_GLOW_OFF
-        );
-    } else {
-        draw::FillCircle(ui, profR.left + 12.0f, profCy, 3.0f, Theme::HC36_PROC_GREEN);
-    }
-    draw::DrawTextClipped(
-        ui,
-        profileBadge,
-        fmtPillBold_ ? fmtPillBold_ : ui.fontBadge,
-        D2D1::RectF(profR.left + 22.0f, profR.top, profR.right - 8.0f, profR.bottom),
-        wifiLocked ? Theme::TEXT_ON_ACCENT : Theme::HC32_PILL_ON_TEXT,
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-    );
-
-    // Row 3: Subtitle / Live busy status
-    const std::wstring_view subText = (busy_ && !busyText_.empty())
-        ? std::wstring_view(busyText_)
-        : std::wstring_view(L"Tối ưu bền vững tầng sâu • Hoàn tác nguyên trạng 100%");
-    draw::DrawTextClipped(
-        ui,
-        subText,
-        fmtBannerSub_ ? fmtBannerSub_ : ui.fontSmall,
-        D2D1::RectF(textLeft, row2Bot + 4.0f, textRight, r.bottom - 8.0f),
-        Theme::HC32_BANNER_SUB,
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-    );
-
-    // 5. Center-Right 3 Live Telemetry Chips (ZERO fake numbers, ellipsis-safe)
-    {
-        // Chip 1: Process Counter (Tiến trình: Baseline -> Hiện tại, HC36_PROC_GREEN when reduced)
-        const D2D1_RECT_F& prR = m.bannerProcChipRect;
-        const bool reduced =
-            (status_.processCountBaseline > 0u &&
-             status_.processCountCurrent > 0u &&
-             status_.processCountCurrent < status_.processCountBaseline);
-        std::wstring procText;
-        if (status_.processCountBaseline > 0u && status_.processCountCurrent > 0u) {
-            procText = L"Tiến trình: " + std::to_wstring(status_.processCountBaseline) +
-                       L" → " + std::to_wstring(status_.processCountCurrent);
-        } else if (status_.processCountCurrent > 0u) {
-            procText = L"Tiến trình: " + std::to_wstring(status_.processCountCurrent);
-        } else {
-            procText = L"Tiến trình: Đang đo...";
-        }
-
-        draw::FillRoundRect(ui, prR, 7.0f, reduced ? Theme::HC32_PILL_ON_BG : Theme::HC32_BADGE_BG);
-        draw::DrawRoundRect(
-            ui,
-            prR,
-            7.0f,
-            reduced ? Theme::HC32_PILL_ON_BORDER : Theme::WithAlpha(Theme::HC32_PILL_OFF_TEXT, 0.28f),
-            1.0f
-        );
-        draw::FillCircle(
-            ui,
-            prR.left + 10.5f,
-            (prR.top + prR.bottom) * 0.5f,
-            2.8f,
-            reduced ? Theme::HC36_PROC_GREEN : Theme::HC32_BADGE_GLOW_OFF
-        );
-        draw::DrawTextClipped(
-            ui,
-            procText,
-            fmtPillBold_ ? fmtPillBold_ : ui.fontBadge,
-            D2D1::RectF(prR.left + 19.0f, prR.top, prR.right - 7.0f, prR.bottom),
-            reduced ? Theme::HC36_PROC_GREEN : Theme::TEXT_ON_ACCENT,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-        );
-
-        // Chip 2: Active Power Scheme Friendly Name
-        const D2D1_RECT_F& pwR = m.bannerPowerChipRect;
-        const std::wstring powerText = L"Nguồn: " + (status_.activePowerSchemeName.empty()
-                                                         ? std::wstring(L"Đang đọc...")
-                                                         : status_.activePowerSchemeName);
-        draw::FillRoundRect(ui, pwR, 7.0f, Theme::HC32_BADGE_BG);
-        draw::DrawRoundRect(ui, pwR, 7.0f, Theme::WithAlpha(Theme::HC32_CORNER_CYAN, 0.30f), 1.0f);
-        draw::FillCircle(ui, pwR.left + 10.5f, (pwR.top + pwR.bottom) * 0.5f, 2.8f, Theme::HC32_CORNER_CYAN);
-        draw::DrawTextClipped(
-            ui,
-            powerText,
-            fmtPillBold_ ? fmtPillBold_ : ui.fontBadge,
-            D2D1::RectF(pwR.left + 19.0f, pwR.top, pwR.right - 7.0f, pwR.bottom),
-            Theme::TEXT_ON_ACCENT,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-        );
-
-        // Chip 3: Detected GPU Vendor
-        const D2D1_RECT_F& gpR = m.bannerGpuChipRect;
-        const std::wstring gpuText = L"GPU: " + (status_.gpuVendorLabel.empty()
-                                                     ? std::wstring(L"Đang nhận diện...")
-                                                     : status_.gpuVendorLabel);
-        draw::FillRoundRect(ui, gpR, 7.0f, Theme::HC32_BADGE_BG);
-        draw::DrawRoundRect(ui, gpR, 7.0f, Theme::WithAlpha(Theme::HC32_TIER1_ACCENT, 0.40f), 1.0f);
-        draw::FillCircle(ui, gpR.left + 10.5f, (gpR.top + gpR.bottom) * 0.5f, 2.8f, Theme::ACCENT_PRIMARY);
-        draw::DrawTextClipped(
-            ui,
-            gpuText,
-            fmtPillBold_ ? fmtPillBold_ : ui.fontBadge,
-            D2D1::RectF(gpR.left + 19.0f, gpR.top, gpR.right - 7.0f, gpR.bottom),
-            Theme::TEXT_ON_ACCENT,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-        );
-    }
-
-    // 6. Right Primary Toggle Pill (Bật HYPERCORE / Tắt & Khôi phục)
-    const D2D1_RECT_F& btn = m.bannerBtnRect;
-    constexpr float kBtnRadius = 11.0f;
-    const bool btnHover = (!busy_ && hover_.kind == HitKind::BannerToggleBtn);
-    const bool btnPress = (!busy_ && pressed_.kind == HitKind::BannerToggleBtn && btnHover);
-
-    D2D1_RECT_F drawBtn = btn;
-    if (btnPress) {
-        drawBtn.top    += 1.0f;
-        drawBtn.bottom += 1.0f;
-    }
-
-    const wchar_t* btnLabel = L"Bật HYPERCORE";
-    D2D1_COLOR_F iconColor  = Theme::TEXT_ON_ACCENT;
-    D2D1_COLOR_F labelColor = Theme::TEXT_ON_ACCENT;
-
-    if (busy_) {
-        draw::FillRoundRect(ui, drawBtn, kBtnRadius, Theme::HC32_PILL_OFF_BG);
-        draw::DrawRoundRect(ui, drawBtn, kBtnRadius, Theme::HC32_BANNER_BORDER, 1.2f);
-        btnLabel   = L"Đang xử lý...";
-        iconColor  = Theme::HC32_BADGE_GLOW_OFF;
-        labelColor = Theme::WithAlpha(Theme::TEXT_ON_ACCENT, 0.85f);
-    } else if (!status_.active) {
-        ID2D1LinearGradientBrush* grad = btnHover ? brPrimaryGradHover_ : brPrimaryGrad_;
-        if (grad) {
-            grad->SetStartPoint(D2D1::Point2F(drawBtn.left, drawBtn.top));
-            grad->SetEndPoint(D2D1::Point2F(drawBtn.right, drawBtn.bottom));
-            grad->SetOpacity(alpha);
-            ui.rt->FillRoundedRectangle(D2D1::RoundedRect(drawBtn, kBtnRadius, kBtnRadius), grad);
-        } else {
-            draw::FillRoundRect(ui, drawBtn, kBtnRadius, Theme::AUTH36_BTN_GRAD_START);
-        }
-        if (btnHover) {
-            draw::DrawRoundRect(ui, drawBtn, kBtnRadius, Theme::WithAlpha(Theme::TEXT_ON_ACCENT, 0.35f), 1.0f);
-        }
-        btnLabel = L"Bật HYPERCORE";
-    } else if (btnHover) {
-        draw::FillRoundRect(ui, drawBtn, kBtnRadius, Theme::HC32_BTN_STOP_BG);
-        draw::DrawRoundRect(ui, drawBtn, kBtnRadius, Theme::HC32_BTN_STOP_BORDER, 1.4f);
-        btnLabel  = L"Tắt & Khôi phục";
-        iconColor = Theme::TEXT_ON_ACCENT;
-    } else {
-        draw::FillRoundRect(ui, drawBtn, kBtnRadius, Theme::HC32_BTN_ON_BG);
-        draw::DrawRoundRect(ui, drawBtn, kBtnRadius, Theme::HC32_BTN_ON_BORDER, 1.4f);
-        btnLabel  = L"Tắt & Khôi phục";
-        iconColor = Theme::HC36_PROC_GREEN;
-    }
-
-    const float btnCy  = (drawBtn.top + drawBtn.bottom) * 0.5f;
-    const float iconCx = drawBtn.left + 20.0f;
-    if (busy_) {
-        DrawBusySpinnerIcon(ui, iconCx, btnCy, iconColor);
-    } else {
-        DrawPowerRingIcon(ui, iconCx, btnCy, iconColor);
-    }
-    draw::DrawTextClipped(
-        ui,
-        btnLabel,
-        fmtActionBtn_ ? fmtActionBtn_ : ui.fontBody,
-        D2D1::RectF(drawBtn.left + 32.0f, drawBtn.top, drawBtn.right - 8.0f, drawBtn.bottom),
-        labelColor,
-        DWRITE_TEXT_ALIGNMENT_CENTER,
-        DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-    );
-}
-
-void HyperCoreSubView::RenderTierSelector(const UiResources& ui, const LayoutMetrics& m) const noexcept {
-    draw::FillRoundRect(ui, m.tierBarRect, 12.0f, Theme::SET32_SEG_WRAP_BG);
-    draw::DrawRoundRect(ui, m.tierBarRect, 12.0f, Theme::BORDER_DEFAULT, 1.0f);
-
-    for (int i = 0; i < 3; ++i) {
-        const TierBtnSpec& spec   = kTierBtnSpecs[static_cast<size_t>(i)];
-        const D2D1_RECT_F& btnR   = m.tierBtnRects[static_cast<size_t>(i)];
-        const bool isSelected     = (selection_.tier == spec.tier);
-        const bool isHovered      = (!busy_ && hover_.kind == HitKind::TierBtn && hover_.index == i);
-        const D2D1_COLOR_F dotCol = TierDotColor(spec.tier);
-
-        if (isSelected) {
-            draw::FillRoundRect(ui, btnR, 9.0f, Theme::SET32_SEG_ACTIVE_BG);
-            draw::DrawRoundRect(ui, btnR, 9.0f, Theme::WithAlpha(dotCol, 0.55f), 1.1f);
-        } else if (isHovered) {
-            draw::FillRoundRect(ui, btnR, 9.0f, Theme::BG_CARD);
-            draw::DrawRoundRect(ui, btnR, 9.0f, Theme::BORDER_ACTIVE, 1.0f);
-        }
-
-        const float cy = (btnR.top + btnR.bottom) * 0.5f;
-        draw::FillCircle(ui, btnR.left + 14.0f, cy, 3.5f, dotCol);
-
-        constexpr float kTagW = 68.0f;
-        constexpr float kTagH = 19.0f;
-        const D2D1_RECT_F tagR = D2D1::RectF(
-            btnR.right - 9.0f - kTagW,
-            cy - kTagH * 0.5f,
-            btnR.right - 9.0f,
-            cy + kTagH * 0.5f
-        );
-        draw::FillRoundRect(ui, tagR, 6.0f, isSelected ? Theme::HC32_BADGE_BG : Theme::BG_CARD);
-        draw::DrawTextClipped(
-            ui,
-            spec.tag,
-            fmtPillBold_ ? fmtPillBold_ : ui.fontBadge,
-            tagR,
-            isSelected ? Theme::HC32_BADGE_GLOW_OFF : Theme::TEXT_SECONDARY,
+            kSliderSnapLabels[static_cast<size_t>(i)],
+            isCurrent ? fmtSmallBold_ : fmtSmall_,
+            lblR,
+            isCurrent ? Theme::HC52_CHIP_ACTIVE_TEXT : Theme::TEXT_SECONDARY,
             DWRITE_TEXT_ALIGNMENT_CENTER,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER
         );
+    }
 
-        draw::DrawTextClipped(
+    // Ghost "Tùy chỉnh" marker when user manually tweaked items
+    if (currentLevel_ == HyperCoreLevel::Custom) {
+        const float gx = thumbX;
+        draw::FillCircle(ui, gx, trackCy, 7.5f, Theme::HC52_DRAWER_BG);
+        draw::DrawCircle(ui, gx, trackCy, 7.5f, Theme::HC52_SLIDER_GHOST, 2.0f);
+        const D2D1_RECT_F customPill = D2D1::RectF(tr.right + 8.0f, trackCy - 9.0f, tr.right + 72.0f, trackCy + 9.0f);
+        if (customPill.right < m.presetChipRects[0].left - 4.0f) {
+            draw::FillRoundRect(ui, customPill, 9.0f, Theme::HC52_CHIP_BG);
+            draw::DrawRoundRect(ui, customPill, 9.0f, Theme::HC52_SLIDER_GHOST, 1.0f);
+            DrawTextNoSnap(ui, L"Tùy chỉnh", fmtSmall_, customPill, Theme::TEXT_SECONDARY, DWRITE_TEXT_ALIGNMENT_CENTER);
+        }
+    } else {
+        draw::FillCircle(ui, thumbX, trackCy, 7.5f, Theme::HC52_DRAWER_BG);
+        draw::DrawCircle(ui, thumbX, trackCy, 7.5f, Theme::HC52_SLIDER_THUMB, 2.4f);
+        draw::FillCircle(ui, thumbX, trackCy, 3.0f, Theme::HC52_SLIDER_THUMB);
+    }
+
+    // 2. 4 Purpose Preset Chips
+    for (int i = 0; i < 4; ++i) {
+        const D2D1_RECT_F& cr = m.presetChipRects[static_cast<size_t>(i)];
+        const HyperCorePreset p = static_cast<HyperCorePreset>(i + 1);
+        const bool active = (activePreset_ == p);
+        const bool hov = (hover_.kind == HitKind::PresetChip && hover_.index == i);
+        draw::FillRoundRect(
             ui,
-            spec.label,
-            fmtTierLabel_ ? fmtTierLabel_ : ui.fontBody,
-            D2D1::RectF(btnR.left + 25.0f, btnR.top, tagR.left - 8.0f, btnR.bottom),
-            isSelected ? Theme::SET32_SEG_ACTIVE_TEXT : Theme::TEXT_PRIMARY,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+            cr,
+            8.0f,
+            active ? Theme::HC52_CHIP_ACTIVE_BG : (hov ? Theme::HC52_DRAWER_ROW_HOVER : Theme::HC52_CHIP_BG)
+        );
+        draw::DrawRoundRect(
+            ui,
+            cr,
+            8.0f,
+            active ? Theme::HC52_CHIP_ACTIVE_BORDER : Theme::HC52_CANVAS_BORDER,
+            1.0f
+        );
+        DrawTextNoSnap(
+            ui,
+            kPresetChipLabels[static_cast<size_t>(i)],
+            active ? fmtSmallBold_ : fmtSmall_,
+            cr,
+            active ? Theme::HC52_CHIP_ACTIVE_TEXT : Theme::TEXT_PRIMARY,
+            DWRITE_TEXT_ALIGNMENT_CENTER
+        );
+    }
+
+    // 3. Khám lại & Kết quả & Đo buttons
+    draw::DrawSecondaryButton(
+        ui,
+        m.btnRescanRect,
+        L"Khám lại",
+        hover_.kind == HitKind::BtnRescan,
+        pressed_.kind == HitKind::BtnRescan,
+        8.0f
+    );
+    {
+        const bool onResults = (rightMode_ == RightPaneMode::ResultsAndTelemetry);
+        const bool hov = (hover_.kind == HitKind::BtnToggleResults);
+        draw::FillRoundRect(
+            ui,
+            m.btnResultsRect,
+            8.0f,
+            onResults ? Theme::HC52_CHIP_ACTIVE_BG : (hov ? Theme::HC52_DRAWER_ROW_HOVER : Theme::HC52_CHIP_BG)
+        );
+        draw::DrawRoundRect(
+            ui,
+            m.btnResultsRect,
+            8.0f,
+            onResults ? Theme::HC52_CHIP_ACTIVE_BORDER : Theme::HC52_CANVAS_BORDER,
+            1.0f
+        );
+        DrawTextNoSnap(
+            ui,
+            L"Kết quả & Đo",
+            onResults ? fmtSmallBold_ : fmtSmall_,
+            m.btnResultsRect,
+            onResults ? Theme::HC52_CHIP_ACTIVE_TEXT : Theme::TEXT_PRIMARY,
+            DWRITE_TEXT_ALIGNMENT_CENTER
+        );
+    }
+
+    // Divider line between Row 1 and Row 2
+    draw::DrawLine(ui, r.left + 12.0f, r.top + 49.0f, r.right - 12.0f, r.top + 49.0f, Theme::DIVIDER_SOFT, 1.0f);
+
+    // 4. Live 1-line Draft Summary (or Hardware Recommendation)
+    const std::wstring_view line = busy_ && !busyText_.empty()
+        ? std::wstring_view(busyText_)
+        : std::wstring_view(draftSummary_.summaryLine);
+    const D2D1_COLOR_F lineCol = (draftSummary_.changeCount > 0)
+        ? Theme::TEXT_PRIMARY
+        : Theme::TEXT_SECONDARY;
+    DrawTextNoSnap(
+        ui,
+        line,
+        (draftSummary_.changeCount > 0) ? fmtSmallBold_ : fmtSmall_,
+        m.summaryLineRect,
+        lineCol,
+        DWRITE_TEXT_ALIGNMENT_LEADING
+    );
+
+    if (m.btnUseRecRect.right > m.btnUseRecRect.left) {
+        draw::DrawSecondaryButton(
+            ui,
+            m.btnUseRecRect,
+            L"Dùng gợi ý",
+            hover_.kind == HitKind::BtnUseRecommendation,
+            pressed_.kind == HitKind::BtnUseRecommendation,
+            7.0f
         );
     }
 }
 
-void HyperCoreSubView::RenderModuleCards(const UiResources& ui, const LayoutMetrics& m) const noexcept {
-    constexpr float kCardRadius = 12.0f;
+void HyperCoreSubView::RenderAlertBar(const UiResources& ui, const LayoutMetrics& m) const {
+    const D2D1_RECT_F& r = m.alertBarRect;
+    const bool isErrorStyle = vssFailedPromptOpen_ || healthGate_.needsAttention;
+    draw::FillRoundRect(ui, r, 10.0f, isErrorStyle ? Theme::HC52_RISK_BG : Theme::HC52_WARN_BG);
+    draw::DrawRoundRect(ui, r, 10.0f, isErrorStyle ? Theme::HC52_RISK_BORDER : Theme::HC52_WARN_BORDER, 1.0f);
 
-    for (int i = 0; i < 6; ++i) {
-        const size_t idx         = static_cast<size_t>(i);
-        const ModuleCardSpec& sp = kModuleSpecs[idx];
-        const D2D1_RECT_F& card  = m.cardRects[idx];
-        const D2D1_RECT_F& togR  = m.cardToggleRects[idx];
+    const float cy = (r.top + r.bottom) * 0.5f;
+    draw::FillCircle(ui, r.left + 14.0f, cy, 4.0f, isErrorStyle ? Theme::HC52_RISK_ACCENT : Theme::HC52_WARN_DOT);
 
-        const bool selected    = IsModuleSelected(i);
-        const bool applied     = IsModuleApplied(i);
-        const bool cardHover   = (!busy_ && hover_.index == i &&
-                                  (hover_.kind == HitKind::ModuleCard ||
-                                   hover_.kind == HitKind::ModuleSubCheckA ||
-                                   hover_.kind == HitKind::ModuleSubCheckB));
-        const bool toggleHover = (!busy_ && hover_.index == i && hover_.kind == HitKind::ModuleCard);
-        const float cardH      = card.bottom - card.top;
-        const bool compact     = (cardH < 114.0f);
+    std::wstring msg;
+    const wchar_t* primaryLbl = L"Áp dụng lại";
+    if (vssFailedPromptOpen_) {
+        msg = vssFailedReason_.empty()
+            ? L"Không tạo được điểm khôi phục hệ thống. Bạn muốn tiếp tục không cần điểm khôi phục hay hủy?"
+            : (L"Không tạo được điểm khôi phục: " + vssFailedReason_);
+        primaryLbl = L"Tiếp tục không cần VSS";
+    } else if (healthGate_.needsAttention) {
+        msg = healthGate_.summary.empty()
+            ? L"Phát hiện lỗi sức khỏe hệ thống sau khi khởi động lại. Nên khôi phục lớp vừa áp."
+            : healthGate_.summary;
+        primaryLbl = L"Khôi phục lớp vừa áp";
+    } else {
+        msg = L"Phát hiện " + std::to_wstring(drift_.driftedItemIds.size()) +
+              L" mục bị Windows đặt lại (trôi cấu hình). Bạn có muốn áp dụng lại không?";
+        primaryLbl = L"Áp dụng lại";
+    }
 
-        // 1. Crisp white card surface (#FFFFFF) + 1px semantic border
-        draw::FillRoundRect(ui, card, kCardRadius, Theme::BG_CARD);
-        const D2D1_COLOR_F borderCol = applied
-            ? Theme::HC32_BTN_ON_BORDER
-            : (selected
-                   ? (cardHover ? Theme::ACCENT_HOVER : Theme::CARD_BENTO_ON_BORDER)
-                   : (cardHover ? Theme::BORDER_ACTIVE : Theme::BORDER_DEFAULT));
-        draw::DrawRoundRect(ui, card, kCardRadius, borderCol, (applied || selected) ? 1.25f : 1.0f);
+    const D2D1_RECT_F textR = D2D1::RectF(r.left + 26.0f, r.top, m.alertPrimaryBtnRect.left - 10.0f, r.bottom);
+    DrawTextNoSnap(
+        ui,
+        msg,
+        fmtSmallBold_,
+        textR,
+        isErrorStyle ? Theme::HC52_RISK_ACCENT : Theme::HC52_WARN_DOT,
+        DWRITE_TEXT_ALIGNMENT_LEADING
+    );
 
-        // 2. Left 3px status accent bar
-        if (applied || selected) {
-            const D2D1_RECT_F bar = D2D1::RectF(
-                card.left + 1.5f,
-                card.top + 11.0f,
-                card.left + 4.5f,
-                card.bottom - 11.0f
-            );
-            draw::FillRoundRect(
-                ui,
-                bar,
-                1.5f,
-                applied ? Theme::HC32_SIDEBAR_ACTIVE_DOT : Theme::ACCENT_PRIMARY
-            );
-        }
-
-        const float padL = card.left + 15.0f;
-        const float padR = card.right - 13.0f;
-
-        // 3. Header row: Status Dot + Ellipsis-Trimmed Title + optional amber "Nâng cao" pill (Card 3) + Right Toggle
-        const float headCy = (togR.top + togR.bottom) * 0.5f;
-        const D2D1_COLOR_F dotCol = applied
-            ? Theme::HC32_SIDEBAR_ACTIVE_DOT
-            : (selected ? Theme::ACCENT_PRIMARY : Theme::TEXT_MUTED);
-        draw::FillCircle(ui, padL + 4.0f, headCy, 3.5f, dotCol);
-
-        float titleMaxR = togR.left - 8.0f;
-        if (i == 2) {
-            constexpr float kAdvW = 62.0f;
-            const D2D1_RECT_F advR = D2D1::RectF(
-                togR.left - 8.0f - kAdvW,
-                headCy - 9.5f,
-                togR.left - 8.0f,
-                headCy + 9.5f
-            );
-            draw::DrawPastelBadge(ui, advR, L"Nâng cao", Theme::STATUS_WARN_BG, Theme::STATUS_WARN, 6.0f);
-            titleMaxR = advR.left - 6.0f;
-        }
-
-        draw::DrawTextClipped(
+    draw::DrawSecondaryButton(
+        ui,
+        m.alertPrimaryBtnRect,
+        primaryLbl,
+        hover_.kind == HitKind::AlertPrimaryBtn,
+        pressed_.kind == HitKind::AlertPrimaryBtn,
+        7.0f
+    );
+    if (vssFailedPromptOpen_) {
+        draw::DrawSecondaryButton(
             ui,
-            sp.title,
-            fmtCardTitle_ ? fmtCardTitle_ : ui.fontCardTitle,
-            D2D1::RectF(padL + 14.0f, togR.top - 1.0f, titleMaxR, togR.bottom + 1.0f),
-            Theme::TEXT_PRIMARY,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+            m.alertSecondaryBtnRect,
+            L"Hủy",
+            hover_.kind == HitKind::AlertSecondaryBtn,
+            pressed_.kind == HitKind::AlertSecondaryBtn,
+            7.0f
         );
+    }
+}
 
-        DrawModuleToggle(ui, togR, selected, toggleHover);
+void HyperCoreSubView::RenderMachineMap(const UiResources& ui, const LayoutMetrics& m) const {
+    const D2D1_RECT_F& r = m.mapRect;
+    draw::FillRoundRect(ui, r, Theme::RADIUS_CARD, Theme::HC52_CANVAS_BG);
+    draw::DrawRoundRect(ui, r, Theme::RADIUS_CARD, Theme::HC52_CANVAS_BORDER, 1.0f);
 
-        // 4. Detail line (ellipsis-trimmed)
-        const float footH     = compact ? 27.0f : 30.0f;
-        const float divY      = card.bottom - footH - 2.0f;
-        const float detailTop = togR.bottom + (compact ? 3.0f : 5.0f);
-        const float detailBot = (std::max)(detailTop + 16.0f, divY - 3.0f);
-        draw::DrawTextClipped(
-            ui,
-            sp.detail,
-            fmtCardDetail_ ? fmtCardDetail_ : ui.fontSmall,
-            D2D1::RectF(padL, detailTop, padR, detailBot),
-            Theme::TEXT_SECONDARY,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-        );
+    ui.rt->PushAxisAlignedClip(
+        D2D1::RectF(r.left + 2.0f, r.top + 2.0f, r.right - 2.0f, r.bottom - 2.0f),
+        D2D1_ANTIALIAS_MODE_ALIASED
+    );
 
-        // 5. Footer divider + Interactive Sub-Options / Semantic Badges / Double-Locked NIC Control
-        draw::DrawLine(ui, padL, divY, padR, divY, Theme::DIVIDER_SOFT, 1.0f);
-        const float footTop = divY + 2.0f;
-        const float footBot = card.bottom - (compact ? 4.0f : 5.0f);
-        const float footCy  = (footTop + footBot) * 0.5f;
-        float leftCursor    = padL;
-
-        if (i == 0) {
-            // Card 1: Gỡ OneDrive
-            const D2D1_RECT_F& subA = m.cardSubCheckARects[idx];
-            const bool hovA = (!busy_ && hover_.kind == HitKind::ModuleSubCheckA && hover_.index == i);
-            DrawSubCheckbox(ui, subA, sp.subCheckALabel, IsSubCheckAEnabled(i), hovA, footCy);
-            leftCursor = subA.right + 6.0f;
-        } else if (i == 1) {
-            // Card 2: Tắt Spooler + Tắt Windows Update nền
-            const D2D1_RECT_F& subA = m.cardSubCheckARects[idx];
-            const D2D1_RECT_F& subB = m.cardSubCheckBRects[idx];
-            const bool hovA = (!busy_ && hover_.kind == HitKind::ModuleSubCheckA && hover_.index == i);
-            const bool hovB = (!busy_ && hover_.kind == HitKind::ModuleSubCheckB && hover_.index == i);
-            DrawSubCheckbox(ui, subA, sp.subCheckALabel, IsSubCheckAEnabled(i), hovA, footCy);
-            DrawSubCheckbox(ui, subB, sp.subCheckBLabel, IsSubCheckBEnabled(i), hovB, footCy);
-            leftCursor = subB.right + 6.0f;
-        } else if (i == 2) {
-            // Card 3: Policy Defender + Tắt Hypervisor (+ amber warning pill when WSL/Docker detected)
-            const D2D1_RECT_F& subA = m.cardSubCheckARects[idx];
-            const D2D1_RECT_F& subB = m.cardSubCheckBRects[idx];
-            const bool hovA = (!busy_ && hover_.kind == HitKind::ModuleSubCheckA && hover_.index == i);
-            const bool hovB = (!busy_ && hover_.kind == HitKind::ModuleSubCheckB && hover_.index == i);
-            DrawSubCheckbox(ui, subA, sp.subCheckALabel, IsSubCheckAEnabled(i), hovA, footCy);
-            DrawSubCheckbox(ui, subB, sp.subCheckBLabel, IsSubCheckBEnabled(i), hovB, footCy);
-            leftCursor = subB.right + 6.0f;
-        } else if (i == 3) {
-            // Card 4: Green badge "0% CPU ảo" + Interactive "Dynamic Priority Win32" toggle pill
-            constexpr float kZeroW = 78.0f;
-            const D2D1_RECT_F zR = D2D1::RectF(padL, footCy - 9.5f, padL + kZeroW, footCy + 9.5f);
-            draw::DrawPastelBadge(
-                ui,
-                zR,
-                L"0% CPU ảo",
-                Theme::HC32_MON_ACTIVE_BG,
-                Theme::BTN_OK_BORDER,
-                Theme::HC32_MON_ACTIVE_TEXT,
-                6.0f
-            );
-
-            const D2D1_RECT_F& dynR = m.cardSubCheckARects[idx];
-            const bool dynOn  = selection_.modDynamicPriority;
-            const bool dynHov = (!busy_ && hover_.kind == HitKind::ModuleSubCheckA && hover_.index == i);
-            const D2D1_RECT_F pillR = D2D1::RectF(dynR.left, footCy - 9.5f, dynR.right, footCy + 9.5f);
-            draw::FillRoundRect(
-                ui,
-                pillR,
-                6.0f,
-                dynOn ? Theme::HEADER_PILL_BG : (dynHov ? Theme::BG_SURFACE_HOVER : Theme::BG_SURFACE_SUBTLE)
-            );
-            draw::DrawRoundRect(
-                ui,
-                pillR,
-                6.0f,
-                dynOn ? Theme::HEADER_PILL_BORDER : (dynHov ? Theme::BORDER_ACTIVE : Theme::BORDER_DEFAULT),
-                1.0f
-            );
-            if (dynOn) {
-                DrawCheckMark(ui, pillR.left + 10.5f, footCy, Theme::HEADER_PILL_TEXT);
-            } else {
-                draw::DrawCircle(ui, pillR.left + 10.5f, footCy, 3.6f, Theme::TEXT_MUTED, 1.2f);
+    // 1. Subtle technical blueprint dot grid
+    const D2D1_COLOR_F dotCol = draw::ApplyContentAlpha(ui, Theme::HC52_CANVAS_GRID_DOT);
+    if (dotCol.a > 0.001f) {
+        ui.brush->SetColor(dotCol);
+        constexpr float kGridStep = 22.0f;
+        for (float gx = r.left + 16.0f; gx < r.right - 12.0f; gx += kGridStep) {
+            for (float gy = r.top + 16.0f; gy < r.bottom - 12.0f; gy += kGridStep) {
+                ui.rt->FillRectangle(D2D1::RectF(gx, gy, gx + 1.5f, gy + 1.5f), ui.brush);
             }
-            draw::DrawTextClipped(
-                ui,
-                sp.subCheckALabel,
-                fmtPillBold_ ? fmtPillBold_ : ui.fontBadge,
-                D2D1::RectF(pillR.left + 19.0f, pillR.top, pillR.right - 6.0f, pillR.bottom),
-                dynOn ? Theme::HEADER_PILL_TEXT : Theme::TEXT_SECONDARY,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-            );
-            leftCursor = pillR.right + 6.0f;
-        } else if (i == 4) {
-            // Card 5: Live detected GPU vendor badge
-            const std::wstring_view gpuLbl = status_.gpuVendorLabel.empty()
-                ? std::wstring_view(L"Đang nhận diện GPU")
-                : std::wstring_view(status_.gpuVendorLabel);
-            const float gpuPillW = (std::min)(padR - padL - 82.0f, 210.0f);
-            if (gpuPillW >= 68.0f) {
-                const D2D1_RECT_F gR = D2D1::RectF(padL, footCy - 9.5f, padL + gpuPillW, footCy + 9.5f);
-                draw::FillRoundRect(ui, gR, 6.0f, Theme::HEADER_PILL_BG);
-                draw::DrawRoundRect(ui, gR, 6.0f, Theme::HEADER_PILL_BORDER, 1.0f);
-                draw::DrawTextClipped(
-                    ui,
-                    gpuLbl,
-                    fmtPillBold_ ? fmtPillBold_ : ui.fontBadge,
-                    D2D1::RectF(gR.left + 8.0f, gR.top, gR.right - 8.0f, gR.bottom),
-                    Theme::HEADER_PILL_TEXT,
-                    DWRITE_TEXT_ALIGNMENT_LEADING,
-                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-                );
-                leftCursor = gR.right + 8.0f;
-            }
-        } else if (i == 5) {
-            // Card 6: Tắt Hibernation + Double-Locked NIC Driver control
-            const D2D1_RECT_F& subA = m.cardSubCheckARects[idx];
-            const D2D1_RECT_F& subB = m.cardSubCheckBRects[idx];
-            const bool hovA = (!busy_ && hover_.kind == HitKind::ModuleSubCheckA && hover_.index == i);
-            const bool hovB = (!busy_ && hover_.kind == HitKind::ModuleSubCheckB && hover_.index == i);
-            DrawSubCheckbox(ui, subA, sp.subCheckALabel, IsSubCheckAEnabled(i), hovA, footCy);
+        }
+    }
 
-            if (IsNicLockedOnCurrentProfile()) {
-                const D2D1_RECT_F lockR = D2D1::RectF(subB.left, footCy - 9.5f, subB.right, footCy + 9.5f);
-                draw::FillRoundRect(ui, lockR, 6.0f, Theme::LOCK36_PILL_BG);
-                draw::DrawRoundRect(
-                    ui,
-                    lockR,
-                    6.0f,
-                    hovB ? Theme::BORDER_ACTIVE : Theme::BORDER_DEFAULT,
-                    1.0f
-                );
-                icons::DrawLockMini(
-                    ui,
-                    D2D1::RectF(lockR.left + 6.0f, footCy - 5.2f, lockR.left + 16.5f, footCy + 5.2f),
-                    Theme::LOCK36_PILL_TEXT
-                );
-                const wchar_t* lockLbl = (status_.machineProfile == HyperCoreMachineProfile::DesktopWifi)
-                    ? L"PC Wi-Fi • Khóa driver"
-                    : L"Khóa Wi-Fi trên Laptop";
-                draw::DrawTextClipped(
-                    ui,
-                    lockLbl,
-                    fmtPillBold_ ? fmtPillBold_ : ui.fontBadge,
-                    D2D1::RectF(lockR.left + 19.0f, lockR.top, lockR.right - 6.0f, lockR.bottom),
-                    Theme::LOCK36_PILL_TEXT,
-                    DWRITE_TEXT_ALIGNMENT_LEADING,
-                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-                );
-            } else {
-                DrawSubCheckbox(ui, subB, sp.subCheckBLabel, IsSubCheckBEnabled(i), hovB, footCy);
+    // Top-left machine profile tag (real Laptop vs PC adaptation)
+    {
+        const bool isLaptop = (hwProfile_.profile == HyperCoreMachineProfile::Laptop);
+        const bool wifiLock = hwProfile_.isWifiDriverLocked();
+        std::wstring tag = isLaptop ? L"Laptop" : L"Máy tính để bàn";
+        tag += wifiLock ? L" • Wi-Fi (khóa bảo vệ)" : L" • Mạng dây LAN";
+        const D2D1_RECT_F tagR = D2D1::RectF(r.left + 12.0f, r.top + 10.0f, r.left + 218.0f, r.top + 32.0f);
+        draw::FillRoundRect(ui, tagR, 8.0f, Theme::HC52_DRAWER_BG);
+        draw::DrawRoundRect(ui, tagR, 8.0f, Theme::HC52_CANVAS_BORDER, 1.0f);
+        DrawTextNoSnap(ui, tag, fmtSmall_, tagR, Theme::TEXT_SECONDARY, DWRITE_TEXT_ALIGNMENT_CENTER);
+    }
+
+    // 2. Structural concentric rings (Z5 WindowsCore backdrop ring + Z7 Security outer perimeter ring)
+    {
+        const D2D1_POINT_2F c = m.mapCenter;
+        draw::FillCircle(ui, c.x, c.y, m.coreRingRadius, Theme::HC52_RING_CORE_BG);
+        draw::DrawCircle(ui, c.x, c.y, m.coreRingRadius, Theme::HC52_CANVAS_BORDER, 1.0f);
+
+        const D2D1_COLOR_F secCol = draw::ApplyContentAlpha(ui, Theme::HC52_RING_SEC_STROKE);
+        if (secCol.a > 0.001f) {
+            ui.brush->SetColor(secCol);
+            ui.rt->DrawEllipse(
+                D2D1::Ellipse(c, m.securityRingRadius, m.securityRingRadius * 0.92f),
+                ui.brush,
+                1.0f,
+                dashedStroke_
+            );
+        }
+    }
+
+    // 3. Geometric bus traces connecting orbiting nodes to central CPU + lower Thermal/Power rail
+    {
+        const D2D1_POINT_2F cpuPt = m.nodes[0].center;
+        const bool pwrActive = (zoneSnapshots_[static_cast<size_t>(HyperCoreZoneId::ThermalPower)].appliedCount > 0);
+        const D2D1_COLOR_F railCol = pwrActive ? Theme::HC52_BUS_TRACE_ACTIVE : Theme::HC52_BUS_TRACE;
+
+        for (size_t i = 1; i < kHyperCoreZoneCount; ++i) {
+            const D2D1_POINT_2F pt = m.nodes[i].center;
+            const bool isDraftTrace = (zoneSnapshots_[i].draftChangedCount > 0);
+            const D2D1_COLOR_F col = isDraftTrace
+                ? Theme::HC52_STROKE_DRAFT
+                : ((zoneSnapshots_[i].appliedCount > 0) ? Theme::HC52_BUS_TRACE_ACTIVE : Theme::HC52_BUS_TRACE);
+            const D2D1_COLOR_F eff = draw::ApplyContentAlpha(ui, col);
+            if (eff.a <= 0.001f) {
+                continue;
             }
-            leftCursor = subB.right + 6.0f;
+            ui.brush->SetColor(eff);
+            ID2D1StrokeStyle* st = isDraftTrace ? dashedStroke_ : solidRoundStroke_;
+            if (i <= 4u) {
+                // Clean 2-segment orthogonal/angled PCB bus trace
+                const float midX = cpuPt.x + (pt.x - cpuPt.x) * 0.42f;
+                ui.rt->DrawLine(cpuPt, D2D1::Point2F(midX, cpuPt.y), ui.brush, 1.4f, st);
+                ui.rt->DrawLine(D2D1::Point2F(midX, cpuPt.y), pt, ui.brush, 1.4f, st);
+            } else if (i == 6u || i == 8u) {
+                ui.rt->DrawLine(cpuPt, pt, ui.brush, 1.4f, st);
+            }
         }
 
-        // Right footer status pill/tag
-        if (i == 2 && status_.hasHyperVOrWslOrDocker) {
-            const float warnW = (std::min)(136.0f, (std::max)(0.0f, padR - leftCursor - 2.0f));
-            if (warnW >= 74.0f) {
-                const D2D1_RECT_F wR = D2D1::RectF(padR - warnW, footCy - 9.5f, padR, footCy + 9.5f);
-                draw::DrawPastelBadge(
-                    ui,
-                    wR,
-                    L"Đang dùng WSL/Docker",
-                    Theme::STATUS_WARN_BG,
-                    Theme::WithAlpha(Theme::RISK_WARN_ICON, 0.45f),
-                    Theme::STATUS_WARN,
-                    6.0f
-                );
+        // Horizontal lower power rail connecting Z5 -- Z8 -- Z7
+        const D2D1_POINT_2F p5 = m.nodes[5].center;
+        const D2D1_POINT_2F p7 = m.nodes[7].center;
+        draw::DrawLine(ui, p5.x, m.powerRailY, p7.x, m.powerRailY, railCol, 1.4f);
+    }
+
+    // 4. Draw all 9 real-hardware nodes with line-style state encoding
+    for (size_t i = 0; i < kHyperCoreZoneCount; ++i) {
+        const auto& ng = m.nodes[i];
+        const auto& zs = zoneSnapshots_[i];
+
+        // Sequential onboarding draw-in alpha/scale (<= 700ms 1-shot)
+        float nodeReveal = 1.0f;
+        if (onboardingAnimActive_) {
+            const float delay = static_cast<float>(i) * 0.055f;
+            const float localT = (onboardingElapsed_ - delay) / 0.22f;
+            nodeReveal = EaseOutCubic(localT);
+            if (nodeReveal <= 0.01f) {
+                continue;
             }
+        }
+
+        const bool isSelected = (static_cast<int>(selectedZone_) == static_cast<int>(i));
+        const bool isHovered  = (hover_.kind == HitKind::MapNode && hover_.index == static_cast<int>(i));
+        const bool isFocused  = (focusedZoneIdx_ == static_cast<int>(i));
+        const float rNode     = ng.radius * (0.86f + 0.14f * nodeReveal);
+
+        // Node fill surface
+        D2D1_COLOR_F fillCol = Theme::HC52_NODE_BG;
+        if (isSelected) {
+            fillCol = Theme::HC52_NODE_BG_SELECTED;
+        } else if (isHovered) {
+            fillCol = Theme::HC52_NODE_BG_HOVER;
+        }
+        draw::FillCircle(ui, ng.center.x, ng.center.y, rNode, Theme::WithAlpha(fillCol, nodeReveal));
+
+        // Keyboard focus ring (crisp 2px HC52_FOCUS_RING)
+        if (isFocused) {
+            draw::DrawCircle(ui, ng.center.x, ng.center.y, rNode + 4.5f, Theme::HC52_FOCUS_RING, 2.0f);
+        }
+
+        // Line-style state encoding (exact spec!)
+        if (zs.allInapplicable || zs.applicableCount == 0) {
+            // Thin faint hairline = not applicable on this PC
+            draw::DrawCircle(
+                ui, ng.center.x, ng.center.y, rNode,
+                Theme::WithAlpha(Theme::HC52_STROKE_INAPPLICABLE, nodeReveal), 1.0f
+            );
         } else {
-            const std::wstring_view rightLbl = applied
-                ? std::wstring_view(L"Đã áp dụng")
-                : ((i == 2 && status_.tamperProtectionActive)
-                       ? std::wstring_view(L"Tamper bật")
-                       : ((i == 3 && status_.dynamicPriorityActive)
-                              ? std::wstring_view(L"Priority BẬT")
-                              : std::wstring_view(sp.rightTag ? sp.rightTag : L"")));
-            if (!rightLbl.empty()) {
-                const bool isStatusBadge = applied || (i == 3 && status_.dynamicPriorityActive);
-                const float desiredTagW = applied
-                    ? cachedAppliedBadgeW_
-                    : ((i == 2 && status_.tamperProtectionActive)
-                           ? cachedTamperTagW_
-                           : ((i == 3 && status_.dynamicPriorityActive)
-                                  ? cachedPriorityBadgeW_
-                                  : cachedRightTagWidths_[idx]));
-                const float availRight = padR - leftCursor - 4.0f;
-                const float tagW = (std::min)((std::max)(desiredTagW, 74.0f), availRight);
-                if (tagW >= 54.0f) {
-                    const D2D1_RECT_F tagR = D2D1::RectF(padR - tagW, footCy - 9.5f, padR, footCy + 9.5f);
-                    if (isStatusBadge) {
-                        draw::DrawPastelBadge(
-                            ui,
-                            tagR,
-                            rightLbl,
-                            Theme::HC32_MON_ACTIVE_BG,
-                            Theme::HC32_MON_ACTIVE_TEXT,
-                            6.0f
-                        );
-                    } else {
-                        draw::DrawTextClipped(
-                            ui,
-                            rightLbl,
-                            fmtPillBold_ ? fmtPillBold_ : ui.fontBadge,
-                            tagR,
-                            Theme::TEXT_MUTED,
-                            DWRITE_TEXT_ALIGNMENT_TRAILING,
-                            DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-                        );
-                    }
+            // Base idle track ring
+            draw::DrawCircle(
+                ui, ng.center.x, ng.center.y, rNode,
+                Theme::WithAlpha(Theme::HC52_STROKE_IDLE, nodeReveal * 0.75f), 1.4f
+            );
+
+            // Applied arc (solid full circle if 100%, proportional arc if partial)
+            const float appliedFrac = (std::clamp)(
+                static_cast<float>(zs.appliedCount) / static_cast<float>((std::max)(1, zs.applicableCount)),
+                0.0f, 1.0f
+            );
+            if (appliedFrac >= 0.999f || (applying_ && zoneCompletedInApply_[i])) {
+                draw::DrawCircle(
+                    ui, ng.center.x, ng.center.y, rNode,
+                    Theme::WithAlpha(Theme::HC52_STROKE_APPLIED, nodeReveal), 2.3f
+                );
+            } else if (appliedFrac > 0.001f) {
+                DrawArcSegment(
+                    ui,
+                    ng.center.x,
+                    ng.center.y,
+                    rNode,
+                    -90.0f,
+                    360.0f * appliedFrac,
+                    Theme::WithAlpha(Theme::HC52_STROKE_APPLIED, nodeReveal),
+                    2.3f,
+                    solidRoundStroke_
+                );
+            }
+
+            // Draft preview dashed ring (or live apply transition dashed -> solid!)
+            if (zs.draftChangedCount > 0 && !(applying_ && zoneCompletedInApply_[i])) {
+                const bool isLiveStepZone = (applying_ && applyStepAnimActive_ && applyStepZone_ == zs.zone);
+                const float stepT = isLiveStepZone ? EaseInOutCubic(applyStepElapsed_ / kApplyStepDurSec) : 0.0f;
+                const D2D1_COLOR_F dashCol = draw::ApplyContentAlpha(
+                    ui, Theme::WithAlpha(Theme::HC52_STROKE_DRAFT, nodeReveal)
+                );
+                if (dashCol.a > 0.001f) {
+                    ui.brush->SetColor(dashCol);
+                    ui.rt->DrawEllipse(
+                        D2D1::Ellipse(ng.center, rNode + 3.0f, rNode + 3.0f),
+                        ui.brush,
+                        1.8f,
+                        dashedStroke_
+                    );
+                }
+                if (isLiveStepZone && stepT > 0.01f) {
+                    DrawArcSegment(
+                        ui,
+                        ng.center.x,
+                        ng.center.y,
+                        rNode + 3.0f,
+                        -90.0f,
+                        360.0f * stepT,
+                        Theme::HC52_STROKE_APPLIED,
+                        2.2f,
+                        solidRoundStroke_
+                    );
                 }
             }
         }
-    }
-}
 
-void HyperCoreSubView::RenderBottomActionBar(const UiResources& ui, const LayoutMetrics& m) const {
-    const D2D1_RECT_F& bar = m.actionBarRect;
-    const float alpha = (std::clamp)(ui.contentAlpha, 0.0f, 1.0f);
-
-    draw::FillRoundRect(ui, bar, 12.0f, Theme::BG_CARD);
-    draw::DrawRoundRect(ui, bar, 12.0f, Theme::BORDER_DEFAULT, 1.0f);
-
-    // 1. Left: + Tạo điểm VSS trước
-    {
-        const D2D1_RECT_F& r = m.vssBtnRect;
-        const bool hov = (!busy_ && hover_.kind == HitKind::BottomVssBtn);
-        const bool prs = (!busy_ && pressed_.kind == HitKind::BottomVssBtn && hov);
-        const D2D1_COLOR_F bg = busy_
-            ? Theme::BG_SURFACE_SUBTLE
-            : (prs ? Theme::ACCENT_SOFT_BG : (hov ? Theme::BTN_SEC_HOVER_BG : Theme::BTN_SEC_BG));
-        const D2D1_COLOR_F bd = busy_
-            ? Theme::BORDER_DEFAULT
-            : ((hov || prs) ? Theme::BORDER_ACTIVE : Theme::BTN_SEC_BORDER);
-        const D2D1_COLOR_F fg = busy_ ? Theme::TEXT_MUTED : Theme::BTN_SEC_TEXT;
-
-        draw::FillRoundRect(ui, r, 9.0f, bg);
-        draw::DrawRoundRect(ui, r, 9.0f, bd, 1.0f);
-        draw::DrawTextClipped(
-            ui,
-            L"+ Tạo điểm VSS trước",
-            fmtActionBtn_ ? fmtActionBtn_ : ui.fontSmall,
-            D2D1::RectF(r.left + 8.0f, r.top, r.right - 8.0f, r.bottom),
-            fg,
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-        );
-    }
-
-    // 2. Center status summary (selected module count + immutable backup status)
-    const float midL = m.vssBtnRect.right + 10.0f;
-    const float midR = m.rollbackBtnRect.left - 10.0f;
-    if (midR - midL >= 110.0f) {
-        std::wstring info = L"Đã chọn " + std::to_wstring(CountSelectedModules()) + L"/6 mô-đun";
-        if (status_.hasBackup || hasHybridBaseline_) {
-            info += L" • Có sao lưu gốc";
-        }
-        draw::DrawTextClipped(
-            ui,
-            info,
-            fmtPillBold_ ? fmtPillBold_ : ui.fontBadge,
-            D2D1::RectF(midL, bar.top, midR, bar.bottom),
-            Theme::TEXT_SECONDARY,
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-        );
-    }
-
-    // 3. Right-Mid: Khôi phục gốc 100% (subtle red border)
-    {
-        const D2D1_RECT_F& r  = m.rollbackBtnRect;
-        const bool enabled    = (!busy_ && CanRollback());
-        const bool hov        = (enabled && hover_.kind == HitKind::BottomRollbackBtn);
-        const bool prs        = (enabled && pressed_.kind == HitKind::BottomRollbackBtn && hov);
-        const D2D1_COLOR_F bg = !enabled
-            ? Theme::BG_SURFACE_SUBTLE
-            : (prs ? Theme::DANGER_BTN_BG : (hov ? Theme::BTN_DANGER_SOFT_BG : Theme::BG_CARD));
-        const D2D1_COLOR_F bd = !enabled
-            ? Theme::BORDER_DEFAULT
-            : ((hov || prs) ? Theme::DANGER_BTN_BORDER : Theme::BTN_DANGER_SOFT_BORDER);
-        const D2D1_COLOR_F fg = enabled ? Theme::DANGER_BTN_TEXT : Theme::TEXT_MUTED;
-
-        draw::FillRoundRect(ui, r, 9.0f, bg);
-        draw::DrawRoundRect(ui, r, 9.0f, bd, 1.1f);
-        draw::DrawTextClipped(
-            ui,
-            L"Khôi phục gốc 100%",
-            fmtActionBtn_ ? fmtActionBtn_ : ui.fontSmall,
-            D2D1::RectF(r.left + 6.0f, r.top, r.right - 6.0f, r.bottom),
-            fg,
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-        );
-    }
-
-    // 4. Far-Right: Áp dụng cấu hình đã chọn (primary blue gradient)
-    {
-        const D2D1_RECT_F& r = m.applyBtnRect;
-        const bool enabled   = (!busy_ && CountSelectedModules() > 0);
-        const bool hov       = (enabled && hover_.kind == HitKind::BottomApplyBtn);
-        const bool prs       = (enabled && pressed_.kind == HitKind::BottomApplyBtn && hov);
-
-        D2D1_RECT_F drawR = r;
-        if (prs) {
-            drawR.top    += 1.0f;
-            drawR.bottom += 1.0f;
-        }
-
-        if (!enabled) {
-            draw::FillRoundRect(ui, drawR, 9.0f, Theme::BG_SURFACE_SUBTLE);
-            draw::DrawRoundRect(ui, drawR, 9.0f, Theme::BORDER_DEFAULT, 1.0f);
-        } else {
-            ID2D1LinearGradientBrush* grad = hov ? brPrimaryGradHover_ : brPrimaryGrad_;
-            if (grad) {
-                grad->SetStartPoint(D2D1::Point2F(drawR.left, drawR.top));
-                grad->SetEndPoint(D2D1::Point2F(drawR.right, drawR.bottom));
-                grad->SetOpacity(alpha);
-                ui.rt->FillRoundedRectangle(D2D1::RoundedRect(drawR, 9.0f, 9.0f), grad);
-            } else {
-                draw::FillRoundRect(ui, drawR, 9.0f, Theme::AUTH36_BTN_GRAD_START);
+        // Custom cached geometric glyph at center of node
+        if (zoneGlyphs_[i]) {
+            D2D1_COLOR_F glyphCol = Theme::HC52_GLYPH_IDLE;
+            if (zs.allInapplicable || zs.applicableCount == 0) {
+                glyphCol = Theme::HC52_GLYPH_MUTED;
+            } else if (isSelected || zs.appliedCount > 0 || zs.draftChangedCount > 0) {
+                glyphCol = Theme::HC52_GLYPH_ACTIVE;
+            }
+            const D2D1_COLOR_F eff = draw::ApplyContentAlpha(ui, Theme::WithAlpha(glyphCol, nodeReveal));
+            if (eff.a > 0.001f) {
+                D2D1::Matrix3x2F prevTx{};
+                ui.rt->GetTransform(&prevTx);
+                const float gScale = (i == 0u) ? 1.15f : 0.92f;
+                const D2D1::Matrix3x2F tx =
+                    D2D1::Matrix3x2F::Scale(gScale, gScale) *
+                    D2D1::Matrix3x2F::Translation(ng.center.x, ng.center.y) *
+                    prevTx;
+                ui.rt->SetTransform(tx);
+                ui.brush->SetColor(eff);
+                ui.rt->DrawGeometry(zoneGlyphs_[i], ui.brush, 1.75f, solidRoundStroke_);
+                ui.rt->SetTransform(prevTx);
             }
         }
 
-        draw::DrawTextClipped(
+        // Small amber warning dot (top-right of node) for DriftGuard OR CompatScanner warning
+        if (zs.hasDrift || zs.hasCompatWarn) {
+            const float dx = ng.center.x + rNode * 0.72f;
+            const float dy = ng.center.y - rNode * 0.72f;
+            draw::FillCircle(ui, dx, dy, 4.8f, Theme::HC52_DRAWER_BG);
+            draw::FillCircle(ui, dx, dy, 3.3f, Theme::HC52_WARN_DOT);
+        }
+
+        // Node short Vietnamese label below circle
+        std::wstring label = kZoneShortLabels[i];
+        if (i == 0u && !hwSnapshot_.cpuName.empty()) {
+            label = FormatShortCpuName(hwSnapshot_.cpuName);
+        }
+        DrawTextNoSnap(
             ui,
-            busy_ ? L"Đang áp dụng..." : L"Áp dụng cấu hình đã chọn",
-            fmtActionBtn_ ? fmtActionBtn_ : ui.fontSmall,
-            D2D1::RectF(drawR.left + 8.0f, drawR.top, drawR.right - 8.0f, drawR.bottom),
-            enabled ? Theme::TEXT_ON_ACCENT : Theme::TEXT_MUTED,
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+            label,
+            isSelected ? fmtSmallBold_ : fmtSmall_,
+            ng.labelRect,
+            (zs.allInapplicable || zs.applicableCount == 0)
+                ? Theme::TEXT_MUTED
+                : (isSelected ? Theme::HC52_CHIP_ACTIVE_TEXT : Theme::TEXT_PRIMARY),
+            DWRITE_TEXT_ALIGNMENT_CENTER
         );
     }
+
+    // 5. Bottom 1-line hover/context caption inside Map Canvas
+    std::wstring caption;
+    if (hover_.kind == HitKind::MapNode && hover_.index >= 0 &&
+        hover_.index < static_cast<int>(kHyperCoreZoneCount)) {
+        caption = kZoneHoverHints[static_cast<size_t>(hover_.index)];
+    } else if (applying_ && !applyProgress_.statusText.empty()) {
+        caption = applyProgress_.statusText;
+    } else {
+        const auto& selZ = zoneSnapshots_[static_cast<size_t>(selectedZone_)];
+        caption = selZ.viTitle + L": " + std::to_wstring(selZ.appliedCount) + L"/" +
+                  std::to_wstring(selZ.applicableCount) + L" mục đang tối ưu" +
+                  (selZ.draftChangedCount > 0
+                       ? (L"  •  " + std::to_wstring(selZ.draftChangedCount) + L" mục sẽ đổi theo kế hoạch")
+                       : L"  •  Bấm vùng khác hoặc dùng Tab để chuyển nhanh");
+    }
+    DrawTextNoSnap(
+        ui,
+        caption,
+        fmtSmall_,
+        m.mapCaptionRect,
+        Theme::TEXT_SECONDARY,
+        DWRITE_TEXT_ALIGNMENT_CENTER
+    );
+
+    ui.rt->PopAxisAlignedClip();
+}
+
+void HyperCoreSubView::RenderRightDrawer(const UiResources& ui, const LayoutMetrics& m) const {
+    const D2D1_RECT_F& r = m.drawerRect;
+    draw::FillRoundRect(ui, r, Theme::RADIUS_CARD, Theme::HC52_DRAWER_BG);
+    draw::DrawRoundRect(ui, r, Theme::RADIUS_CARD, Theme::HC52_DRAWER_BORDER, 1.0f);
+
+    float slideX = 0.0f;
+    if (drawerSlideActive_) {
+        const float t = EaseOutCubic(drawerSlideElapsed_ / kDrawerSlideDurSec);
+        slideX = (1.0f - t) * 20.0f;
+    }
+
+    ui.rt->PushAxisAlignedClip(
+        D2D1::RectF(r.left + 1.0f, r.top + 1.0f, r.right - 1.0f, r.bottom - 1.0f),
+        D2D1_ANTIALIAS_MODE_ALIASED
+    );
+
+    if (rightMode_ == RightPaneMode::ZoneDetail) {
+        RenderDetailMode(ui, m, slideX);
+    } else {
+        RenderResultsMode(ui, m, slideX);
+    }
+
+    // Slim scrollbar inside drawer
+    if (m.drawerMaxScroll > 0.5f) {
+        const bool activeBar = draggingScrollbar_ || hover_.kind == HitKind::DrawerScrollbarThumb;
+        draw::FillRoundRect(
+            ui,
+            m.drawerScrollThumb,
+            kScrollbarW * 0.5f,
+            activeBar ? Theme::SCROLL_THUMB_HOVER : Theme::SCROLL_THUMB
+        );
+    }
+
+    ui.rt->PopAxisAlignedClip();
+}
+
+void HyperCoreSubView::RenderDetailMode(const UiResources& ui, const LayoutMetrics& m, float slideX) const {
+    const D2D1_RECT_F& hdr = m.drawerHeaderRect;
+    const auto& zs = zoneSnapshots_[static_cast<size_t>(selectedZone_)];
+
+    // Fixed Header: Zone Name + real hardware header sentence (2-line wrap, clean (R)/(TM) stripped)
+    const D2D1_RECT_F titleR = D2D1::RectF(hdr.left + 14.0f + slideX, hdr.top + 8.0f, hdr.right - 14.0f, hdr.top + 30.0f);
+    const std::wstring headerTitle = zs.viTitle + L"  (" +
+                                     std::to_wstring(zs.appliedCount) + L"/" +
+                                     std::to_wstring(zs.applicableCount) + L")";
+    DrawTextNoSnap(ui, headerTitle, fmtTitle_, titleR, Theme::TEXT_PRIMARY, DWRITE_TEXT_ALIGNMENT_LEADING);
+
+    const std::wstring sentence = CleanHardwareDisplayText(
+        HyperCoreOrchestrator::BuildZoneHeaderSentence(selectedZone_, items_, hwSnapshot_)
+    );
+    const D2D1_RECT_F subR = D2D1::RectF(hdr.left + 14.0f + slideX, hdr.top + 31.0f, hdr.right - 14.0f, hdr.bottom - 5.0f);
+    DrawTextNoSnap(
+        ui,
+        sentence,
+        fmtSmall_,
+        subR,
+        Theme::TEXT_SECONDARY,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+        true
+    );
+
+    draw::DrawLine(ui, hdr.left + 10.0f, hdr.bottom, hdr.right - 10.0f, hdr.bottom, Theme::DIVIDER_SOFT, 1.0f);
+
+    // Scrollable Drawer Body (PushAxisAlignedClip + NO_SNAP!)
+    ui.rt->PushAxisAlignedClip(m.drawerViewportRect, D2D1_ANTIALIAS_MODE_ALIASED);
+
+    // Optional Zone Context Card (Z8 ThermalPower BIOS hints OR Z6 GameApps summary)
+    if (selectedZone_ == HyperCoreZoneId::ThermalPower && m.detailContextCardRect.bottom > m.detailContextCardRect.top) {
+        D2D1_RECT_F cr = m.detailContextCardRect;
+        cr.left += slideX;
+        cr.right += slideX;
+        draw::FillRoundRect(ui, cr, 10.0f, Theme::HC52_CANVAS_BG);
+        draw::DrawRoundRect(ui, cr, 10.0f, Theme::HC52_CANVAS_BORDER, 1.0f);
+
+        DrawTextNoSnap(
+            ui,
+            L"Gợi ý phần cứng & BIOS (chỉ đọc)",
+            fmtSmallBold_,
+            D2D1::RectF(cr.left + 10.0f, cr.top + 6.0f, cr.right - 10.0f, cr.top + 24.0f),
+            Theme::TEXT_PRIMARY
+        );
+        const std::wstring ramLine = biosRecs_.ramChannelSummary.empty()
+            ? L"RAM: chưa có dữ liệu kênh nhớ"
+            : biosRecs_.ramChannelSummary;
+        const std::wstring hzLine = biosRecs_.displayHzHint.empty()
+            ? (L"Màn hình " + std::to_wstring(biosRecs_.displayHz) + L" Hz • Khóa FPS gợi ý: " +
+               std::to_wstring(biosRecs_.recommendedFrameCap))
+            : biosRecs_.displayHzHint;
+        DrawTextNoSnap(
+            ui, ramLine, fmtSmall_,
+            D2D1::RectF(cr.left + 10.0f, cr.top + 25.0f, cr.right - 10.0f, cr.top + 43.0f),
+            Theme::TEXT_SECONDARY
+        );
+        DrawTextNoSnap(
+            ui, hzLine, fmtSmall_,
+            D2D1::RectF(cr.left + 10.0f, cr.top + 43.0f, m.detailBiosBtnRect.left - 8.0f + slideX, cr.top + 62.0f),
+            Theme::TEXT_SECONDARY
+        );
+        D2D1_RECT_F br = m.detailBiosBtnRect;
+        br.left += slideX;
+        br.right += slideX;
+        draw::DrawSecondaryButton(
+            ui,
+            br,
+            L"Vào BIOS UEFI",
+            hover_.kind == HitKind::DrawerBiosRebootBtn,
+            pressed_.kind == HitKind::DrawerBiosRebootBtn,
+            7.0f
+        );
+    } else if (selectedZone_ == HyperCoreZoneId::GameApps && m.detailContextCardRect.bottom > m.detailContextCardRect.top) {
+        D2D1_RECT_F cr = m.detailContextCardRect;
+        cr.left += slideX;
+        cr.right += slideX;
+        draw::FillRoundRect(ui, cr, 10.0f, Theme::HC52_CANVAS_BG);
+        draw::DrawRoundRect(ui, cr, 10.0f, Theme::HC52_CANVAS_BORDER, 1.0f);
+        const std::wstring gLine = gameSummary_.summaryLine.empty()
+            ? (L"Phát hiện " + std::to_wstring(gameSummary_.installedGamesCount) +
+               L" trò chơi • Khóa FPS gợi ý: " + std::to_wstring(gameSummary_.recommendedFrameCap) + L" FPS")
+            : gameSummary_.summaryLine;
+        DrawTextNoSnap(
+            ui, gLine, fmtSmall_,
+            D2D1::RectF(cr.left + 10.0f, cr.top + 6.0f, cr.right - 10.0f, cr.bottom - 6.0f),
+            Theme::TEXT_SECONDARY,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            true
+        );
+    }
+
+    // Clean Non-iOS Item Rows
+    for (size_t ri = 0; ri < m.detailRows.size(); ++ri) {
+        const auto& rl = m.detailRows[ri];
+        if (rl.rect.bottom < m.drawerViewportRect.top - 4.0f || rl.rect.top > m.drawerViewportRect.bottom + 4.0f) {
+            continue;
+        }
+        const auto& item = items_[static_cast<size_t>(rl.itemIndex)];
+        const bool isLocked = (!item.applicable || item.locked);
+        const bool liveOn   = IsLiveApplied(item.liveState);
+        const bool draftDiff = (!isLocked && item.draftSelected != liveOn);
+        const bool isHov    = (hover_.kind == HitKind::DrawerRow && hover_.index == rl.itemIndex) ||
+                              (hover_.kind == HitKind::DrawerRowHoldBtn && hover_.index == rl.itemIndex);
+        const bool isKeyFoc = (focusedRowIdx_ == static_cast<int>(ri));
+
+        D2D1_RECT_F rr = rl.rect;
+        rr.left += slideX;
+        rr.right += slideX;
+
+        D2D1_COLOR_F bg = Theme::HC52_DRAWER_BG;
+        if (isLocked) {
+            bg = Theme::HC52_DRAWER_ROW_LOCKED;
+        } else if (draftDiff) {
+            bg = Theme::HC52_DRAWER_ROW_DRAFT;
+        } else if (isHov) {
+            bg = Theme::HC52_DRAWER_ROW_HOVER;
+        }
+        draw::FillRoundRect(ui, rr, 10.0f, bg);
+
+        D2D1_COLOR_F bd = Theme::HC52_CANVAS_BORDER;
+        if (isKeyFoc) {
+            bd = Theme::HC52_FOCUS_RING;
+        } else if (draftDiff) {
+            bd = Theme::HC52_STROKE_DRAFT;
+        }
+        draw::DrawRoundRect(ui, rr, 10.0f, bd, isKeyFoc ? 1.8f : 1.0f);
+
+        // Left: custom 4-state geometric status glyph (NO iOS switch!)
+        const float glyphCx = rr.left + 19.0f;
+        const float glyphCy = rr.top + 24.0f;
+        DrawItemStateGlyph(ui, glyphCx, glyphCy, item.liveState, draftDiff, isLocked);
+
+        const float textLeft = rr.left + 36.0f;
+        const float textRight = rl.isRiskyHold ? (rl.holdBtnRect.left + slideX - 8.0f) : (rr.right - 10.0f);
+
+        // Title + compact Risk / Reboot tags
+        DrawTextNoSnap(
+            ui,
+            item.viName,
+            fmtBodyBold_,
+            D2D1::RectF(textLeft, rr.top + 7.0f, textRight, rr.top + 26.0f),
+            isLocked ? Theme::TEXT_MUTED : Theme::TEXT_PRIMARY
+        );
+
+        // Effect description (2 full wrapped lines with NO_SNAP + ellipsis trimming)
+        DrawTextNoSnap(
+            ui,
+            item.viEffect,
+            fmtSmall_,
+            D2D1::RectF(textLeft, rr.top + 26.0f, textRight, rr.top + 58.0f),
+            isLocked ? Theme::TEXT_MUTED : Theme::TEXT_SECONDARY,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+            true
+        );
+
+        // Bottom metadata row: Risk tag + Reboot tag OR Lock reason / Risk note
+        const float metaTop = rr.top + 60.0f;
+        if (isLocked) {
+            const std::wstring reason = item.lockReason.empty()
+                ? L"Không áp dụng cho máy này"
+                : item.lockReason;
+            DrawTextNoSnap(
+                ui,
+                reason,
+                fmtSmall_,
+                D2D1::RectF(textLeft, metaTop, textRight, rr.bottom - 4.0f),
+                Theme::TEXT_MUTED
+            );
+        } else {
+            float tx = textLeft;
+            const D2D1_COLOR_F riskBg = (item.risk == HyperCoreRisk::Risky)
+                ? Theme::HC52_RISK_BG
+                : ((item.risk == HyperCoreRisk::Warn) ? Theme::HC52_WARN_BG : Theme::RISK49_SAFE_BG);
+            const D2D1_COLOR_F riskFg = (item.risk == HyperCoreRisk::Risky)
+                ? Theme::HC52_RISK_ACCENT
+                : ((item.risk == HyperCoreRisk::Warn) ? Theme::HC52_WARN_DOT : Theme::RISK49_SAFE_ACCENT);
+            const std::wstring riskTxt = FormatRiskVietnamese(item.risk);
+            const D2D1_RECT_F riskPill = D2D1::RectF(tx, metaTop, tx + 62.0f, metaTop + 18.0f);
+            draw::FillRoundRect(ui, riskPill, 6.0f, riskBg);
+            DrawTextNoSnap(ui, riskTxt, fmtSmall_, riskPill, riskFg, DWRITE_TEXT_ALIGNMENT_CENTER);
+            tx = riskPill.right + 6.0f;
+
+            if (item.requiresReboot) {
+                const D2D1_RECT_F rbPill = D2D1::RectF(tx, metaTop, tx + 88.0f, metaTop + 18.0f);
+                draw::FillRoundRect(ui, rbPill, 6.0f, Theme::HC52_CHIP_BG);
+                DrawTextNoSnap(ui, L"Khởi động lại", fmtSmall_, rbPill, Theme::TEXT_SECONDARY, DWRITE_TEXT_ALIGNMENT_CENTER);
+                tx = rbPill.right + 6.0f;
+            }
+
+            if (draftDiff) {
+                const wchar_t* dTxt = item.draftSelected ? L"• Sẽ bật" : L"• Sẽ tắt";
+                DrawTextNoSnap(
+                    ui, dTxt, fmtSmallBold_,
+                    D2D1::RectF(tx, metaTop, textRight, metaTop + 18.0f),
+                    Theme::HC52_STROKE_APPLIED
+                );
+            }
+
+            if (item.risk == HyperCoreRisk::Risky && !item.viRiskNote.empty()) {
+                DrawTextNoSnap(
+                    ui,
+                    item.viRiskNote,
+                    fmtSmall_,
+                    D2D1::RectF(textLeft, metaTop + 20.0f, textRight, rr.bottom - 4.0f),
+                    Theme::HC52_RISK_ACCENT,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+                    true
+                );
+            }
+        }
+
+        // Inline 900ms Hold-to-Confirm circular ring for Risky items (NO popup!)
+        if (rl.isRiskyHold) {
+            D2D1_RECT_F hbr = rl.holdBtnRect;
+            hbr.left += slideX;
+            hbr.right += slideX;
+            const bool isHoldingThis = (holdKind_ == HoldTargetKind::RiskyItemRow && holdItemIndex_ == rl.itemIndex);
+            const float prog = isHoldingThis ? holdProgress_ : 0.0f;
+            const wchar_t* hLbl = item.draftSelected ? L"Bỏ chọn" : L"Giữ 0.9s";
+            DrawHoldRing(
+                ui,
+                hbr,
+                hLbl,
+                prog,
+                hover_.kind == HitKind::DrawerRowHoldBtn && hover_.index == rl.itemIndex,
+                !busy_,
+                !item.draftSelected
+            );
+        }
+    }
+
+    ui.rt->PopAxisAlignedClip();
+}
+
+void HyperCoreSubView::RenderResultsMode(const UiResources& ui, const LayoutMetrics& m, float slideX) const {
+    const D2D1_RECT_F& hdr = m.drawerHeaderRect;
+    DrawTextNoSnap(
+        ui,
+        L"Kết quả & Đo thực tế",
+        fmtTitle_,
+        D2D1::RectF(hdr.left + 14.0f + slideX, hdr.top + 10.0f, m.resultsBackBtnRect.left - 8.0f, hdr.top + 32.0f),
+        Theme::TEXT_PRIMARY
+    );
+    DrawTextNoSnap(
+        ui,
+        L"Số liệu đọc trực tiếp từ Windows — chưa có sẽ để trống",
+        fmtSmall_,
+        D2D1::RectF(hdr.left + 14.0f + slideX, hdr.top + 34.0f, m.resultsBackBtnRect.left - 8.0f, hdr.bottom - 6.0f),
+        Theme::TEXT_SECONDARY
+    );
+    draw::DrawSecondaryButton(
+        ui,
+        m.resultsBackBtnRect,
+        L"Về chi tiết",
+        hover_.kind == HitKind::DrawerBackToDetailBtn,
+        pressed_.kind == HitKind::DrawerBackToDetailBtn,
+        7.0f
+    );
+    draw::DrawLine(ui, hdr.left + 10.0f, hdr.bottom, hdr.right - 10.0f, hdr.bottom, Theme::DIVIDER_SOFT, 1.0f);
+
+    ui.rt->PushAxisAlignedClip(m.drawerViewportRect, D2D1_ANTIALIAS_MODE_ALIASED);
+
+    // 1. Result Card (when Apply finished)
+    if (hasApplyResult_) {
+        D2D1_RECT_F rc = m.resultCardRect;
+        rc.left += slideX;
+        rc.right += slideX;
+        const bool anyFail = (lastApplyResult_.failed > 0);
+        draw::FillRoundRect(ui, rc, 10.0f, anyFail ? Theme::HC52_WARN_BG : Theme::RISK49_SAFE_BG);
+        draw::DrawRoundRect(ui, rc, 10.0f, anyFail ? Theme::HC52_WARN_BORDER : Theme::RISK49_SAFE_BORDER, 1.0f);
+
+        const std::wstring head =
+            std::to_wstring(lastApplyResult_.succeeded) + L" thành công  •  " +
+            std::to_wstring(lastApplyResult_.skipped) + L" bỏ qua  •  " +
+            std::to_wstring(lastApplyResult_.failed) + L" lỗi";
+        DrawTextNoSnap(
+            ui, head, fmtBodyBold_,
+            D2D1::RectF(rc.left + 10.0f, rc.top + 8.0f, rc.right - 10.0f, rc.top + 28.0f),
+            anyFail ? Theme::HC52_WARN_DOT : Theme::RISK49_SAFE_ACCENT
+        );
+
+        const std::wstring sub = !lastApplyResult_.errorDetail.empty()
+            ? lastApplyResult_.errorDetail
+            : (lastApplyResult_.needsReboot
+                   ? L"Một số thay đổi cần khởi động lại máy để có hiệu lực đầy đủ."
+                   : L"Hoàn tất áp dụng an toàn — không cần khởi động lại.");
+        DrawTextNoSnap(
+            ui, sub, fmtSmall_,
+            D2D1::RectF(rc.left + 10.0f, rc.top + 29.0f, rc.right - 10.0f, rc.top + 48.0f),
+            Theme::TEXT_SECONDARY
+        );
+
+        if (lastApplyResult_.needsReboot) {
+            D2D1_RECT_F rb = m.resultRestartBtnRect;
+            rb.left += slideX;
+            rb.right += slideX;
+            draw::DrawSecondaryButton(
+                ui, rb, L"Khởi động lại ngay",
+                hover_.kind == HitKind::BtnRestartNow,
+                pressed_.kind == HitKind::BtnRestartNow,
+                7.0f
+            );
+        }
+        D2D1_RECT_F eb = m.resultExportBtnRect;
+        eb.left += slideX;
+        eb.right += slideX;
+        draw::DrawSecondaryButton(
+            ui, eb, L"Xuất báo cáo",
+            hover_.kind == HitKind::BtnExportReport,
+            pressed_.kind == HitKind::BtnExportReport,
+            7.0f
+        );
+    }
+
+    // 2. Process Field (<=200 dots) + Draggable Before/After Wipe Divider
+    D2D1_RECT_F pf = m.processFieldRect;
+    pf.left += slideX;
+    pf.right += slideX;
+    RenderProcessField(ui, pf, m);
+
+    // 3. Real Before / After Telemetry Table
+    {
+        D2D1_RECT_F tr = m.telemetryTableRect;
+        tr.left += slideX;
+        tr.right += slideX;
+        draw::FillRoundRect(ui, tr, 10.0f, Theme::HC52_CANVAS_BG);
+        draw::DrawRoundRect(ui, tr, 10.0f, Theme::HC52_CANVAS_BORDER, 1.0f);
+
+        const float col0 = tr.left + 10.0f;
+        const float col1 = tr.left + (tr.right - tr.left) * 0.48f;
+        const float col2 = tr.left + (tr.right - tr.left) * 0.74f;
+        const float colR = tr.right - 10.0f;
+
+        // Table Header
+        const D2D1_RECT_F th = D2D1::RectF(tr.left, tr.top, tr.right, tr.top + 26.0f);
+        DrawTextNoSnap(ui, L"Thông số thật", fmtSmallBold_, D2D1::RectF(col0, th.top, col1, th.bottom), Theme::TEXT_SECONDARY);
+        DrawTextNoSnap(ui, L"Trước", fmtSmallBold_, D2D1::RectF(col1, th.top, col2, th.bottom), Theme::TEXT_SECONDARY, DWRITE_TEXT_ALIGNMENT_CENTER);
+        DrawTextNoSnap(ui, L"Sau", fmtSmallBold_, D2D1::RectF(col2, th.top, colR, th.bottom), Theme::TEXT_SECONDARY, DWRITE_TEXT_ALIGNMENT_CENTER);
+        draw::DrawLine(ui, tr.left + 8.0f, th.bottom, tr.right - 8.0f, th.bottom, Theme::DIVIDER_SOFT, 1.0f);
+
+        struct MetricRow {
+            const wchar_t* name;
+            std::wstring beforeVal;
+            std::wstring afterVal;
+        };
+
+        auto fmtCount = [](bool valid, uint32_t v) -> std::wstring {
+            return valid ? std::to_wstring(v) : L"—";
+        };
+        auto fmtRam = [](const HyperCoreTelemetrySnapshot& s) -> std::wstring {
+            if (!s.valid) return L"—";
+            return std::to_wstring(s.ramAvailMB) + L" MB";
+        };
+        auto fmtJitter = [](const HyperCoreTelemetrySnapshot& s) -> std::wstring {
+            if (!s.valid || s.schedJitterP50Us < 0.0) return L"—";
+            wchar_t b[64]{};
+            ::swprintf_s(b, L"%.0f / %.0f µs", s.schedJitterP50Us, (std::max)(0.0, s.schedJitterP99Us));
+            return b;
+        };
+        auto fmtTimer = [](const HyperCoreTelemetrySnapshot& s) -> std::wstring {
+            if (!s.valid || s.timerResMs < 0.0) return L"—";
+            return FormatDouble2(s.timerResMs, L"ms");
+        };
+        auto fmtCpu = [](const HyperCoreTelemetrySnapshot& s) -> std::wstring {
+            if (!s.valid || s.cpuFreqMHz == 0u) return L"—";
+            return std::to_wstring(s.cpuFreqMHz) + L" MHz";
+        };
+        auto fmtBoot = [](const HyperCoreTelemetrySnapshot& s) -> std::wstring {
+            if (!s.valid) return L"—";
+            if (s.needsRebootToMeasure) return L"Đo sau khởi động lại";
+            return FormatBootSec(s.lastBootDurationMs);
+        };
+
+        const std::array<MetricRow, 8> rows = {{
+            {L"Tiến trình Windows", fmtCount(beforeTelemetry_.valid, beforeTelemetry_.winProcessCount), fmtCount(afterTelemetry_.valid, afterTelemetry_.winProcessCount)},
+            {L"Tiến trình svchost", fmtCount(beforeTelemetry_.valid, beforeTelemetry_.svchostCount), fmtCount(afterTelemetry_.valid, afterTelemetry_.svchostCount)},
+            {L"RAM khả dụng",       fmtRam(beforeTelemetry_), fmtRam(afterTelemetry_)},
+            {L"Dịch vụ đang chạy",  fmtCount(beforeTelemetry_.valid, beforeTelemetry_.runningServicesCount), fmtCount(afterTelemetry_.valid, afterTelemetry_.runningServicesCount)},
+            {L"Độ trễ lập lịch",    fmtJitter(beforeTelemetry_), fmtJitter(afterTelemetry_)},
+            {L"Độ phân giải Timer", fmtTimer(beforeTelemetry_), fmtTimer(afterTelemetry_)},
+            {L"Xung nhịp CPU",      fmtCpu(beforeTelemetry_), fmtCpu(afterTelemetry_)},
+            {L"Thời gian khởi động", fmtBoot(beforeTelemetry_), fmtBoot(afterTelemetry_)},
+        }};
+
+        float ry = th.bottom + 3.0f;
+        constexpr float rowH = 25.0f;
+        for (size_t i = 0; i < rows.size(); ++i) {
+            DrawTextNoSnap(ui, rows[i].name, fmtSmall_, D2D1::RectF(col0, ry, col1, ry + rowH), Theme::TEXT_PRIMARY);
+            DrawTextNoSnap(ui, rows[i].beforeVal, fmtSmall_, D2D1::RectF(col1, ry, col2, ry + rowH), Theme::TEXT_SECONDARY, DWRITE_TEXT_ALIGNMENT_CENTER);
+            DrawTextNoSnap(ui, rows[i].afterVal, fmtSmallBold_, D2D1::RectF(col2, ry, colR, ry + rowH), Theme::HC52_STROKE_APPLIED, DWRITE_TEXT_ALIGNMENT_CENTER);
+            ry += rowH;
+        }
+    }
+
+    // 4. Bottom Benchmark / FPS 30s / Export buttons
+    {
+        D2D1_RECT_F b1 = m.btnRunBenchmarkRect;
+        D2D1_RECT_F b2 = m.btnRunFpsRect;
+        D2D1_RECT_F b3 = m.btnExportBottomRect;
+        b1.left += slideX; b1.right += slideX;
+        b2.left += slideX; b2.right += slideX;
+        b3.left += slideX; b3.right += slideX;
+
+        draw::DrawSecondaryButton(
+            ui, b1, L"Đo trước / sau",
+            hover_.kind == HitKind::BtnRunBenchmark,
+            pressed_.kind == HitKind::BtnRunBenchmark,
+            8.0f
+        );
+
+        if (presentMonAvailable_) {
+            const std::wstring fpsLbl = afterFps_.available
+                ? FormatDouble1(afterFps_.avgFps, L"FPS")
+                : L"Đo FPS 30s";
+            draw::DrawSecondaryButton(
+                ui, b2, fpsLbl,
+                hover_.kind == HitKind::BtnRunFps30s,
+                pressed_.kind == HitKind::BtnRunFps30s,
+                8.0f
+            );
+        } else {
+            draw::FillRoundRect(ui, b2, 8.0f, Theme::HC52_DRAWER_ROW_LOCKED);
+            draw::DrawRoundRect(ui, b2, 8.0f, Theme::HC52_CANVAS_BORDER, 1.0f);
+            DrawTextNoSnap(ui, L"Cần PresentMon", fmtSmall_, b2, Theme::TEXT_MUTED, DWRITE_TEXT_ALIGNMENT_CENTER);
+        }
+
+        draw::DrawSecondaryButton(
+            ui, b3, L"Xuất báo cáo",
+            hover_.kind == HitKind::BtnExportReport,
+            pressed_.kind == HitKind::BtnExportReport,
+            8.0f
+        );
+    }
+
+    ui.rt->PopAxisAlignedClip();
+}
+
+void HyperCoreSubView::RenderProcessField(const UiResources& ui,
+                                          const D2D1_RECT_F& fieldRect,
+                                          const LayoutMetrics& m) const {
+    (void)m;
+    draw::FillRoundRect(ui, fieldRect, 10.0f, Theme::HC52_CANVAS_BG);
+    draw::DrawRoundRect(ui, fieldRect, 10.0f, Theme::HC52_CANVAS_BORDER, 1.0f);
+
+    const D2D1_RECT_F topHdr = D2D1::RectF(fieldRect.left + 10.0f, fieldRect.top + 4.0f, fieldRect.right - 10.0f, fieldRect.top + 22.0f);
+    const std::wstring leftHdr = beforeTelemetry_.valid
+        ? (L"Trước: " + std::to_wstring(beforeTelemetry_.winProcessCount) + L" tiến trình")
+        : L"Cánh đồng tiến trình (Chưa đo)";
+    const std::wstring rightHdr = afterTelemetry_.valid
+        ? (L"Sau: " + std::to_wstring(afterTelemetry_.winProcessCount) + L" tiến trình")
+        : L"Kéo vạch để so sánh";
+
+    DrawTextNoSnap(ui, leftHdr, fmtSmallBold_, topHdr, Theme::TEXT_PRIMARY, DWRITE_TEXT_ALIGNMENT_LEADING);
+    DrawTextNoSnap(ui, rightHdr, fmtSmallBold_, topHdr, Theme::HC52_STROKE_APPLIED, DWRITE_TEXT_ALIGNMENT_TRAILING);
+
+    const D2D1_RECT_F gridR = D2D1::RectF(
+        fieldRect.left + 10.0f,
+        fieldRect.top + 24.0f,
+        fieldRect.right - 10.0f,
+        fieldRect.bottom - 8.0f
+    );
+    const float gw = (std::max)(20.0f, gridR.right - gridR.left);
+    const float gh = (std::max)(20.0f, gridR.bottom - gridR.top);
+    const float wipeX = gridR.left + gw * wipeRatio_;
+
+    auto dotColorForCat = [](int cat) noexcept -> D2D1_COLOR_F {
+        if (cat == 0) return Theme::HC52_DOT_CORE;
+        if (cat == 1) return Theme::HC52_DOT_SERVICE;
+        return Theme::HC52_DOT_REMOVED;
+    };
+
+    const size_t maxDots = 200u;
+    constexpr int kCols = 20;
+    constexpr int kRows = 10;
+    const float cellW = gw / static_cast<float>(kCols);
+    const float cellH = gh / static_cast<float>(kRows);
+
+    // Left clip: BEFORE process field
+    ui.rt->PushAxisAlignedClip(
+        D2D1::RectF(gridR.left, gridR.top, wipeX, gridR.bottom),
+        D2D1_ANTIALIAS_MODE_ALIASED
+    );
+    if (beforeTelemetry_.valid) {
+        const size_t count = (std::min)(beforeTelemetry_.processDots.size(), maxDots);
+        for (size_t i = 0; i < count; ++i) {
+            const int col = static_cast<int>(i) % kCols;
+            const int row = static_cast<int>(i) / kCols;
+            const float dx = gridR.left + (static_cast<float>(col) + 0.5f) * cellW;
+            const float dy = gridR.top + (static_cast<float>(row) + 0.5f) * cellH;
+            draw::FillCircle(ui, dx, dy, 2.5f, dotColorForCat(beforeTelemetry_.processDots[i].category));
+        }
+    }
+    ui.rt->PopAxisAlignedClip();
+
+    // Right clip: AFTER process field (with staggered 700ms fade-out for stopped processes!)
+    ui.rt->PushAxisAlignedClip(
+        D2D1::RectF(wipeX, gridR.top, gridR.right, gridR.bottom),
+        D2D1_ANTIALIAS_MODE_ALIASED
+    );
+    if (beforeTelemetry_.valid && afterTelemetry_.valid) {
+        const size_t count = (std::min)(beforeTelemetry_.processDots.size(), maxDots);
+        for (size_t i = 0; i < count; ++i) {
+            const int col = static_cast<int>(i) % kCols;
+            const int row = static_cast<int>(i) / kCols;
+            const float dx = gridR.left + (static_cast<float>(col) + 0.5f) * cellW;
+            const float dy = gridR.top + (static_cast<float>(row) + 0.5f) * cellH;
+            const bool stopped = (i < dotStoppedFlags_.size() && dotStoppedFlags_[i] != 0u);
+            if (!stopped) {
+                draw::FillCircle(ui, dx, dy, 2.5f, dotColorForCat(beforeTelemetry_.processDots[i].category));
+            } else if (dotFadeActive_) {
+                const float stagger = (static_cast<float>(i % 20u) / 20.0f) * 0.30f;
+                const float localT = (dotFadeElapsed_ - stagger) / (kDotFadeDurSec - 0.30f);
+                const float alpha = 1.0f - EaseOutCubic(localT);
+                if (alpha > 0.02f) {
+                    draw::FillCircle(ui, dx, dy, 2.5f * (0.4f + 0.6f * alpha), Theme::WithAlpha(Theme::HC52_DOT_REMOVED, alpha));
+                }
+            }
+        }
+    } else if (afterTelemetry_.valid) {
+        const size_t count = (std::min)(afterTelemetry_.processDots.size(), maxDots);
+        for (size_t i = 0; i < count; ++i) {
+            const int col = static_cast<int>(i) % kCols;
+            const int row = static_cast<int>(i) / kCols;
+            const float dx = gridR.left + (static_cast<float>(col) + 0.5f) * cellW;
+            const float dy = gridR.top + (static_cast<float>(row) + 0.5f) * cellH;
+            draw::FillCircle(ui, dx, dy, 2.5f, dotColorForCat(afterTelemetry_.processDots[i].category));
+        }
+    }
+    ui.rt->PopAxisAlignedClip();
+
+    // Vertical draggable wipe divider + grip pill
+    draw::DrawLine(ui, wipeX, gridR.top, wipeX, gridR.bottom, Theme::HC52_WIPE_DIVIDER, 2.0f);
+    const float midY = (gridR.top + gridR.bottom) * 0.5f;
+    const D2D1_RECT_F grip = D2D1::RectF(wipeX - 5.0f, midY - 11.0f, wipeX + 5.0f, midY + 11.0f);
+    draw::FillRoundRect(ui, grip, 5.0f, Theme::HC52_DRAWER_BG);
+    draw::DrawRoundRect(ui, grip, 5.0f, Theme::HC52_WIPE_DIVIDER, 1.5f);
+}
+
+void HyperCoreSubView::RenderBottomBar(const UiResources& ui, const LayoutMetrics& m) const {
+    const D2D1_RECT_F& r = m.bottomBarRect;
+    draw::FillRoundRect(ui, r, Theme::RADIUS_CARD, Theme::HC52_DRAWER_BG);
+    draw::DrawRoundRect(ui, r, Theme::RADIUS_CARD, Theme::HC52_CANVAS_BORDER, 1.0f);
+
+    // 1. Time Machine Stacked Layer Plates: Gốc -> HyperCore -> Overdrive
+    auto drawPlate = [&](const D2D1_RECT_F& pr,
+                         const wchar_t* label,
+                         const D2D1_COLOR_F& bg,
+                         const D2D1_COLOR_F& bd,
+                         bool active) {
+        draw::FillRoundRect(ui, pr, 8.0f, active ? bg : Theme::HC52_DRAWER_ROW_LOCKED);
+        draw::DrawRoundRect(ui, pr, 8.0f, active ? bd : Theme::HC52_CANVAS_BORDER, active ? 1.4f : 1.0f);
+        DrawTextNoSnap(
+            ui,
+            label,
+            active ? fmtSmallBold_ : fmtSmall_,
+            pr,
+            active ? Theme::TEXT_PRIMARY : Theme::TEXT_MUTED,
+            DWRITE_TEXT_ALIGNMENT_CENTER
+        );
+    };
+
+    drawPlate(m.layerBaseRect, L"Gốc", Theme::HC52_LAYER_BASE_BG, Theme::HC52_LAYER_BASE_BORDER, true);
+    draw::DrawLine(
+        ui,
+        m.layerBaseRect.right + 2.0f, (m.layerBaseRect.top + m.layerBaseRect.bottom) * 0.5f,
+        m.layerHcRect.left - 2.0f, (m.layerBaseRect.top + m.layerBaseRect.bottom) * 0.5f,
+        Theme::HC52_STROKE_IDLE, 1.4f
+    );
+    drawPlate(m.layerHcRect, L"HyperCore", Theme::HC52_LAYER_HC_BG, Theme::HC52_LAYER_HC_BORDER, layerStack_.hyperCoreActive);
+    draw::DrawLine(
+        ui,
+        m.layerHcRect.right + 2.0f, (m.layerHcRect.top + m.layerHcRect.bottom) * 0.5f,
+        m.layerOdRect.left - 2.0f, (m.layerHcRect.top + m.layerHcRect.bottom) * 0.5f,
+        Theme::HC52_STROKE_IDLE, 1.4f
+    );
+    drawPlate(m.layerOdRect, L"Overdrive", Theme::HC52_LAYER_OD_BG, Theme::HC52_LAYER_OD_BORDER, layerStack_.overdriveActive);
+
+    // 2. Hold-to-Confirm Peel HyperCore & Về gốc 100%
+    {
+        const float peelProg = (holdKind_ == HoldTargetKind::PeelHyperCore) ? holdProgress_ : 0.0f;
+        DrawHoldRing(
+            ui,
+            m.btnPeelHcRect,
+            L"Bóc HyperCore",
+            peelProg,
+            hover_.kind == HitKind::BtnPeelHyperCore,
+            !busy_ && !applying_ && layerStack_.hyperCoreActive,
+            false
+        );
+
+        const float allProg = (holdKind_ == HoldTargetKind::RestoreAllOriginal) ? holdProgress_ : 0.0f;
+        DrawHoldRing(
+            ui,
+            m.btnRestoreAllRect,
+            L"Về gốc 100%",
+            allProg,
+            hover_.kind == HitKind::BtnRestoreAllOriginal,
+            !busy_ && !applying_ && (layerStack_.hyperCoreActive || layerStack_.hasOriginalBackup),
+            true
+        );
+    }
+
+    // 3. Default-ON VSS Checkbox Toggle (hidden while actively applying)
+    if (!applying_ && m.vssToggleRect.right - m.vssToggleRect.left >= 70.0f) {
+        const D2D1_RECT_F& vr = m.vssToggleRect;
+        const float vcy = (vr.top + vr.bottom) * 0.5f;
+        const D2D1_RECT_F box = D2D1::RectF(vr.left + 2.0f, vcy - 7.5f, vr.left + 17.0f, vcy + 7.5f);
+        draw::FillRoundRect(ui, box, 4.0f, autoCreateVss_ ? Theme::HC52_STROKE_APPLIED : Theme::HC52_DRAWER_BG);
+        draw::DrawRoundRect(ui, box, 4.0f, autoCreateVss_ ? Theme::HC52_STROKE_APPLIED : Theme::HC52_STROKE_IDLE, 1.2f);
+        if (autoCreateVss_) {
+            draw::DrawLine(ui, box.left + 3.2f, vcy + 0.3f, box.left + 6.2f, vcy + 3.3f, Theme::TEXT_ON_ACCENT, 1.7f);
+            draw::DrawLine(ui, box.left + 6.2f, vcy + 3.3f, box.right - 3.0f, vcy - 3.0f, Theme::TEXT_ON_ACCENT, 1.7f);
+        }
+        DrawTextNoSnap(
+            ui,
+            L"Tự tạo điểm khôi phục",
+            fmtSmall_,
+            D2D1::RectF(box.right + 7.0f, vr.top, vr.right, vr.bottom),
+            Theme::TEXT_PRIMARY
+        );
+    }
+
+    // 4. Primary Apply Plan button / Live Step + Safe Cancel button
+    if (applying_) {
+        draw::FillRoundRect(ui, m.btnApplyRect, Theme::RADIUS_PRIMARY_BTN, Theme::HC52_CHIP_ACTIVE_BG);
+        draw::DrawRoundRect(ui, m.btnApplyRect, Theme::RADIUS_PRIMARY_BTN, Theme::HC52_CHIP_ACTIVE_BORDER, 1.0f);
+        const std::wstring stepTxt =
+            L"Đang áp " + std::to_wstring(applyProgress_.stepIndex) + L"/" +
+            std::to_wstring((std::max)(1, applyProgress_.totalSteps)) + L"...";
+        DrawTextNoSnap(ui, stepTxt, fmtBodyBold_, m.btnApplyRect, Theme::HC52_CHIP_ACTIVE_TEXT, DWRITE_TEXT_ALIGNMENT_CENTER);
+
+        draw::DrawSecondaryButton(
+            ui,
+            m.btnCancelRect,
+            L"Hủy",
+            hover_.kind == HitKind::BtnCancelApply,
+            pressed_.kind == HitKind::BtnCancelApply,
+            Theme::RADIUS_PRIMARY_BTN
+        );
+    } else {
+        const bool canApply = (!busy_ && draftSummary_.changeCount > 0);
+        if (canApply) {
+            const bool hov = (hover_.kind == HitKind::BtnApplyPlan);
+            FillGradRoundRect(
+                ui,
+                hov ? brApplyPrimaryHover_ : brApplyPrimary_,
+                m.btnApplyRect,
+                Theme::RADIUS_PRIMARY_BTN,
+                Theme::ACCENT_PRIMARY
+            );
+            const std::wstring lbl = L"Áp dụng kế hoạch (" + std::to_wstring(draftSummary_.changeCount) + L")";
+            DrawTextNoSnap(ui, lbl, fmtBodyBold_, m.btnApplyRect, Theme::TEXT_ON_ACCENT, DWRITE_TEXT_ALIGNMENT_CENTER);
+        } else {
+            draw::FillRoundRect(ui, m.btnApplyRect, Theme::RADIUS_PRIMARY_BTN, Theme::HC52_DRAWER_ROW_LOCKED);
+            draw::DrawRoundRect(ui, m.btnApplyRect, Theme::RADIUS_PRIMARY_BTN, Theme::HC52_CANVAS_BORDER, 1.0f);
+            DrawTextNoSnap(ui, L"Áp dụng kế hoạch", fmtBodyBold_, m.btnApplyRect, Theme::TEXT_MUTED, DWRITE_TEXT_ALIGNMENT_CENTER);
+        }
+    }
+}
+
+void HyperCoreSubView::DrawArcSegment(const UiResources& ui,
+                                      float cx,
+                                      float cy,
+                                      float radius,
+                                      float startDeg,
+                                      float sweepDeg,
+                                      const D2D1_COLOR_F& color,
+                                      float strokeW,
+                                      ID2D1StrokeStyle* style) const noexcept {
+    if (!ui.rt || !ui.brush || radius <= 0.5f || std::fabs(sweepDeg) < 0.5f) {
+        return;
+    }
+    const D2D1_COLOR_F eff = draw::ApplyContentAlpha(ui, color);
+    if (eff.a <= 0.001f) {
+        return;
+    }
+    ui.brush->SetColor(eff);
+
+    const int segs = (std::clamp)(static_cast<int>(std::ceil(std::fabs(sweepDeg) / 10.0f)), 4, 36);
+    float prevRad = startDeg * (kPi / 180.0f);
+    D2D1_POINT_2F prevPt = D2D1::Point2F(cx + std::cos(prevRad) * radius, cy + std::sin(prevRad) * radius);
+    for (int s = 1; s <= segs; ++s) {
+        const float deg = startDeg + sweepDeg * (static_cast<float>(s) / static_cast<float>(segs));
+        const float rad = deg * (kPi / 180.0f);
+        const D2D1_POINT_2F curPt = D2D1::Point2F(cx + std::cos(rad) * radius, cy + std::sin(rad) * radius);
+        ui.rt->DrawLine(prevPt, curPt, ui.brush, strokeW, style);
+        prevPt = curPt;
+    }
+}
+
+void HyperCoreSubView::DrawHoldRing(const UiResources& ui,
+                                    const D2D1_RECT_F& rect,
+                                    const wchar_t* label,
+                                    float progress01,
+                                    bool hovered,
+                                    bool enabled,
+                                    bool isDanger) const noexcept {
+    const D2D1_COLOR_F accent = isDanger ? Theme::HC52_RISK_ACCENT : Theme::HC52_STROKE_APPLIED;
+    const D2D1_COLOR_F bg = !enabled
+        ? Theme::HC52_DRAWER_ROW_LOCKED
+        : (hovered ? (isDanger ? Theme::HC52_RISK_BG : Theme::HC52_CHIP_ACTIVE_BG) : Theme::HC52_DRAWER_BG);
+    const D2D1_COLOR_F bd = !enabled
+        ? Theme::HC52_CANVAS_BORDER
+        : (hovered ? accent : (isDanger ? Theme::HC52_RISK_BORDER : Theme::HC52_CANVAS_BORDER));
+
+    draw::FillRoundRect(ui, rect, 8.0f, bg);
+    draw::DrawRoundRect(ui, rect, 8.0f, bd, 1.1f);
+
+    const float cy = (rect.top + rect.bottom) * 0.5f;
+    const float ringCx = rect.left + 13.0f;
+    constexpr float ringR = 6.5f;
+
+    draw::DrawCircle(ui, ringCx, cy, ringR, enabled ? Theme::HC52_HOLD_TRACK : Theme::HC52_CANVAS_BORDER, 2.0f);
+    if (progress01 > 0.005f) {
+        DrawArcSegment(ui, ringCx, cy, ringR, -90.0f, 360.0f * (std::clamp)(progress01, 0.0f, 1.0f), accent, 2.2f, solidRoundStroke_);
+    } else if (enabled) {
+        draw::FillCircle(ui, ringCx, cy, 2.0f, accent);
+    }
+
+    DrawTextNoSnap(
+        ui,
+        label,
+        fmtSmallBold_,
+        D2D1::RectF(rect.left + 23.0f, rect.top, rect.right - 4.0f, rect.bottom),
+        enabled ? (isDanger ? Theme::HC52_RISK_ACCENT : Theme::TEXT_PRIMARY) : Theme::TEXT_MUTED,
+        DWRITE_TEXT_ALIGNMENT_CENTER
+    );
+}
+
+void HyperCoreSubView::DrawItemStateGlyph(const UiResources& ui,
+                                          float cx,
+                                          float cy,
+                                          HyperCoreItemLiveState state,
+                                          bool draftDiff,
+                                          bool locked) const noexcept {
+    constexpr float r = 7.5f;
+    if (locked) {
+        draw::DrawCircle(ui, cx, cy, r, Theme::HC52_STROKE_INAPPLICABLE, 1.2f);
+        draw::DrawLine(ui, cx - 3.5f, cy, cx + 3.5f, cy, Theme::HC52_STROKE_INAPPLICABLE, 1.2f);
+        return;
+    }
+
+    if (state == HyperCoreItemLiveState::Applied) {
+        draw::FillCircle(ui, cx, cy, r, Theme::HC52_STROKE_APPLIED);
+        draw::DrawLine(ui, cx - 3.2f, cy + 0.2f, cx - 0.8f, cy + 2.8f, Theme::TEXT_ON_ACCENT, 1.7f);
+        draw::DrawLine(ui, cx - 0.8f, cy + 2.8f, cx + 3.6f, cy - 2.6f, Theme::TEXT_ON_ACCENT, 1.7f);
+    } else if (state == HyperCoreItemLiveState::Partial) {
+        draw::DrawCircle(ui, cx, cy, r, Theme::HC52_STROKE_APPLIED, 1.6f);
+        DrawArcSegment(ui, cx, cy, r - 2.0f, -90.0f, 180.0f, Theme::HC52_STROKE_APPLIED, 3.0f, solidRoundStroke_);
+    } else if (state == HyperCoreItemLiveState::Drifted) {
+        draw::DrawCircle(ui, cx, cy, r, Theme::HC52_WARN_DOT, 1.8f);
+        draw::FillCircle(ui, cx, cy, 2.6f, Theme::HC52_WARN_DOT);
+    } else {
+        draw::DrawCircle(ui, cx, cy, r, Theme::HC52_STROKE_IDLE, 1.6f);
+    }
+
+    if (draftDiff) {
+        const D2D1_COLOR_F eff = draw::ApplyContentAlpha(ui, Theme::HC52_STROKE_DRAFT);
+        if (eff.a > 0.001f) {
+            ui.brush->SetColor(eff);
+            ui.rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r + 3.2f, r + 3.2f), ui.brush, 1.5f, dashedStroke_);
+        }
+    }
+}
+
+void HyperCoreSubView::DrawTextNoSnap(const UiResources& ui,
+                                      std::wstring_view text,
+                                      IDWriteTextFormat* fmt,
+                                      const D2D1_RECT_F& rect,
+                                      const D2D1_COLOR_F& color,
+                                      DWRITE_TEXT_ALIGNMENT hAlign,
+                                      DWRITE_PARAGRAPH_ALIGNMENT vAlign,
+                                      bool wordWrap) const noexcept {
+    IDWriteTextFormat* useFmt = fmt ? fmt : ui.fontSmall;
+    if (!ui.rt || !ui.brush || !useFmt || text.empty() ||
+        rect.right <= rect.left || rect.bottom <= rect.top) {
+        return;
+    }
+    const D2D1_COLOR_F eff = draw::ApplyContentAlpha(ui, color);
+    if (eff.a <= 0.001f) {
+        return;
+    }
+
+    const DWRITE_TEXT_ALIGNMENT prevH = useFmt->GetTextAlignment();
+    const DWRITE_PARAGRAPH_ALIGNMENT prevV = useFmt->GetParagraphAlignment();
+    const DWRITE_WORD_WRAPPING prevWrap = useFmt->GetWordWrapping();
+
+    useFmt->SetTextAlignment(hAlign);
+    useFmt->SetParagraphAlignment(vAlign);
+    useFmt->SetWordWrapping(wordWrap ? DWRITE_WORD_WRAPPING_WRAP : DWRITE_WORD_WRAPPING_NO_WRAP);
+
+    ui.brush->SetColor(eff);
+    ui.rt->DrawText(
+        text.data(),
+        static_cast<UINT32>(text.size()),
+        useFmt,
+        rect,
+        ui.brush,
+        D2D1_DRAW_TEXT_OPTIONS_NO_SNAP | D2D1_DRAW_TEXT_OPTIONS_CLIP
+    );
+
+    useFmt->SetTextAlignment(prevH);
+    useFmt->SetParagraphAlignment(prevV);
+    useFmt->SetWordWrapping(prevWrap);
+}
+
+bool HyperCoreSubView::OnMouseMove(float x, float y, const D2D1_RECT_F& bounds) {
+    lastBounds_ = bounds;
+    hasLastBounds_ = true;
+    const LayoutMetrics m = ComputeLayout(bounds);
+
+    if (draggingSlider_) {
+        const float span = (std::max)(1.0f, m.sliderTrackRect.right - m.sliderTrackRect.left);
+        const float norm = (std::clamp)((x - m.sliderTrackRect.left) / span, 0.0f, 1.0f);
+        sliderVisualPos_ = norm * 3.0f;
+        const HyperCoreLevel snapped = SnapIndexToLevel(SliderSnapFromX(x, m));
+        if (snapped != currentLevel_) {
+            currentLevel_ = snapped;
+            activePreset_ = HyperCorePreset::None;
+            HyperCoreOrchestrator::ApplyLevelToDraft(items_, snapped);
+            RecomputeZonesAndSummary();
+            if (callbacks_.onDraftChanged) {
+                callbacks_.onDraftChanged(items_);
+            }
+        }
+        return true;
+    }
+
+    if (draggingWipe_) {
+        const float gw = (std::max)(20.0f, (m.processFieldRect.right - 10.0f) - (m.processFieldRect.left + 10.0f));
+        wipeRatio_ = (std::clamp)((x - (m.processFieldRect.left + 10.0f)) / gw, 0.08f, 0.92f);
+        return true;
+    }
+
+    if (draggingScrollbar_ && m.drawerMaxScroll > 0.5f) {
+        const float trH = m.drawerScrollTrack.bottom - m.drawerScrollTrack.top;
+        const float thH = m.drawerScrollThumb.bottom - m.drawerScrollThumb.top;
+        const float travel = (std::max)(1.0f, trH - thH);
+        const float topY = (std::clamp)(y - dragGrabOffsetY_, m.drawerScrollTrack.top, m.drawerScrollTrack.top + travel);
+        const float desired = ((topY - m.drawerScrollTrack.top) / travel) * m.drawerMaxScroll;
+        ActiveRightScroll().SetMaxScroll(m.drawerMaxScroll);
+        ActiveRightScroll().SetDragTarget(desired);
+        return true;
+    }
+
+    const HitTarget prev = hover_;
+    hover_ = draw::PointInRect(x, y, bounds) ? HitTest(x, y, m) : HitTarget{};
+
+    // Cancel mouse hold if pointer moved off hold target
+    if (holdActive_ && !holdFromKeyboard_) {
+        const bool stillOver =
+            (holdKind_ == HoldTargetKind::RiskyItemRow && hover_.kind == HitKind::DrawerRowHoldBtn && hover_.index == holdItemIndex_) ||
+            (holdKind_ == HoldTargetKind::PeelHyperCore && hover_.kind == HitKind::BtnPeelHyperCore) ||
+            (holdKind_ == HoldTargetKind::RestoreAllOriginal && hover_.kind == HitKind::BtnRestoreAllOriginal);
+        if (!stillOver) {
+            CancelHold();
+        }
+    }
+
+    return hover_ != prev;
+}
+
+bool HyperCoreSubView::OnMouseDown(float x, float y, const D2D1_RECT_F& bounds) {
+    lastBounds_ = bounds;
+    hasLastBounds_ = true;
+    pressed_ = {};
+    const LayoutMetrics m = ComputeLayout(bounds);
+    const HitTarget h = HitTest(x, y, m);
+    hover_ = h;
+    pressed_ = h;
+
+    if (h.kind == HitKind::SliderTrack || h.kind == HitKind::SliderSnap) {
+        draggingSlider_ = true;
+        sliderAnimating_ = false;
+        const float span = (std::max)(1.0f, m.sliderTrackRect.right - m.sliderTrackRect.left);
+        sliderVisualPos_ = (std::clamp)((x - m.sliderTrackRect.left) / span, 0.0f, 1.0f) * 3.0f;
+        const HyperCoreLevel snapped = SnapIndexToLevel(SliderSnapFromX(x, m));
+        if (snapped != currentLevel_) {
+            currentLevel_ = snapped;
+            activePreset_ = HyperCorePreset::None;
+            HyperCoreOrchestrator::ApplyLevelToDraft(items_, snapped);
+            RecomputeZonesAndSummary();
+            if (callbacks_.onDraftChanged) {
+                callbacks_.onDraftChanged(items_);
+            }
+        }
+        return true;
+    }
+
+    if (h.kind == HitKind::WipeDivider) {
+        draggingWipe_ = true;
+        const float gw = (std::max)(20.0f, (m.processFieldRect.right - 10.0f) - (m.processFieldRect.left + 10.0f));
+        wipeRatio_ = (std::clamp)((x - (m.processFieldRect.left + 10.0f)) / gw, 0.08f, 0.92f);
+        return true;
+    }
+
+    if (h.kind == HitKind::DrawerScrollbarThumb) {
+        draggingScrollbar_ = true;
+        dragGrabOffsetY_ = y - m.drawerScrollThumb.top;
+        return true;
+    }
+
+    if (h.kind == HitKind::DrawerScrollbarTrack && m.drawerMaxScroll > 0.5f) {
+        const float trH = m.drawerScrollTrack.bottom - m.drawerScrollTrack.top;
+        const float thH = m.drawerScrollThumb.bottom - m.drawerScrollThumb.top;
+        const float travel = (std::max)(1.0f, trH - thH);
+        const float topY = (std::clamp)(y - thH * 0.5f, m.drawerScrollTrack.top, m.drawerScrollTrack.top + travel);
+        ActiveRightScroll().SetMaxScroll(m.drawerMaxScroll);
+        ActiveRightScroll().SetDragTarget(((topY - m.drawerScrollTrack.top) / travel) * m.drawerMaxScroll);
+        draggingScrollbar_ = true;
+        dragGrabOffsetY_ = thH * 0.5f;
+        return true;
+    }
+
+    // Inline 900ms Hold-to-Confirm targets (NO popup dialog!)
+    if (h.kind == HitKind::DrawerRowHoldBtn && h.index >= 0 && static_cast<size_t>(h.index) < items_.size()) {
+        const auto& item = items_[static_cast<size_t>(h.index)];
+        if (item.draftSelected) {
+            // Unselecting a risky item from draft does not need hold!
+            ToggleItemInDraft(h.index);
+            return true;
+        }
+        StartHold(HoldTargetKind::RiskyItemRow, h.index, false);
+        return true;
+    }
+    if (h.kind == HitKind::BtnPeelHyperCore) {
+        StartHold(HoldTargetKind::PeelHyperCore, -1, false);
+        return true;
+    }
+    if (h.kind == HitKind::BtnRestoreAllOriginal) {
+        StartHold(HoldTargetKind::RestoreAllOriginal, -1, false);
+        return true;
+    }
+
+    return h.kind != HitKind::None;
+}
+
+bool HyperCoreSubView::OnMouseUp(float x, float y, const D2D1_RECT_F& bounds) {
+    lastBounds_ = bounds;
+    hasLastBounds_ = true;
+    const LayoutMetrics m = ComputeLayout(bounds);
+
+    if (draggingSlider_) {
+        draggingSlider_ = false;
+        const int snapIdx = SliderSnapFromX(x, m);
+        ApplySliderLevel(SnapIndexToLevel(snapIdx), true);
+        pressed_ = {};
+        return true;
+    }
+
+    if (draggingWipe_) {
+        draggingWipe_ = false;
+        pressed_ = {};
+        return true;
+    }
+
+    if (draggingScrollbar_) {
+        draggingScrollbar_ = false;
+        pressed_ = {};
+        return true;
+    }
+
+    if (holdActive_ && !holdFromKeyboard_) {
+        CancelHold();
+        pressed_ = {};
+        return true;
+    }
+
+    const HitTarget wasPressed = pressed_;
+    pressed_ = {};
+    if (wasPressed.kind == HitKind::None) {
+        return false;
+    }
+
+    const HitTarget nowHit = HitTest(x, y, m);
+    if (nowHit != wasPressed) {
+        return true;
+    }
+
+    switch (wasPressed.kind) {
+    case HitKind::PresetChip:
+        if (wasPressed.index >= 0 && wasPressed.index < 4) {
+            ApplyPurposePreset(static_cast<HyperCorePreset>(wasPressed.index + 1));
+        }
+        break;
+    case HitKind::BtnRescan:
+        StartOnboardingScanAnimation();
+        if (callbacks_.onRescanMachine) {
+            callbacks_.onRescanMachine();
+        }
+        break;
+    case HitKind::BtnToggleResults:
+        SwitchRightMode(
+            (rightMode_ == RightPaneMode::ZoneDetail)
+                ? RightPaneMode::ResultsAndTelemetry
+                : RightPaneMode::ZoneDetail,
+            true
+        );
+        break;
+    case HitKind::BtnUseRecommendation:
+        if (recommendedPreset_ != HyperCorePreset::None) {
+            ApplyPurposePreset(recommendedPreset_);
+        }
+        break;
+    case HitKind::AlertPrimaryBtn:
+        if (vssFailedPromptOpen_) {
+            vssFailedPromptOpen_ = false;
+            if (callbacks_.onContinueApplyWithoutVss) {
+                callbacks_.onContinueApplyWithoutVss(items_);
+            }
+        } else if (healthGate_.needsAttention) {
+            if (callbacks_.onPeelHyperCore) {
+                callbacks_.onPeelHyperCore();
+            }
+        } else if (!drift_.driftedItemIds.empty()) {
+            if (callbacks_.onReapplyDrifted) {
+                callbacks_.onReapplyDrifted();
+            }
+        }
+        break;
+    case HitKind::AlertSecondaryBtn:
+        if (vssFailedPromptOpen_) {
+            vssFailedPromptOpen_ = false;
+            vssFailedReason_.clear();
+        }
+        break;
+    case HitKind::MapNode:
+        if (wasPressed.index >= 0 && wasPressed.index < static_cast<int>(kHyperCoreZoneCount)) {
+            focusedZoneIdx_ = wasPressed.index;
+            SelectZone(static_cast<HyperCoreZoneId>(wasPressed.index), true);
+        }
+        break;
+    case HitKind::DrawerRow:
+        if (!busy_ && wasPressed.index >= 0 && static_cast<size_t>(wasPressed.index) < items_.size()) {
+            const auto& item = items_[static_cast<size_t>(wasPressed.index)];
+            if (item.locked || !item.applicable) {
+                if (callbacks_.onLockedNotice && !item.lockReason.empty()) {
+                    callbacks_.onLockedNotice(item.lockReason);
+                }
+            } else if (item.risk != HyperCoreRisk::Risky || item.draftSelected) {
+                ToggleItemInDraft(wasPressed.index);
+            }
+        }
+        break;
+    case HitKind::DrawerBiosRebootBtn:
+        if (callbacks_.onRebootToBios) {
+            callbacks_.onRebootToBios();
+        }
+        break;
+    case HitKind::DrawerBackToDetailBtn:
+        SwitchRightMode(RightPaneMode::ZoneDetail, true);
+        break;
+    case HitKind::BtnRunBenchmark:
+        if (callbacks_.onRunBenchmark) {
+            callbacks_.onRunBenchmark();
+        }
+        break;
+    case HitKind::BtnRunFps30s:
+        if (presentMonAvailable_ && callbacks_.onRunFpsBenchmark) {
+            callbacks_.onRunFpsBenchmark();
+        }
+        break;
+    case HitKind::BtnExportReport:
+        if (callbacks_.onExportReport) {
+            callbacks_.onExportReport();
+        }
+        break;
+    case HitKind::BtnRestartNow:
+        if (callbacks_.onRestartNow) {
+            callbacks_.onRestartNow();
+        }
+        break;
+    case HitKind::VssAutoToggle:
+        autoCreateVss_ = !autoCreateVss_;
+        break;
+    case HitKind::BtnApplyPlan:
+        if (!busy_ && draftSummary_.changeCount > 0 && callbacks_.onApplyPlan) {
+            zoneCompletedInApply_.fill(false);
+            callbacks_.onApplyPlan(items_, autoCreateVss_);
+        }
+        break;
+    case HitKind::BtnCancelApply:
+        if (applying_ && callbacks_.onCancelApply) {
+            callbacks_.onCancelApply();
+        }
+        break;
+    default:
+        break;
+    }
+
+    return true;
+}
+
+bool HyperCoreSubView::OnMouseWheel(float delta, const D2D1_RECT_F& bounds) {
+    lastBounds_ = bounds;
+    hasLastBounds_ = true;
+    const LayoutMetrics m = ComputeLayout(bounds);
+    auto& sc = ActiveRightScroll();
+    sc.SetMaxScroll(m.drawerMaxScroll);
+    if (m.drawerMaxScroll <= 0.5f) {
+        return false;
+    }
+    const float notches = (std::fabs(delta) > 20.0f) ? (delta / 120.0f) : delta;
+    sc.OnWheelNotches(notches);
+    return true;
+}
+
+bool HyperCoreSubView::OnKeyDown(WPARAM vk) {
+    if (busy_) {
+        return false;
+    }
+
+    if (vk == VK_TAB) {
+        const bool shift = (::GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        if (focusedZoneIdx_ < 0) {
+            focusedZoneIdx_ = static_cast<int>(selectedZone_);
+        } else {
+            focusedZoneIdx_ = shift
+                ? ((focusedZoneIdx_ + static_cast<int>(kHyperCoreZoneCount) - 1) % static_cast<int>(kHyperCoreZoneCount))
+                : ((focusedZoneIdx_ + 1) % static_cast<int>(kHyperCoreZoneCount));
+        }
+        focusedRowIdx_ = -1;
+        return true;
+    }
+
+    if (vk == VK_ESCAPE) {
+        if (holdActive_) {
+            CancelHold();
+            return true;
+        }
+        if (focusedRowIdx_ >= 0) {
+            focusedRowIdx_ = -1;
+            return true;
+        }
+        if (focusedZoneIdx_ >= 0) {
+            focusedZoneIdx_ = -1;
+            return true;
+        }
+        if (rightMode_ == RightPaneMode::ResultsAndTelemetry) {
+            SwitchRightMode(RightPaneMode::ZoneDetail, true);
+            return true;
+        }
+        return false;
+    }
+
+    if (vk == VK_LEFT || vk == VK_RIGHT) {
+        const int cur = (currentLevel_ == HyperCoreLevel::Custom)
+            ? static_cast<int>(std::lround(sliderVisualPos_))
+            : LevelToSnapIndex(currentLevel_);
+        const int next = (std::clamp)(cur + ((vk == VK_RIGHT) ? 1 : -1), 0, 3);
+        ApplySliderLevel(SnapIndexToLevel(next), true);
+        return true;
+    }
+
+    if (vk == VK_DOWN || vk == VK_UP) {
+        if (rightMode_ == RightPaneMode::ZoneDetail && !selectedZoneItemIndices_.empty()) {
+            const int count = static_cast<int>(selectedZoneItemIndices_.size());
+            if (focusedRowIdx_ < 0) {
+                focusedRowIdx_ = 0;
+            } else {
+                focusedRowIdx_ = (std::clamp)(focusedRowIdx_ + ((vk == VK_DOWN) ? 1 : -1), 0, count - 1);
+            }
+            return true;
+        }
+    }
+
+    if (vk == VK_RETURN) {
+        if (focusedRowIdx_ >= 0 && static_cast<size_t>(focusedRowIdx_) < selectedZoneItemIndices_.size()) {
+            const int itemIdx = selectedZoneItemIndices_[static_cast<size_t>(focusedRowIdx_)];
+            if (itemIdx >= 0 && static_cast<size_t>(itemIdx) < items_.size()) {
+                const auto& item = items_[static_cast<size_t>(itemIdx)];
+                if (!item.applicable || item.locked) {
+                    return true;
+                }
+                if (item.risk == HyperCoreRisk::Risky && !item.draftSelected) {
+                    if (!holdActive_) {
+                        StartHold(HoldTargetKind::RiskyItemRow, itemIdx, true);
+                    }
+                    return true;
+                }
+                ToggleItemInDraft(itemIdx);
+                return true;
+            }
+        }
+        if (focusedZoneIdx_ >= 0 && focusedZoneIdx_ < static_cast<int>(kHyperCoreZoneCount)) {
+            SelectZone(static_cast<HyperCoreZoneId>(focusedZoneIdx_), true);
+            return true;
+        }
+    }
+
+    return false;
+}
+
+bool HyperCoreSubView::OnKeyUp(WPARAM vk) {
+    if (vk == VK_RETURN && holdActive_ && holdFromKeyboard_) {
+        CancelHold();
+        return true;
+    }
+    return false;
+}
+
+void HyperCoreSubView::OnDeactivate() {
+    hover_ = {};
+    pressed_ = {};
+    draggingSlider_ = false;
+    draggingWipe_ = false;
+    draggingScrollbar_ = false;
+    CancelHold();
+    holdProgress_ = 0.0f;
+    holdKind_ = HoldTargetKind::None;
+    holdItemIndex_ = -1;
+    detailScroll_.JumpTo(detailScroll_.CurrentY());
+    resultsScroll_.JumpTo(resultsScroll_.CurrentY());
+}
+
+void HyperCoreSubView::OnDiscardDeviceResources() noexcept {
+    ReleaseDeviceResources();
+    ReleaseIndependentResources();
+}
+
+bool HyperCoreSubView::WantsHandCursor() const noexcept {
+    switch (hover_.kind) {
+    case HitKind::SliderTrack:
+    case HitKind::SliderSnap:
+    case HitKind::PresetChip:
+    case HitKind::BtnRescan:
+    case HitKind::BtnToggleResults:
+    case HitKind::BtnUseRecommendation:
+    case HitKind::AlertPrimaryBtn:
+    case HitKind::AlertSecondaryBtn:
+    case HitKind::MapNode:
+    case HitKind::DrawerRow:
+    case HitKind::DrawerRowHoldBtn:
+    case HitKind::DrawerBiosRebootBtn:
+    case HitKind::DrawerBackToDetailBtn:
+    case HitKind::WipeDivider:
+    case HitKind::BtnRunBenchmark:
+    case HitKind::BtnRunFps30s:
+    case HitKind::BtnExportReport:
+    case HitKind::BtnRestartNow:
+    case HitKind::DrawerScrollbarThumb:
+    case HitKind::DrawerScrollbarTrack:
+    case HitKind::BtnPeelHyperCore:
+    case HitKind::BtnRestoreAllOriginal:
+    case HitKind::VssAutoToggle:
+    case HitKind::BtnApplyPlan:
+    case HitKind::BtnCancelApply:
+        return true;
+    default:
+        return draggingSlider_ || draggingWipe_ || draggingScrollbar_;
+    }
+}
+
+UiCursor HyperCoreSubView::GetDesiredCursor() const noexcept {
+    return WantsHandCursor() ? UiCursor::Hand : UiCursor::Arrow;
+}
+
+bool HyperCoreSubView::UpdateAnimation(float dtSeconds) {
+    const float dt = (std::clamp)(dtSeconds, 0.0f, 0.05f);
+    bool any = false;
+
+    if (detailScroll_.Update(dt)) {
+        any = true;
+    }
+    if (resultsScroll_.Update(dt)) {
+        any = true;
+    }
+
+    if (onboardingAnimActive_) {
+        onboardingElapsed_ += dt;
+        if (onboardingElapsed_ >= kOnboardingDurSec) {
+            onboardingElapsed_ = kOnboardingDurSec;
+            onboardingAnimActive_ = false;
+        }
+        any = true;
+    }
+
+    if (sliderAnimating_) {
+        sliderAnimElapsed_ += dt;
+        const float t = sliderAnimElapsed_ / kSliderSnapDurSec;
+        if (t >= 1.0f) {
+            sliderVisualPos_ = sliderAnimTarget_;
+            sliderAnimating_ = false;
+        } else {
+            sliderVisualPos_ = sliderAnimStart_ + (sliderAnimTarget_ - sliderAnimStart_) * EaseOutCubic(t);
+        }
+        any = true;
+    }
+
+    if (drawerSlideActive_) {
+        drawerSlideElapsed_ += dt;
+        if (drawerSlideElapsed_ >= kDrawerSlideDurSec) {
+            drawerSlideElapsed_ = kDrawerSlideDurSec;
+            drawerSlideActive_ = false;
+        }
+        any = true;
+    }
+
+    if (applyStepAnimActive_) {
+        applyStepElapsed_ += dt;
+        if (applyStepElapsed_ >= kApplyStepDurSec) {
+            applyStepElapsed_ = kApplyStepDurSec;
+            applyStepAnimActive_ = false;
+        }
+        any = true;
+    }
+
+    if (dotFadeActive_) {
+        dotFadeElapsed_ += dt;
+        if (dotFadeElapsed_ >= kDotFadeDurSec) {
+            dotFadeElapsed_ = kDotFadeDurSec;
+            dotFadeActive_ = false;
+        }
+        any = true;
+    }
+
+    // Inline 900ms Hold-to-Confirm progress + live key/mouse guard so it NEVER sticks!
+    if (holdActive_) {
+        const bool stillHeld = holdFromKeyboard_
+            ? ((::GetAsyncKeyState(VK_RETURN) & 0x8000) != 0)
+            : ((::GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0);
+        if (!stillHeld) {
+            CancelHold();
+        } else {
+            holdProgress_ += dt / kHoldConfirmDurSec;
+            if (holdProgress_ >= 1.0f) {
+                ConfirmHoldAction();
+            }
+            any = true;
+        }
+    }
+    if (!holdActive_ && holdProgress_ > 0.0f) {
+        holdProgress_ -= dt / kHoldReleaseDurSec;
+        if (holdProgress_ <= 0.0f) {
+            holdProgress_ = 0.0f;
+            holdKind_ = HoldTargetKind::None;
+            holdItemIndex_ = -1;
+        }
+        any = true;
+    }
+
+    return any;
+}
+
+bool HyperCoreSubView::NeedsAnimation() const noexcept {
+    return onboardingAnimActive_ ||
+           sliderAnimating_ ||
+           drawerSlideActive_ ||
+           applyStepAnimActive_ ||
+           dotFadeActive_ ||
+           holdActive_ ||
+           (holdProgress_ > 0.001f) ||
+           detailScroll_.IsAnimating() ||
+           resultsScroll_.IsAnimating();
 }
 
 } // namespace volt

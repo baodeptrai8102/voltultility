@@ -123,7 +123,9 @@ public:
     std::wstring GetWave50AuditLogPath() const;
     std::wstring GetWave51AuditLogPath() const;
     std::wstring GetWave52AuditLogPath() const;
+    std::wstring GetWave53AuditLogPath() const;
     std::wstring GetHyperCoreAuditLogPath() const;
+    std::wstring GetRecoveryRootDir() const;
     std::wstring GetLastRestoreVerifyLogPath() const;
 
     void LogError(const std::string& actionId,
@@ -224,6 +226,15 @@ public:
                              bool vssBcdZeroMismatchPass,
                              bool zeroIdleAndUiPass,
                              const std::string& detailBlock = {}) const;
+    bool WriteWave53AuditLog(const std::string& report) const;
+    bool WriteWave53AuditLog(bool builtStaticMtZeroWarn,
+                             bool partASafetyNetPass,
+                             bool partBVersionBadgesPass,
+                             bool partCInventoryHealthPass,
+                             bool zeroIdleAndWhitelistPass,
+                             const std::string& detailBlock = {}) const;
+    bool GetExpertModeEnabled() const;
+    bool SetExpertModeEnabled(bool enabled) const;
     bool AppendPartitionAuditLog(const std::string& entry) const;
 
     AppSettingsRecord LoadAppSettings() const;
@@ -291,6 +302,8 @@ private:
     std::wstring GetWave50AuditLogPathLocked() const;
     std::wstring GetWave51AuditLogPathLocked() const;
     std::wstring GetWave52AuditLogPathLocked() const;
+    std::wstring GetWave53AuditLogPathLocked() const;
+    std::wstring GetExpertModePathLocked() const;
     std::wstring GetHyperCoreAuditLogPathLocked() const;
     std::wstring GetLastRestoreVerifyLogPathLocked() const;
     std::wstring GetBundleInstallLogPathLocked() const;

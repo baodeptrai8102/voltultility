@@ -4886,6 +4886,9 @@ bool TweaksView::OnKeyDown(WPARAM vk) {
     }
 
     if (IsSubViewSectionActive()) {
+        if (activeSidebarIdx_ == kSidebarHyperCoreIndex) {
+            return hyperCoreSubView_.OnKeyDown(vk);
+        }
         if (activeSidebarIdx_ == kSidebarAppsIndex) {
             return appManagerSubView_.OnKeyDown(vk);
         }
@@ -4935,6 +4938,16 @@ bool TweaksView::OnKeyDown(WPARAM vk) {
         return true;
     }
 
+    return false;
+}
+
+bool TweaksView::OnKeyUp(WPARAM vk) {
+    if (confirmModal_.open || customDnsModalOpen_) {
+        return false;
+    }
+    if (IsSubViewSectionActive() && activeSidebarIdx_ == kSidebarHyperCoreIndex) {
+        return hyperCoreSubView_.OnKeyUp(vk);
+    }
     return false;
 }
 
@@ -5051,7 +5064,7 @@ UiCursor TweaksView::GetDesiredCursor() const noexcept {
         case kSidebarStartupIndex:
             return startupSubView_.GetDesiredCursor();
         case kSidebarHyperCoreIndex:
-            return hyperCoreSubView_.WantsHandCursor() ? UiCursor::Hand : UiCursor::Arrow;
+            return hyperCoreSubView_.GetDesiredCursor();
         case kSidebarSpeedTestIndex:
             return speedTestSubView_.WantsHandCursor() ? UiCursor::Hand : UiCursor::Arrow;
         case kSidebarCleanerIndex:

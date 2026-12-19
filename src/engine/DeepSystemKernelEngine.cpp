@@ -57,7 +57,7 @@ constexpr GUID kGuidPerfBoostPol = {
     0x45bcc044UL, 0xd885U, 0x43e2U, {0x86, 0x05, 0xee, 0x0e, 0xc6, 0xe9, 0x6b, 0x59},
 };
 constexpr GUID kGuidPerfEpp = {
-    0x36687f9eUL, 0xe3a5U, 0x4dbfU, {0xb1, 0xdc, 0x15, 0xeb, 0x38, 0x1c, 0x50, 0xef},
+    0x36687f9eUL, 0xe3a5U, 0x4dbfU, {0xb1, 0xdc, 0x15, 0xeb, 0x38, 0x1c, 0x68, 0x63},
 };
 constexpr GUID kSubgroupPcie = {
     0x501a4d13UL, 0x42afU, 0x4429U, {0x9f, 0xd1, 0xa8, 0x21, 0x8c, 0x26, 0x8e, 0x20},
@@ -258,9 +258,8 @@ DeepKernelOpResult DeepSystemKernelEngine::ApplySelectedModulesSync(
             }
             appliedIds.push_back("hc_win_deep_services");
         }
-        if (sel.subDisableSpooler && !IsCancelRequested()) {
-            if (orch.ApplyHyperCoreServiceStart(L"Spooler", SERVICE_DISABLED, true, "hc_opt_spooler")) ++applied;
-        }
+        // Wave 53 A6: Spooler is strictly protected (Office/Print safety) — NEVER disable Spooler!
+        (void)sel.subDisableSpooler;
         if (sel.subDisableWindowsUpdate && !IsCancelRequested()) {
             (void)orch.ApplyHyperCoreServiceStart(L"wuauserv", SERVICE_DISABLED, true, "hc_opt_wu");
             (void)orch.ApplyHyperCoreServiceStart(L"UsoSvc", SERVICE_DISABLED, true, "hc_opt_wu");
@@ -331,7 +330,7 @@ DeepKernelOpResult DeepSystemKernelEngine::ApplySelectedModulesSync(
 
             (void)orch.ApplyLayerPowerSetting(OwnershipLayer::HyperCore, scheme, kSubgroupProcessor, kGuidIdleDisable, 0U, 0U);
             (void)orch.ApplyLayerPowerSetting(OwnershipLayer::HyperCore, scheme, kSubgroupProcessor, kGuidCpMinCores, 100U, dcCorePark);
-            (void)orch.ApplyLayerPowerSetting(OwnershipLayer::HyperCore, scheme, kSubgroupProcessor, kGuidProcThrottleMin, isDesktop ? 100U : 80U, 5U);
+            (void)orch.ApplyLayerPowerSetting(OwnershipLayer::HyperCore, scheme, kSubgroupProcessor, kGuidProcThrottleMin, isDesktop ? 100U : 5U, 5U);
             (void)orch.ApplyLayerPowerSetting(OwnershipLayer::HyperCore, scheme, kSubgroupProcessor, kGuidProcThrottleMax, 100U, 100U);
             (void)orch.ApplyLayerPowerSetting(OwnershipLayer::HyperCore, scheme, kSubgroupProcessor, kGuidPerfBoostMode, 2U, dcBoost);
             (void)orch.ApplyLayerPowerSetting(OwnershipLayer::HyperCore, scheme, kSubgroupProcessor, kGuidPerfBoostPol, 100U, std::nullopt);
@@ -373,7 +372,7 @@ DeepKernelOpResult DeepSystemKernelEngine::ApplySelectedModulesSync(
 
         const std::wstring mmP = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile";
         const std::wstring mmG = mmP + L"\\Tasks\\Games";
-        (void)orch.ApplyLayerRegDword(OwnershipLayer::HyperCore, HKEY_LOCAL_MACHINE, mmP, L"SystemResponsiveness", 0U, "hc_cpu_mmcss_games");
+        (void)orch.ApplyLayerRegDword(OwnershipLayer::HyperCore, HKEY_LOCAL_MACHINE, mmP, L"SystemResponsiveness", 10U, "hc_cpu_mmcss_games");
         (void)orch.ApplyLayerRegDword(OwnershipLayer::HyperCore, HKEY_LOCAL_MACHINE, mmP, L"NetworkThrottlingIndex", 0xFFFFFFFFU, "hc_net_throttling_off");
         (void)orch.ApplyLayerRegDword(OwnershipLayer::HyperCore, HKEY_LOCAL_MACHINE, mmG, L"GPU Priority", 8U, "hc_cpu_mmcss_games");
         (void)orch.ApplyLayerRegDword(OwnershipLayer::HyperCore, HKEY_LOCAL_MACHINE, mmG, L"Priority", 6U, "hc_cpu_mmcss_games");

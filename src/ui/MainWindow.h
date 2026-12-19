@@ -44,6 +44,7 @@
 #include "engine/GameConfigEngine.h"
 #include "engine/HardwareProbe.h"
 #include "engine/HomeTelemetry.h"
+#include "engine/HyperCoreBenchmark.h"
 #include "engine/HyperCoreEngine.h"
 #include "engine/HyperCoreOrchestrator.h"
 #include "engine/MicrosoftRuntimeBootstrapEngine.h"
@@ -123,6 +124,7 @@ public:
     static constexpr UINT_PTR kAuthCaretTimerId        = 9;
     static constexpr UINT_PTR kSplashMinTimerId        = 10;
     static constexpr UINT_PTR kTimerProToolsCorePoll   = 11;
+    static constexpr UINT_PTR kHyperCoreCaptureTimerId = 12;
 
     static constexpr UINT kWmProbeDone               = WM_APP + 1;
     static constexpr UINT kWmShellRestored           = WM_APP + 4;
@@ -142,6 +144,7 @@ public:
     static constexpr UINT kWmUpdateCheckDone         = WM_APP + 25;
     static constexpr UINT kWmUpdateDownloadProgress  = WM_APP + 26;
     static constexpr UINT kWmUpdateDownloadDone      = WM_APP + 27;
+    static constexpr UINT kWmHyperCoreProgress       = WM_APP + 28;
 
     enum class AppStage : int {
         Splash  = 0,
@@ -179,7 +182,8 @@ public:
                 int nCmdShow,
                 bool startMinimized = false,
                 bool forceAuth = false,
-                std::wstring updatedToVersion = L"");
+                std::wstring updatedToVersion = L"",
+                std::wstring openHyperCoreCapturePng = L"");
     int RunMessageLoop();
 
     void ShowToast(std::wstring message, ToastTone tone = ToastTone::Ok, std::wstring subtitle = L"");
@@ -397,7 +401,17 @@ private:
         GameConfigIfeo          = 74,
         RestartWifiAdapter      = 75,
         HyperCoreStage1StartupAudit = 76,
-        HyperCoreDriftResumeCheck   = 77
+        HyperCoreDriftResumeCheck   = 77,
+        HyperCoreOnboardingScan     = 78,
+        HyperCoreForecastDraft      = 79,
+        HyperCoreApplyPlan          = 80,
+        HyperCorePeelLayer          = 81,
+        HyperCoreRestoreAll         = 82,
+        HyperCoreReapplyDrifted     = 83,
+        HyperCoreRunBenchmark       = 84,
+        HyperCoreRunFps30s          = 85,
+        HyperCoreExportReport       = 86,
+        HyperCoreRestartNow         = 87
     };
 
     struct UtilityRequest {
@@ -459,6 +473,12 @@ private:
         std::wstring                    ifeoExeName;
         bool                            ifeoEnable        = false;
         bool                            ifeoIsUpdater     = false;
+        // Wave 52 Stage 3-4 HyperCore Machine Map payloads
+        std::vector<HyperCorePlanItem>  hcDraftItems;
+        bool                            hcCreateVssBefore   = false;
+        uint64_t                        hcForecastGen       = 0;
+        bool                            hcAnimateOnboarding = false;
+        HyperCoreReportRequest          hcReportReq{};
     };
 
     struct UtilityDoneEvent {
@@ -578,6 +598,37 @@ private:
         bool                            hasHcDriftReport       = false;
         CompatReport                    hcCompatReport{};
         bool                            hasHcCompatReport      = false;
+        // Wave 52 Stage 3-4 HyperCore Machine Map & Benchmark payloads
+        std::vector<HyperCorePlanItem>  hcCatalogItems;
+        bool                            hasHcCatalog           = false;
+        std::wstring                    hcMachineRec;
+        HyperCorePreset                 hcRecPreset            = HyperCorePreset::None;
+        bool                            hcAnimateOnboarding    = false;
+        ProcessForecastResult           hcForecast{};
+        bool                            hasHcForecast          = false;
+        uint64_t                        hcForecastGen          = 0;
+        LayerStackInfo                  hcLayerStack{};
+        bool                            hasHcLayerStack        = false;
+        GameConfigSummary               hcGameSummary{};
+        BiosRecommendations             hcBiosRecs{};
+        bool                            hasHcHwContext         = false;
+        HardwareSnapshot                hcHwSnapshot{};
+        HyperCoreTelemetrySnapshot      hcTelemetryBefore{};
+        bool                            hasHcTelemetryBefore   = false;
+        HyperCoreTelemetrySnapshot      hcTelemetryAfter{};
+        bool                            hasHcTelemetryAfter    = false;
+        bool                            hcPresentMonAvail      = false;
+        bool                            hasHcPresentMon        = false;
+        GameFpsMeasurementResult        hcFpsResult{};
+        bool                            hasHcFpsResult         = false;
+        HyperCoreApplyResult            hcApplyResult{};
+        bool                            hasHcApplyResult       = false;
+        bool                            hcVssFailed            = false;
+        std::wstring                    hcVssFailReason;
+        HyperCoreReportResult           hcReportResult{};
+        bool                            hasHcReportResult      = false;
+        bool                            hcRestartBannerOk      = false;
+        std::wstring                    hcRestartBannerDetail;
     };
 
     static LRESULT CALLBACK StaticWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -845,6 +896,20 @@ private:
     // Wave 52 Stage 1 HyperCoreOrchestrator 1-shot startup HealthGate/Drift/Compat & sleep-resume DriftGuard
     void EnqueueHyperCoreStage1StartupAudit();
     void EnqueueHyperCoreDriftResumeCheck();
+
+    // Wave 52 Stage 3-4 HyperCore Machine Map, Time Machine & Benchmark orchestration (Worker Thread ONLY)
+    void EnqueueHyperCoreOnboardingScan(bool animateOnboarding = true);
+    void EnqueueHyperCoreForecastDraft(std::vector<HyperCorePlanItem> draftItems);
+    void EnqueueHyperCoreApplyPlan(std::vector<HyperCorePlanItem> draftItems, bool createVss);
+    void EnqueueHyperCorePeelLayer();
+    void EnqueueHyperCoreRestoreAll();
+    void EnqueueHyperCoreReapplyDrifted();
+    void EnqueueHyperCoreRunBenchmark();
+    void EnqueueHyperCoreRunFps30s();
+    void EnqueueHyperCoreExportReport();
+    void EnqueueHyperCoreRestartNow();
+    void OnHyperCoreProgress();
+    void HandleHyperCoreCaptureTimer();
 
     // System Tray & Toast-setting helpers
     std::wstring BuildTrayTooltipText() const;
@@ -1177,6 +1242,29 @@ private:
     HealthGateReport                lastHcHealthReport_{};
     DriftReport                     lastHcDriftReport_{};
     CompatReport                    lastHcCompatReport_{};
+
+    // Wave 52 Stage 3-4 HyperCore Machine Map & Benchmark state (0.0% CPU idle)
+    bool                            hcCatalogLoaded_          = false;
+    uint64_t                        hcForecastGen_            = 0;
+    std::atomic<bool>               hcApplyCancel_{false};
+    std::mutex                      hcProgressMutex_;
+    HyperCoreApplyProgress          pendingHcProgress_{};
+    LayerStackInfo                  lastHcLayerStack_{};
+    std::vector<HyperCorePlanItem>  lastHcCatalog_;
+    HyperCoreTelemetrySnapshot      lastHcBeforeTelemetry_{};
+    HyperCoreTelemetrySnapshot      lastHcAfterTelemetry_{};
+    GameFpsMeasurementResult        lastHcBeforeFps_{};
+    GameFpsMeasurementResult        lastHcAfterFps_{};
+    HyperCoreApplyResult            lastHcApplyResult_{};
+    bool                            hcAnyAppliedNeedsReboot_  = false;
+
+    // Dev GUI screenshot & idle CPU capture mode (--open-hypercore-capture=<pngPath> ONLY)
+    std::wstring                    hcCapturePngPath_;
+    int                             hcCapturePhase_           = 0;
+    ULONGLONG                       hcCaptureStartTick_       = 0;
+    ULONGLONG                       hcCaptureIdleStartTick_   = 0;
+    FILETIME                        hcCaptureKernelStart_{};
+    FILETIME                        hcCaptureUserStart_{};
 
     // Hotkey shell restore worker
     std::atomic<bool> shellRestoreRunning_{false};

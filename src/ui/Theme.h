@@ -1058,6 +1058,48 @@ inline constexpr D2D1_COLOR_F HC52_LAYER_HC_BORDER           = HexColor(0x69B2FA
 inline constexpr D2D1_COLOR_F HC52_LAYER_OD_BG               = HexColor(0xDCEBFE);
 inline constexpr D2D1_COLOR_F HC52_LAYER_OD_BORDER           = HexColor(0x2B84E6);
 
+// ---------------------------------------------------------------------------
+// Wave 53 (VOLT v3.1) SafetyNet, "Mới" Badges, ConfirmRevert & Diagnostics Tokens
+// Light White–Ice-Blue palette (ZERO neon, ZERO glassmorphism, ZERO PushLayer)
+// ---------------------------------------------------------------------------
+inline constexpr D2D1_COLOR_F W53_NEW_BG                     = HexColor(0xE0F0FF);
+inline constexpr D2D1_COLOR_F W53_NEW_BORDER                 = HexColor(0x93C5FD);
+inline constexpr D2D1_COLOR_F W53_NEW_TEXT                   = HexColor(0x1D4ED8);
+inline constexpr D2D1_COLOR_F W53_NEW_DOT                    = HexColor(0x2563EB);
+
+inline constexpr D2D1_COLOR_F W53_BANNER_BG                  = HexColor(0xF0F7FF);
+inline constexpr D2D1_COLOR_F W53_BANNER_BORDER              = HexColor(0xB8D8FA);
+inline constexpr D2D1_COLOR_F W53_BANNER_ACCENT              = HexColor(0x1E63B3);
+
+inline constexpr D2D1_COLOR_F W53_AFFECT_DISPLAY_BG          = HexColor(0xEEF4FF);
+inline constexpr D2D1_COLOR_F W53_AFFECT_DISPLAY_BORDER      = HexColor(0xBFD7FE);
+inline constexpr D2D1_COLOR_F W53_AFFECT_DISPLAY_TEXT        = HexColor(0x1D4ED8);
+inline constexpr D2D1_COLOR_F W53_AFFECT_NET_BG              = HexColor(0xECFEFF);
+inline constexpr D2D1_COLOR_F W53_AFFECT_NET_BORDER          = HexColor(0xA5F3FC);
+inline constexpr D2D1_COLOR_F W53_AFFECT_NET_TEXT            = HexColor(0x0E7490);
+inline constexpr D2D1_COLOR_F W53_AFFECT_EXPERT_BG           = HexColor(0xFEF2F2);
+inline constexpr D2D1_COLOR_F W53_AFFECT_EXPERT_BORDER       = HexColor(0xFECACA);
+inline constexpr D2D1_COLOR_F W53_AFFECT_EXPERT_TEXT         = HexColor(0xB91C1C);
+
+inline constexpr D2D1_COLOR_F W53_CORP_BG                    = HexColor(0xFEF6E7);
+inline constexpr D2D1_COLOR_F W53_CORP_BORDER                = HexColor(0xFCD99B);
+inline constexpr D2D1_COLOR_F W53_CORP_TEXT                  = HexColor(0x92400E);
+
+inline constexpr D2D1_COLOR_F W53_CONFIRM_SCRIM              = HexColor(0x16263A, 0.34f);
+inline constexpr D2D1_COLOR_F W53_CONFIRM_RING_TRACK         = HexColor(0xDCEAF9);
+inline constexpr D2D1_COLOR_F W53_CONFIRM_RING_FILL          = HexColor(0x2B84E6);
+inline constexpr D2D1_COLOR_F W53_RESCUE_BG                  = HexColor(0xF7FAFE);
+inline constexpr D2D1_COLOR_F W53_RESCUE_BORDER              = HexColor(0xB8D4F4);
+inline constexpr D2D1_COLOR_F W53_RESCUE_ACCENT              = HexColor(0xB45309);
+
+inline constexpr D2D1_COLOR_F W53_HEALTH_OK                  = HexColor(0x15803D);
+inline constexpr D2D1_COLOR_F W53_HEALTH_WARN                = HexColor(0xB45309);
+inline constexpr D2D1_COLOR_F W53_HEALTH_CRIT                = HexColor(0xB91C1C);
+inline constexpr D2D1_COLOR_F W53_HEALTH_UNKNOWN             = HexColor(0x64748B);
+inline constexpr D2D1_COLOR_F W53_SPEC_KEY_TEXT              = HexColor(0x5A728E);
+inline constexpr D2D1_COLOR_F W53_SPEC_DIVIDER               = HexColor(0xE3EFFB);
+inline constexpr D2D1_COLOR_F W53_SPEC_GROUP_BG              = HexColor(0xF3F8FE);
+
 // Win32 COLORREF (0x00BBGGRR) matching BG_WIN_STOP1 (#ECF5FE) & WINDOW_OUTER_BORDER (#C4DDF7)
 inline constexpr uint32_t WINDOW_BG_COLORREF      = 0x00FEF5ECu;
 inline constexpr uint32_t WINDOW_BORDER_COLORREF  = 0x00F7DDC4u;

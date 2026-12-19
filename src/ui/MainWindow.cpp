@@ -3,6 +3,7 @@
 #include <dwmapi.h>
 #include <psapi.h>
 #include <shellapi.h>
+#include <wincodec.h>
 #include <windowsx.h>
 
 #include <algorithm>
@@ -10,9 +11,13 @@
 #include <cstring>
 #include <ctime>
 #include <cwchar>
+#include <filesystem>
+#include <iomanip>
+#include <sstream>
 #include <utility>
 
 #include "core/AppBrand.h"
+#include "core/AtomicFile.h"
 #include "core/BackupManager.h"
 #include "core/SafetyWhitelist.h"
 #include "ui/BrandAssets.h"
@@ -82,6 +87,173 @@ struct ScopedThreadPriority {
     ScopedThreadPriority(const ScopedThreadPriority&) = delete;
     ScopedThreadPriority& operator=(const ScopedThreadPriority&) = delete;
 };
+
+HyperCorePreset RecommendPresetForHardware(const HardwareSnapshot& hw,
+                                           const HardwareProfile& prof,
+                                           const CompatReport& compat) noexcept {
+    if (compat.hasBlueStacksHyperV) {
+        return HyperCorePreset::Emulator;
+    }
+    if (prof.profile == HyperCoreMachineProfile::Laptop && !hw.hasNvidiaGpu && !hw.hasAmdGpu) {
+        return HyperCorePreset::BatteryBalance;
+    }
+    if (prof.isDesktopPowerProfile() || hw.hasNvidiaGpu || hw.hasAmdGpu) {
+        return HyperCorePreset::GamePc;
+    }
+    return HyperCorePreset::BatteryBalance;
+}
+
+uint64_t FileTimeToU64(const FILETIME& ft) noexcept {
+    ULARGE_INTEGER ui{};
+    ui.LowPart  = ft.dwLowDateTime;
+    ui.HighPart = ft.dwHighDateTime;
+    return ui.QuadPart;
+}
+
+std::string WideToUtf8Simple(const std::wstring& w) {
+    if (w.empty()) {
+        return {};
+    }
+    const int needed = ::WideCharToMultiByte(
+        CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) {
+        return {};
+    }
+    std::string out(static_cast<size_t>(needed), '\0');
+    ::WideCharToMultiByte(
+        CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), out.data(), needed, nullptr, nullptr);
+    return out;
+}
+
+bool CaptureWindowToPngSync(HWND hwnd, const std::wstring& pngPath, int& outW, int& outH) {
+    outW = 0;
+    outH = 0;
+    if (!hwnd || pngPath.empty()) {
+        return false;
+    }
+
+    // Bring elevated Direct2D window topmost so DWM composites the live swapchain unobstructed,
+    // wait for composition flush, then capture via Desktop DC BitBlt (PrintWindow returns black on D2D).
+    ::SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+    ::RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
+    ::DwmFlush();
+    ::Sleep(150);
+    ::DwmFlush();
+
+    RECT rc{};
+    if (!::GetWindowRect(hwnd, &rc)) {
+        ::SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        return false;
+    }
+    const int w = rc.right - rc.left;
+    const int h = rc.bottom - rc.top;
+    if (w <= 0 || h <= 0) {
+        ::SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        return false;
+    }
+
+    std::error_code ec;
+    const std::filesystem::path targetPath(pngPath);
+    if (targetPath.has_parent_path()) {
+        std::filesystem::create_directories(targetPath.parent_path(), ec);
+    }
+
+    HDC screenDc = ::GetDC(nullptr);
+    if (!screenDc) {
+        ::SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        return false;
+    }
+    ScopedDC memDc(::CreateCompatibleDC(screenDc));
+    if (!memDc) {
+        ::ReleaseDC(nullptr, screenDc);
+        ::SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        return false;
+    }
+
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth       = w;
+    bmi.bmiHeader.biHeight      = -h; // top-down BGRA32
+    bmi.bmiHeader.biPlanes      = 1;
+    bmi.bmiHeader.biBitCount    = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void* bits = nullptr;
+    ScopedGdiObject dib(::CreateDIBSection(screenDc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0));
+    if (!dib || !bits) {
+        ::ReleaseDC(nullptr, screenDc);
+        ::SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        return false;
+    }
+
+    HGDIOBJ prevObj = ::SelectObject(memDc.Get(), dib.Get());
+    const BOOL bltOk = ::BitBlt(
+        memDc.Get(), 0, 0, w, h, screenDc, rc.left, rc.top, SRCCOPY | CAPTUREBLT);
+    ::SelectObject(memDc.Get(), prevObj);
+    ::ReleaseDC(nullptr, screenDc);
+    ::SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    if (!bltOk) {
+        return false;
+    }
+
+    // Ensure alpha channel is 0xFF opaque for clean PNG output
+    auto* px = static_cast<uint8_t*>(bits);
+    const size_t totalBytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 4u;
+    for (size_t i = 3; i < totalBytes; i += 4) {
+        px[i] = 0xFFu;
+    }
+
+    ComRef<IWICImagingFactory> wic;
+    if (FAILED(::CoCreateInstance(
+            CLSID_WICImagingFactory,
+            nullptr,
+            CLSCTX_INPROC_SERVER,
+            IID_PPV_ARGS(wic.Put()))) || !wic) {
+        return false;
+    }
+
+    ComRef<IWICStream> stream;
+    if (FAILED(wic->CreateStream(stream.Put())) || !stream) {
+        return false;
+    }
+    if (FAILED(stream->InitializeFromFilename(pngPath.c_str(), GENERIC_WRITE))) {
+        return false;
+    }
+
+    ComRef<IWICBitmapEncoder> encoder;
+    if (FAILED(wic->CreateEncoder(GUID_ContainerFormatPng, nullptr, encoder.Put())) || !encoder) {
+        return false;
+    }
+    if (FAILED(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache))) {
+        return false;
+    }
+
+    ComRef<IWICBitmapFrameEncode> frame;
+    if (FAILED(encoder->CreateNewFrame(frame.Put(), nullptr)) || !frame) {
+        return false;
+    }
+    if (FAILED(frame->Initialize(nullptr))) {
+        return false;
+    }
+    if (FAILED(frame->SetSize(static_cast<UINT>(w), static_cast<UINT>(h)))) {
+        return false;
+    }
+    WICPixelFormatGUID pixFmt = GUID_WICPixelFormat32bppBGRA;
+    if (FAILED(frame->SetPixelFormat(&pixFmt))) {
+        return false;
+    }
+    const UINT stride = static_cast<UINT>(w) * 4u;
+    if (FAILED(frame->WritePixels(static_cast<UINT>(h), stride, static_cast<UINT>(totalBytes), px))) {
+        return false;
+    }
+    if (FAILED(frame->Commit()) || FAILED(encoder->Commit())) {
+        return false;
+    }
+
+    outW = w;
+    outH = h;
+    return true;
+}
 
 constexpr DWORD kDwmUseImmersiveDarkMode   = 20;
 constexpr DWORD kDwmWindowCornerPreference = 33;
@@ -519,8 +691,12 @@ MainWindow::MainWindow() {
             speedTestEngine_.CancelAsync();
         }
         if (sidebarIdx == TweaksView::kSidebarHyperCoreIndex) {
-            if (!hyperCoreBusy_) {
-                EnqueueUtilityHyperCoreLoad();
+            if (!hyperCoreBusy_ && !hcCatalogLoaded_) {
+                EnqueueHyperCoreOnboardingScan(true);
+            } else if (!hyperCoreBusy_ && tweaksView_) {
+                tweaksView_->HyperCoreView().SetLayerStack(
+                    HyperCoreOrchestrator::Instance().GetLayerStackInfo()
+                );
             }
         } else if (sidebarIdx == TweaksView::kSidebarDnsIndex) {
             if (!dnsLoaded_ && !dnsBenchmarking_ && dnsApplyingId_.empty()) {
@@ -571,6 +747,53 @@ MainWindow::MainWindow() {
     });
     {
         HyperCoreSubViewCallbacks hc{};
+        hc.onRescanMachine = [this]() {
+            EnqueueHyperCoreOnboardingScan(true);
+        };
+        hc.onDraftChanged = [this](const std::vector<HyperCorePlanItem>& draftItems) {
+            EnqueueHyperCoreForecastDraft(draftItems);
+        };
+        hc.onApplyPlan = [this](const std::vector<HyperCorePlanItem>& draftItems, bool createVss) {
+            EnqueueHyperCoreApplyPlan(draftItems, createVss);
+        };
+        hc.onContinueApplyWithoutVss = [this](const std::vector<HyperCorePlanItem>& draftItems) {
+            EnqueueHyperCoreApplyPlan(draftItems, false);
+        };
+        hc.onCancelApply = [this]() {
+            hcApplyCancel_.store(true, std::memory_order_release);
+            VoltHybridVssEngine::RequestCancel();
+            if (tweaksView_) {
+                tweaksView_->HyperCoreView().SetBusy(true, L"Đang dừng an toàn sau bước hiện tại...");
+            }
+            if (hwnd_) {
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+        };
+        hc.onPeelHyperCore = [this]() {
+            EnqueueHyperCorePeelLayer();
+        };
+        hc.onRestoreAllOriginal = [this]() {
+            EnqueueHyperCoreRestoreAll();
+        };
+        hc.onReapplyDrifted = [this]() {
+            EnqueueHyperCoreReapplyDrifted();
+        };
+        hc.onRunBenchmark = [this]() {
+            EnqueueHyperCoreRunBenchmark();
+        };
+        hc.onRunFpsBenchmark = [this]() {
+            EnqueueHyperCoreRunFps30s();
+        };
+        hc.onExportReport = [this]() {
+            EnqueueHyperCoreExportReport();
+        };
+        hc.onRebootToBios = [this]() {
+            EnqueueProToolsRebootBios();
+        };
+        hc.onRestartNow = [this]() {
+            EnqueueHyperCoreRestartNow();
+        };
+        // Legacy compatibility callbacks
         hc.onCreateVssBefore = [this]() {
             EnqueueHybridVssCreate(L"Truoc_khi_bat_HYPERCORE");
         };
@@ -578,23 +801,7 @@ MainWindow::MainWindow() {
             EnqueueUtilityDeepKernelApply(sel);
         };
         hc.onRollbackAll = [this]() {
-            bool hasVoltPoint = false;
-            for (const auto& pt : cachedHybridPoints_) {
-                if (pt.protection != HybridProtectionKind::WindowsVss) {
-                    hasVoltPoint = true;
-                    break;
-                }
-            }
-            if (hasVoltPoint && repairView_) {
-                SwitchTab(6);
-                repairView_->SetActiveMode(0);
-                repairView_->OpenRestoreModalForBaselineOrLatest();
-                if (hwnd_) {
-                    ::InvalidateRect(hwnd_, nullptr, FALSE);
-                }
-            } else {
-                EnqueueUtilityDeepKernelRollback();
-            }
+            EnqueueHyperCoreRestoreAll();
         };
         hc.onLockedNotice = [this](const std::wstring& reason) {
             ToastNotice(L"Đã khóa bảo vệ Wi-Fi / Driver", reason, ToastKind::Info);
@@ -1293,10 +1500,12 @@ bool MainWindow::Create(HINSTANCE hInstance,
                         int nCmdShow,
                         bool startMinimized,
                         bool forceAuth,
-                        std::wstring updatedToVersion) {
+                        std::wstring updatedToVersion,
+                        std::wstring openHyperCoreCapturePng) {
     hInstance_          = hInstance;
     forceAuthScreen_    = forceAuth;
     updatedToBannerVer_ = std::move(updatedToVersion);
+    hcCapturePngPath_   = std::move(openHyperCoreCapturePng);
     wakeMsg_            = ::RegisterWindowMessageW(kWakeMessageName);
 
     if (!CreateDeviceIndependentResources()) {
@@ -1413,6 +1622,34 @@ bool MainWindow::Create(HINSTANCE hInstance,
         tweaksView_->SetWarnRestorePointBeforeRisky(appSettings_.warnRestorePointBeforeRisky);
     }
     UpdateCleanReminderState();
+
+    if (!hcCapturePngPath_.empty()) {
+        // Explicit dev verification mode (--open-hypercore-capture=<pngPath>):
+        // Jump straight to MainApp -> Tweaks -> HyperCore Machine Map, settle onboarding,
+        // measure live 1.25s idle CPU, capture PNG, log wave52_gui_capture.log, and close cleanly.
+        appStage_             = AppStage::MainApp;
+        prevStage_            = AppStage::MainApp;
+        stageTransActive_     = false;
+        stageTransElapsed_    = 0.0f;
+        startMinimizedLaunch_ = false;
+        hcCapturePhase_       = 1;
+        hcCaptureStartTick_   = ::GetTickCount64();
+
+        EnsureMainAppInitialized();
+        SwitchTab(2);
+        if (tweaksView_) {
+            tweaksView_->SelectSidebarSection(TweaksView::kSidebarHyperCoreIndex);
+        }
+        EnqueueHyperCoreOnboardingScan(true);
+
+        ::ShowWindow(hwnd_, SW_SHOWNORMAL);
+        ::UpdateWindow(hwnd_);
+        windowFocused_ = (::GetForegroundWindow() == hwnd_);
+        UpdateHomeLiveTimerState();
+        EnsureAnimPacer();
+        ::SetTimer(hwnd_, kHyperCoreCaptureTimerId, 200u, nullptr);
+        return true;
+    }
 
     appStage_             = AppStage::Splash;
     prevStage_            = AppStage::Splash;
@@ -1847,6 +2084,10 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 tweaksView_->ProToolsView().SetCoreUsage(ProToolsEngine::Instance().SamplePerCoreUsage());
                 SyncProToolsLiveStatesToView();
                 ::InvalidateRect(hwnd_, nullptr, FALSE);
+                return 0;
+            }
+            if (wParam == kHyperCoreCaptureTimerId) {
+                HandleHyperCoreCaptureTimer();
                 return 0;
             }
             return 0;
@@ -2514,6 +2755,28 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             return ::DefWindowProcW(hwnd_, msg, wParam, lParam);
         }
 
+        case WM_KEYUP: {
+            if (appStage_ == AppStage::MainApp &&
+                !legalModal_.IsOpen() &&
+                !updateModal_.IsOpen() &&
+                !deepCleanerModal_.IsOpen()) {
+                if (ViewBase* view = ActiveView()) {
+                    if (view->OnKeyUp(wParam)) {
+                        if (view->NeedsAnimation()) {
+                            EnsureAnimPacer();
+                        } else {
+                            StopAnimPacerIfIdle();
+                        }
+                        if (hwnd_) {
+                            ::InvalidateRect(hwnd_, nullptr, FALSE);
+                        }
+                        return 0;
+                    }
+                }
+            }
+            return ::DefWindowProcW(hwnd_, msg, wParam, lParam);
+        }
+
         case kWmProbeDone: {
             OnHardwareProbeDone();
             return 0;
@@ -2601,6 +2864,11 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case kWmUpdateDownloadDone: {
             OnUpdateDownloadDone();
+            return 0;
+        }
+
+        case kWmHyperCoreProgress: {
+            OnHyperCoreProgress();
             return 0;
         }
 
@@ -6008,6 +6276,11 @@ void MainWindow::OnTurboDone() {
                 if (homeView_) {
                     homeView_->SetTurboActive(ev.turboStatus.active);
                 }
+                if (tweaksView_) {
+                    tweaksView_->HyperCoreView().SetLayerStack(
+                        HyperCoreOrchestrator::Instance().GetLayerStackInfo()
+                    );
+                }
                 if (ev.turboStatus.active) {
                     RegisterTurboRestoreHotkey();
                     UpdateTrayTooltip();
@@ -6036,6 +6309,11 @@ void MainWindow::OnTurboDone() {
                 }
                 if (homeView_) {
                     homeView_->SetTurboActive(boostEngine_.IsActive());
+                }
+                if (tweaksView_) {
+                    tweaksView_->HyperCoreView().SetLayerStack(
+                        HyperCoreOrchestrator::Instance().GetLayerStackInfo()
+                    );
                 }
                 toastManager_.FinishSuccess(
                     ev.requestId,
@@ -6909,6 +7187,222 @@ void MainWindow::StartUtilityWorkerThread() {
                 case UtilityRequestKind::HyperCoreDriftResumeCheck: {
                     ev.hcDriftReport    = HyperCoreOrchestrator::Instance().RunDriftCheckSync();
                     ev.hasHcDriftReport = true;
+                    break;
+                }
+                case UtilityRequestKind::HyperCoreOnboardingScan: {
+                    auto& orch = HyperCoreOrchestrator::Instance();
+                    const HardwareProfile hwProf = HardwareProfileDetector::Refresh();
+                    const HardwareSnapshot hw    = HardwareProbe::CaptureSync();
+                    const CompatReport compat    = orch.RunCompatScanSync();
+                    const DriftReport drift      = orch.RunDriftCheckSync();
+                    const HealthGateReport hg    = orch.RunHealthGateOnceSync();
+                    auto catalog                 = orch.BuildLiveCatalogSync(tweakEngine_, hw, &compat, &drift);
+
+                    ev.hwProfile             = hwProf;
+                    ev.hasHwProfile          = true;
+                    ev.hcHwSnapshot          = hw;
+                    ev.hcGameSummary         = HyperCoreOrchestrator::BuildGameConfigSummarySync();
+                    ev.hcBiosRecs            = HyperCoreOrchestrator::BuildBiosRecommendationsSync(hw);
+                    ev.hasHcHwContext        = true;
+                    ev.hcCompatReport        = compat;
+                    ev.hasHcCompatReport     = true;
+                    ev.hcDriftReport         = drift;
+                    ev.hasHcDriftReport      = true;
+                    ev.hcHealthReport        = hg;
+                    ev.hasHcHealthReport     = true;
+                    ev.hcMachineRec          = HyperCoreOrchestrator::BuildMachineRecommendationSentence(catalog, hw);
+                    ev.hcRecPreset           = RecommendPresetForHardware(hw, hwProf, compat);
+                    ev.hcForecast            = orch.ForecastProcessDeltaSync(catalog);
+                    ev.hasHcForecast         = true;
+                    ev.hcCatalogItems        = std::move(catalog);
+                    ev.hasHcCatalog          = true;
+                    ev.hcLayerStack          = orch.GetLayerStackInfo();
+                    ev.hasHcLayerStack       = true;
+                    ev.hcTelemetryBefore     = HyperCoreBenchmark::CaptureTelemetrySync(false, nullptr, false);
+                    ev.hasHcTelemetryBefore  = true;
+                    ev.hcPresentMonAvail     = HyperCoreBenchmark::IsPresentMonAvailable();
+                    ev.hasHcPresentMon       = true;
+                    ev.hcAnimateOnboarding   = req.hcAnimateOnboarding;
+                    break;
+                }
+                case UtilityRequestKind::HyperCoreForecastDraft: {
+                    ev.hcForecast    = HyperCoreOrchestrator::Instance().ForecastProcessDeltaSync(req.hcDraftItems);
+                    ev.hasHcForecast = true;
+                    ev.hcForecastGen = req.hcForecastGen;
+                    break;
+                }
+                case UtilityRequestKind::HyperCoreApplyPlan: {
+                    auto& orch = HyperCoreOrchestrator::Instance();
+                    hcApplyCancel_.store(false, std::memory_order_release);
+                    VoltHybridVssEngine::ResetCancel();
+
+                    auto postHcProg = [this, targetHwnd](const HyperCoreApplyProgress& p) {
+                        {
+                            std::lock_guard<std::mutex> lk(hcProgressMutex_);
+                            pendingHcProgress_ = p;
+                        }
+                        if (!closing_.load() && targetHwnd) {
+                            ::PostMessageW(targetHwnd, kWmHyperCoreProgress, 0, 0);
+                        }
+                    };
+
+                    // 1. Capture live Before telemetry
+                    ev.hcTelemetryBefore    = HyperCoreBenchmark::CaptureTelemetrySync(false, &hcApplyCancel_, false);
+                    ev.hasHcTelemetryBefore = true;
+
+                    // 2. Mandatory VSS guard when autoCreateVss is ON — NEVER silently skip!
+                    if (req.hcCreateVssBefore) {
+                        postHcProg(HyperCoreApplyProgress{
+                            0,
+                            static_cast<int>(req.hcDraftItems.size()),
+                            "vss_create",
+                            HyperCoreZoneId::WindowsCore,
+                            L"Đang tạo điểm khôi phục an toàn (VOLT + VSS)..."
+                        });
+                        const HybridOpResult vssRes =
+                            VoltHybridVssEngine::CreateBackupSync(L"VOLT_Before_HyperCore");
+                        if (!vssRes.success) {
+                            ev.hcVssFailed     = true;
+                            ev.hcVssFailReason = !vssRes.detail.empty() ? vssRes.detail : vssRes.message;
+                            if (ev.hcVssFailReason.empty()) {
+                                ev.hcVssFailReason = L"Không thể tạo điểm khôi phục hệ thống trước khi áp dụng.";
+                            }
+                            break;
+                        }
+                    }
+
+                    // 3. Apply draft plan cleanly with live step callbacks & cancel flag
+                    const HyperCoreApplyResult applyRes =
+                        orch.ApplyDraftPlanSync(tweakEngine_, req.hcDraftItems, postHcProg, &hcApplyCancel_);
+                    ev.hcApplyResult    = applyRes;
+                    ev.hasHcApplyResult = true;
+
+                    // 4. Capture live After telemetry (with real QPC jitter)
+                    ev.hcTelemetryAfter = HyperCoreBenchmark::CaptureTelemetrySync(
+                        true, &hcApplyCancel_, applyRes.needsReboot);
+                    ev.hasHcTelemetryAfter = true;
+
+                    // 5. Refresh live catalog, stack, drift, compat, and TweaksView/HomeView counts
+                    (void)tweakEngine_.VerifyAllStatesFast();
+                    (void)tweakEngine_.WriteAuditLog();
+                    ev.tweakItems       = tweakEngine_.GetItemsSnapshot();
+                    ev.adaptiveSummary  = tweakEngine_.GetAdaptiveSummary();
+                    ev.activeTweakCount = tweakEngine_.GetActiveCount();
+                    ev.totalTweakCount  = tweakEngine_.GetTotalCount();
+                    ev.groupActive      = tweakEngine_.GetGroupActiveCounts();
+                    ev.groupTotal       = tweakEngine_.GetGroupTotalCounts();
+                    ev.hasResyncedTweaks = true;
+
+                    const HardwareProfile hwProf = HardwareProfileDetector::GetCached();
+                    const HardwareSnapshot hw    = HardwareProbe::DetectFast();
+                    const CompatReport compat    = orch.RunCompatScanSync();
+                    const DriftReport drift      = orch.RunDriftCheckSync();
+                    auto catalog                 = orch.BuildLiveCatalogSync(tweakEngine_, hw, &compat, &drift);
+
+                    ev.hcCompatReport    = compat;
+                    ev.hasHcCompatReport = true;
+                    ev.hcDriftReport     = drift;
+                    ev.hasHcDriftReport  = true;
+                    ev.hcMachineRec      = HyperCoreOrchestrator::BuildMachineRecommendationSentence(catalog, hw);
+                    ev.hcRecPreset       = RecommendPresetForHardware(hw, hwProf, compat);
+                    ev.hcForecast        = orch.ForecastProcessDeltaSync(catalog);
+                    ev.hasHcForecast     = true;
+                    ev.hcCatalogItems    = std::move(catalog);
+                    ev.hasHcCatalog      = true;
+                    ev.hcLayerStack      = orch.GetLayerStackInfo();
+                    ev.hasHcLayerStack   = true;
+                    break;
+                }
+                case UtilityRequestKind::HyperCorePeelLayer:
+                case UtilityRequestKind::HyperCoreRestoreAll:
+                case UtilityRequestKind::HyperCoreReapplyDrifted: {
+                    auto& orch = HyperCoreOrchestrator::Instance();
+                    hcApplyCancel_.store(false, std::memory_order_release);
+
+                    auto postHcProg = [this, targetHwnd](const HyperCoreApplyProgress& p) {
+                        {
+                            std::lock_guard<std::mutex> lk(hcProgressMutex_);
+                            pendingHcProgress_ = p;
+                        }
+                        if (!closing_.load() && targetHwnd) {
+                            ::PostMessageW(targetHwnd, kWmHyperCoreProgress, 0, 0);
+                        }
+                    };
+
+                    if (req.kind == UtilityRequestKind::HyperCorePeelLayer) {
+                        ev.hcApplyResult = orch.PeelHyperCoreLayerSync(postHcProg);
+                    } else if (req.kind == UtilityRequestKind::HyperCoreRestoreAll) {
+                        ev.hcApplyResult = orch.RestoreAllLayersToOriginalSync(postHcProg);
+                    } else {
+                        const HardwareSnapshot hwCur = HardwareProbe::DetectFast();
+                        const CompatReport cpCur     = orch.RunCompatScanSync();
+                        const DriftReport drCur      = orch.RunDriftCheckSync();
+                        const auto catCur            = orch.BuildLiveCatalogSync(tweakEngine_, hwCur, &cpCur, &drCur);
+                        ev.hcApplyResult             = orch.ApplyDriftedItemsSync(
+                            tweakEngine_, catCur, postHcProg, &hcApplyCancel_);
+                    }
+                    ev.hasHcApplyResult = true;
+
+                    (void)tweakEngine_.VerifyAllStatesFast();
+                    (void)tweakEngine_.WriteAuditLog();
+                    ev.tweakItems        = tweakEngine_.GetItemsSnapshot();
+                    ev.adaptiveSummary   = tweakEngine_.GetAdaptiveSummary();
+                    ev.activeTweakCount  = tweakEngine_.GetActiveCount();
+                    ev.totalTweakCount   = tweakEngine_.GetTotalCount();
+                    ev.groupActive       = tweakEngine_.GetGroupActiveCounts();
+                    ev.groupTotal        = tweakEngine_.GetGroupTotalCounts();
+                    ev.hasResyncedTweaks = true;
+
+                    const HardwareProfile hwProf = HardwareProfileDetector::GetCached();
+                    const HardwareSnapshot hw    = HardwareProbe::DetectFast();
+                    const CompatReport compat    = orch.RunCompatScanSync();
+                    const DriftReport drift      = orch.RunDriftCheckSync();
+                    const HealthGateReport hg    = orch.RunHealthGateOnceSync();
+                    auto catalog                 = orch.BuildLiveCatalogSync(tweakEngine_, hw, &compat, &drift);
+
+                    ev.hcHealthReport    = hg;
+                    ev.hasHcHealthReport = true;
+                    ev.hcCompatReport    = compat;
+                    ev.hasHcCompatReport = true;
+                    ev.hcDriftReport     = drift;
+                    ev.hasHcDriftReport  = true;
+                    ev.hcMachineRec      = HyperCoreOrchestrator::BuildMachineRecommendationSentence(catalog, hw);
+                    ev.hcRecPreset       = RecommendPresetForHardware(hw, hwProf, compat);
+                    ev.hcForecast        = orch.ForecastProcessDeltaSync(catalog);
+                    ev.hasHcForecast     = true;
+                    ev.hcCatalogItems    = std::move(catalog);
+                    ev.hasHcCatalog      = true;
+                    ev.hcLayerStack      = orch.GetLayerStackInfo();
+                    ev.hasHcLayerStack   = true;
+                    ev.hcTelemetryAfter  = HyperCoreBenchmark::CaptureTelemetrySync(
+                        false, nullptr, ev.hcApplyResult.needsReboot);
+                    ev.hasHcTelemetryAfter = true;
+                    break;
+                }
+                case UtilityRequestKind::HyperCoreRunBenchmark: {
+                    hcApplyCancel_.store(false, std::memory_order_release);
+                    ev.hcTelemetryAfter = HyperCoreBenchmark::CaptureTelemetrySync(
+                        true, &hcApplyCancel_, hcAnyAppliedNeedsReboot_);
+                    ev.hasHcTelemetryAfter = true;
+                    ev.hcPresentMonAvail   = HyperCoreBenchmark::IsPresentMonAvailable();
+                    ev.hasHcPresentMon     = true;
+                    break;
+                }
+                case UtilityRequestKind::HyperCoreRunFps30s: {
+                    hcApplyCancel_.store(false, std::memory_order_release);
+                    ev.hcFpsResult    = HyperCoreBenchmark::MeasureGameFps30sSync(L"", 30, &hcApplyCancel_);
+                    ev.hasHcFpsResult = true;
+                    break;
+                }
+                case UtilityRequestKind::HyperCoreExportReport: {
+                    ev.hcReportResult    = HyperCoreBenchmark::ExportReportSync(req.hcReportReq);
+                    ev.hasHcReportResult = true;
+                    break;
+                }
+                case UtilityRequestKind::HyperCoreRestartNow: {
+                    std::wstring detail;
+                    ev.hcRestartBannerOk     = VoltHybridVssEngine::TriggerWindowsBlueRestartBanner10s(&detail);
+                    ev.hcRestartBannerDetail = std::move(detail);
                     break;
                 }
             }
@@ -8108,6 +8602,380 @@ void MainWindow::EnqueueHyperCoreDriftResumeCheck() {
         utilityQueue_.push_back(std::move(req));
     }
     utilityQueueCv_.notify_one();
+}
+
+void MainWindow::EnqueueHyperCoreOnboardingScan(bool animateOnboarding) {
+    if (closing_.load() || hyperCoreBusy_) {
+        return;
+    }
+    hyperCoreBusy_ = true;
+    if (tweaksView_) {
+        tweaksView_->HyperCoreView().SetBusy(true, L"Đang đọc phần cứng và trạng thái máy thật...");
+    }
+    UtilityRequest req{};
+    req.requestId           = nextRequestId_++;
+    req.kind                = UtilityRequestKind::HyperCoreOnboardingScan;
+    req.hcAnimateOnboarding = animateOnboarding;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueHyperCoreForecastDraft(std::vector<HyperCorePlanItem> draftItems) {
+    if (closing_.load()) {
+        return;
+    }
+    const uint64_t gen = ++hcForecastGen_;
+    UtilityRequest req{};
+    req.requestId     = nextRequestId_++;
+    req.kind          = UtilityRequestKind::HyperCoreForecastDraft;
+    req.hcDraftItems  = std::move(draftItems);
+    req.hcForecastGen = gen;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        // Coalesce pending stale forecast requests so rapid slider dragging stays instant
+        for (auto it = utilityQueue_.begin(); it != utilityQueue_.end(); ) {
+            if (it->kind == UtilityRequestKind::HyperCoreForecastDraft) {
+                it = utilityQueue_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+}
+
+void MainWindow::EnqueueHyperCoreApplyPlan(std::vector<HyperCorePlanItem> draftItems, bool createVss) {
+    if (closing_.load() || hyperCoreBusy_) {
+        return;
+    }
+    hyperCoreBusy_ = true;
+    hcApplyCancel_.store(false, std::memory_order_release);
+    const uint64_t reqId = nextRequestId_++;
+    if (tweaksView_) {
+        tweaksView_->HyperCoreView().SetVssFailedPrompt(false);
+        tweaksView_->HyperCoreView().SetBusy(
+            true,
+            createVss ? L"Đang tạo điểm khôi phục an toàn (VOLT + VSS)..." : L"Đang áp dụng kế hoạch HyperCore..."
+        );
+    }
+    EnsureAnimPacer();
+    ToastLoading(
+        reqId,
+        L"Đang áp dụng kế hoạch HyperCore...",
+        createVss ? L"Tạo điểm khôi phục VOLT + VSS trước khi thay đổi" : L"Bỏ qua VSS theo lựa chọn người dùng"
+    );
+
+    UtilityRequest req{};
+    req.requestId         = reqId;
+    req.kind              = UtilityRequestKind::HyperCoreApplyPlan;
+    req.hcDraftItems      = std::move(draftItems);
+    req.hcCreateVssBefore = createVss;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueHyperCorePeelLayer() {
+    if (closing_.load() || hyperCoreBusy_) {
+        return;
+    }
+    hyperCoreBusy_ = true;
+    const uint64_t reqId = nextRequestId_++;
+    if (tweaksView_) {
+        tweaksView_->HyperCoreView().SetBusy(true, L"Đang bóc lớp HyperCore về trạng thái trước...");
+    }
+    EnsureAnimPacer();
+    ToastLoading(reqId, L"Đang bóc lớp HyperCore...", L"Khôi phục chính xác về lớp bên dưới");
+
+    UtilityRequest req{};
+    req.requestId = reqId;
+    req.kind      = UtilityRequestKind::HyperCorePeelLayer;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueHyperCoreRestoreAll() {
+    if (closing_.load() || hyperCoreBusy_) {
+        return;
+    }
+    hyperCoreBusy_ = true;
+    const uint64_t reqId = nextRequestId_++;
+    if (tweaksView_) {
+        tweaksView_->HyperCoreView().SetBusy(true, L"Đang khôi phục gốc 100% toàn bộ các lớp...");
+    }
+    EnsureAnimPacer();
+    ToastLoading(reqId, L"Đang về gốc 100%...", L"Khôi phục toàn bộ thay đổi HyperCore & Overdrive");
+
+    UtilityRequest req{};
+    req.requestId = reqId;
+    req.kind      = UtilityRequestKind::HyperCoreRestoreAll;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueHyperCoreReapplyDrifted() {
+    if (closing_.load() || hyperCoreBusy_) {
+        return;
+    }
+    hyperCoreBusy_ = true;
+    const uint64_t reqId = nextRequestId_++;
+    if (tweaksView_) {
+        tweaksView_->HyperCoreView().SetBusy(true, L"Đang áp dụng lại các mục bị trôi cấu hình...");
+    }
+    EnsureAnimPacer();
+    ToastLoading(reqId, L"Đang áp dụng lại mục bị trôi...", L"");
+
+    UtilityRequest req{};
+    req.requestId = reqId;
+    req.kind      = UtilityRequestKind::HyperCoreReapplyDrifted;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueHyperCoreRunBenchmark() {
+    if (closing_.load() || hyperCoreBusy_) {
+        return;
+    }
+    hyperCoreBusy_ = true;
+    const uint64_t reqId = nextRequestId_++;
+    if (tweaksView_) {
+        tweaksView_->HyperCoreView().SetBusy(true, L"Đang đo trực tiếp thông số hệ thống & độ trễ lập lịch...");
+    }
+    ToastLoading(reqId, L"Đang đo thông số thật...", L"Đo tiến trình, RAM, Timer & Jitter QPC (~2 giây)");
+
+    UtilityRequest req{};
+    req.requestId = reqId;
+    req.kind      = UtilityRequestKind::HyperCoreRunBenchmark;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueHyperCoreRunFps30s() {
+    if (closing_.load() || hyperCoreBusy_) {
+        return;
+    }
+    hyperCoreBusy_ = true;
+    const uint64_t reqId = nextRequestId_++;
+    if (tweaksView_) {
+        tweaksView_->HyperCoreView().SetBusy(true, L"Đang đo FPS & 1% Low thực tế trong 30 giây...");
+    }
+    ToastLoading(reqId, L"Đang đo FPS & 1% Low (30s)...", L"Đọc khung hình trực tiếp qua PresentMon");
+
+    UtilityRequest req{};
+    req.requestId = reqId;
+    req.kind      = UtilityRequestKind::HyperCoreRunFps30s;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueHyperCoreExportReport() {
+    if (closing_.load() || hyperCoreBusy_) {
+        return;
+    }
+    hyperCoreBusy_ = true;
+    const uint64_t reqId = nextRequestId_++;
+    ToastLoading(reqId, L"Đang xuất báo cáo HyperCore...", L"Tạo tệp .HTML & .TXT");
+
+    UtilityRequest req{};
+    req.requestId = reqId;
+    req.kind      = UtilityRequestKind::HyperCoreExportReport;
+    req.hcReportReq.hw                    = lastHwSnapshot_;
+    req.hcReportReq.hwProfile             = hwProfile_;
+    req.hcReportReq.windowsBuild          = std::wstring(
+        lastHcDriftReport_.currentBuild.begin(), lastHcDriftReport_.currentBuild.end());
+    req.hcReportReq.appliedLevel          = tweaksView_
+        ? tweaksView_->HyperCoreView().GetCurrentDraftLevel()
+        : lastHcLayerStack_.hyperCoreLevel;
+    req.hcReportReq.appliedPreset         = tweaksView_
+        ? tweaksView_->HyperCoreView().GetActivePreset()
+        : HyperCorePreset::None;
+    req.hcReportReq.items                 = tweaksView_
+        ? tweaksView_->HyperCoreView().GetDraftItems()
+        : lastHcCatalog_;
+    req.hcReportReq.beforeSnap            = lastHcBeforeTelemetry_;
+    req.hcReportReq.afterSnap             = lastHcAfterTelemetry_.valid
+        ? lastHcAfterTelemetry_
+        : lastHcBeforeTelemetry_;
+    req.hcReportReq.beforeFps             = lastHcBeforeFps_;
+    req.hcReportReq.afterFps              = lastHcAfterFps_;
+    req.hcReportReq.anyAppliedNeedsReboot = hcAnyAppliedNeedsReboot_;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueHyperCoreRestartNow() {
+    if (closing_.load()) {
+        return;
+    }
+    const uint64_t reqId = nextRequestId_++;
+    ToastLoading(reqId, L"Đang kích hoạt khởi động lại Windows...", L"Hiển thị thông báo đếm ngược 10 giây");
+    UtilityRequest req{};
+    req.requestId = reqId;
+    req.kind      = UtilityRequestKind::HyperCoreRestartNow;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+}
+
+void MainWindow::OnHyperCoreProgress() {
+    HyperCoreApplyProgress prog{};
+    {
+        std::lock_guard<std::mutex> lk(hcProgressMutex_);
+        prog = pendingHcProgress_;
+    }
+    if (tweaksView_) {
+        tweaksView_->HyperCoreView().SetApplyProgress(prog);
+    }
+    EnsureAnimPacer();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::HandleHyperCoreCaptureTimer() {
+    if (hcCapturePngPath_.empty() || !hwnd_) {
+        if (hwnd_) {
+            ::KillTimer(hwnd_, kHyperCoreCaptureTimerId);
+        }
+        return;
+    }
+
+    const ULONGLONG nowTick = ::GetTickCount64();
+    const bool settled =
+        hcCatalogLoaded_ &&
+        !hyperCoreBusy_ &&
+        !probeRunning_.load(std::memory_order_acquire) &&
+        !tabTransActive_ &&
+        !toastManager_.NeedsAnimation() &&
+        (!tweaksView_ || !tweaksView_->NeedsAnimation());
+    const bool timedOut = (nowTick - hcCaptureStartTick_) >= 12000ULL;
+
+    if (hcCapturePhase_ == 1) {
+        if (!settled && !timedOut) {
+            return;
+        }
+        // Wait an extra 500ms after onboarding draw-in settles so all 9 nodes + CPU Detail Drawer are 100% static
+        hcCapturePhase_ = 2;
+        ::SetTimer(hwnd_, kHyperCoreCaptureTimerId, 500u, nullptr);
+        return;
+    }
+
+    if (hcCapturePhase_ == 2) {
+        if (!settled && !timedOut) {
+            hcCapturePhase_ = 1;
+            ::SetTimer(hwnd_, kHyperCoreCaptureTimerId, 200u, nullptr);
+            return;
+        }
+
+        // Force one crisp final draw before starting the silent 1.25s idle CPU window
+        StopAnimPacerIfIdle();
+        ::RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
+
+        FILETIME ct{}, et{};
+        ::GetProcessTimes(::GetCurrentProcess(), &ct, &et, &hcCaptureKernelStart_, &hcCaptureUserStart_);
+        hcCaptureIdleStartTick_ = ::GetTickCount64();
+        hcCapturePhase_         = 3;
+        ::SetTimer(hwnd_, kHyperCoreCaptureTimerId, 1250u, nullptr);
+        return;
+    }
+
+    if (hcCapturePhase_ == 3) {
+        ::KillTimer(hwnd_, kHyperCoreCaptureTimerId);
+        hcCapturePhase_ = 4;
+
+        FILETIME ct{}, et{}, ktEnd{}, utEnd{};
+        ::GetProcessTimes(::GetCurrentProcess(), &ct, &et, &ktEnd, &utEnd);
+        const ULONGLONG wallMs = (std::max)(1ULL, ::GetTickCount64() - hcCaptureIdleStartTick_);
+        const uint64_t deltaCpu100ns =
+            (FileTimeToU64(ktEnd) - FileTimeToU64(hcCaptureKernelStart_)) +
+            (FileTimeToU64(utEnd) - FileTimeToU64(hcCaptureUserStart_));
+
+        SYSTEM_INFO si{};
+        ::GetSystemInfo(&si);
+        const double logicalCpus = (si.dwNumberOfProcessors > 0U)
+            ? static_cast<double>(si.dwNumberOfProcessors)
+            : 1.0;
+        const double singleCorePct =
+            (static_cast<double>(deltaCpu100ns) / (static_cast<double>(wallMs) * 10000.0)) * 100.0;
+        const double totalCpuPct = singleCorePct / logicalCpus;
+
+        int capW = 0;
+        int capH = 0;
+        const bool capOk = CaptureWindowToPngSync(hwnd_, hcCapturePngPath_, capW, capH);
+        const bool animAtIdle = NeedsAnim();
+
+        std::wstring cfgDir = BackupManager::Instance().GetConfigDir();
+        if (!cfgDir.empty() && cfgDir.back() != L'\\') {
+            cfgDir.push_back(L'\\');
+        }
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(4);
+        oss << "=== VOLT v3.0 Wave 52 Live GUI Capture & Idle CPU Audit ===\n";
+        oss << "CapturePng=" << WideToUtf8Simple(hcCapturePngPath_) << "\n";
+        oss << "CaptureOk=" << (capOk ? 1 : 0) << "\n";
+        oss << "Width=" << capW << "\n";
+        oss << "Height=" << capH << "\n";
+        oss << "CatalogLoaded=" << (hcCatalogLoaded_ ? 1 : 0) << "\n";
+        oss << "NeedsAnimationAtIdle=" << (animAtIdle ? 1 : 0) << "\n";
+        oss << "IdleWindowMs=" << wallMs << "\n";
+        oss << "LogicalCpus=" << static_cast<int>(logicalCpus) << "\n";
+        oss << "IdleCpuPct=" << totalCpuPct << "\n";
+        oss << "IdleCpuSingleCorePct=" << singleCorePct << "\n";
+        (void)AtomicWriteUtf8File(cfgDir + L"wave52_gui_capture.log", oss.str());
+
+        forceExit_ = true;
+        ::PostMessageW(hwnd_, WM_CLOSE, 0, 0);
+    }
 }
 
 void MainWindow::EnqueueUtilityDeepKernelApply(const DeepKernelSelection& sel) {
@@ -10089,38 +10957,49 @@ void MainWindow::OnUtilityDone() {
             case UtilityRequestKind::HyperCoreStage1StartupAudit: {
                 if (ev.hasHcHealthReport) {
                     lastHcHealthReport_ = ev.hcHealthReport;
+                    if (tweaksView_) {
+                        tweaksView_->HyperCoreView().SetHealthGateReport(lastHcHealthReport_);
+                    }
                 }
                 if (ev.hasHcDriftReport) {
                     lastHcDriftReport_ = ev.hcDriftReport;
+                    if (tweaksView_) {
+                        tweaksView_->HyperCoreView().SetDriftReport(lastHcDriftReport_);
+                    }
                 }
                 if (ev.hasHcCompatReport) {
                     lastHcCompatReport_ = ev.hcCompatReport;
+                    if (tweaksView_) {
+                        tweaksView_->HyperCoreView().SetCompatReport(lastHcCompatReport_);
+                    }
                 }
 
-                if (ev.hasHcHealthReport &&
-                    (ev.hcHealthReport.needsAttention || ev.hcHealthReport.pendingValidation)) {
-                    const std::wstring detail = !ev.hcHealthReport.summary.empty()
-                        ? ev.hcHealthReport.summary
-                        : L"Mở Tối Ưu → HyperCore và bấm \"Khôi phục lớp vừa áp\" nếu gặp lỗi sau khi áp tối ưu.";
-                    ToastNotice(
-                        L"Cảnh báo kiểm tra sau khởi động",
-                        detail,
-                        ToastKind::Warn
-                    );
-                } else if (ev.hasHcHealthReport && ev.hcHadPendingValidation && !ev.hcHealthReport.needsAttention) {
-                    ToastNotice(
-                        L"Kiểm tra sau khởi động đạt chuẩn",
-                        ev.hcHealthReport.summary,
-                        ToastKind::SuccessOn
-                    );
-                } else if (ev.hasHcDriftReport &&
-                           (ev.hcDriftReport.windowsBuildChanged || !ev.hcDriftReport.driftedItemIds.empty())) {
-                    // NEVER auto-reapply on drift — notify user only
-                    ToastNotice(
-                        L"Phát hiện cấu hình HyperCore bị trôi",
-                        ev.hcDriftReport.summary,
-                        ToastKind::Warn
-                    );
+                if (hcCapturePngPath_.empty()) {
+                    if (ev.hasHcHealthReport &&
+                        (ev.hcHealthReport.needsAttention || ev.hcHealthReport.pendingValidation)) {
+                        const std::wstring detail = !ev.hcHealthReport.summary.empty()
+                            ? ev.hcHealthReport.summary
+                            : L"Mở Tối Ưu → HyperCore và bấm \"Khôi phục lớp vừa áp\" nếu gặp lỗi sau khi áp tối ưu.";
+                        ToastNotice(
+                            L"Cảnh báo kiểm tra sau khởi động",
+                            detail,
+                            ToastKind::Warn
+                        );
+                    } else if (ev.hasHcHealthReport && ev.hcHadPendingValidation && !ev.hcHealthReport.needsAttention) {
+                        ToastNotice(
+                            L"Kiểm tra sau khởi động đạt chuẩn",
+                            ev.hcHealthReport.summary,
+                            ToastKind::SuccessOn
+                        );
+                    } else if (ev.hasHcDriftReport &&
+                               (ev.hcDriftReport.windowsBuildChanged || !ev.hcDriftReport.driftedItemIds.empty())) {
+                        // NEVER auto-reapply on drift — notify user only
+                        ToastNotice(
+                            L"Phát hiện cấu hình HyperCore bị trôi",
+                            ev.hcDriftReport.summary,
+                            ToastKind::Warn
+                        );
+                    }
                 }
                 break;
             }
@@ -10129,6 +11008,9 @@ void MainWindow::OnUtilityDone() {
                 hcDriftCheckBusy_ = false;
                 if (ev.hasHcDriftReport) {
                     lastHcDriftReport_ = ev.hcDriftReport;
+                    if (tweaksView_) {
+                        tweaksView_->HyperCoreView().SetDriftReport(lastHcDriftReport_);
+                    }
                     if (ev.hcDriftReport.windowsBuildChanged || !ev.hcDriftReport.driftedItemIds.empty()) {
                         // NEVER auto-reapply on wake from sleep — update status & notify only
                         ToastNotice(
@@ -10137,6 +11019,376 @@ void MainWindow::OnUtilityDone() {
                             ToastKind::Warn
                         );
                     }
+                }
+                break;
+            }
+
+            case UtilityRequestKind::HyperCoreOnboardingScan: {
+                hyperCoreBusy_   = false;
+                hcCatalogLoaded_ = true;
+                if (ev.hasHwProfile) {
+                    hwProfile_ = ev.hwProfile;
+                }
+                if (ev.hasHcHealthReport) {
+                    lastHcHealthReport_ = ev.hcHealthReport;
+                }
+                if (ev.hasHcDriftReport) {
+                    lastHcDriftReport_ = ev.hcDriftReport;
+                }
+                if (ev.hasHcCompatReport) {
+                    lastHcCompatReport_ = ev.hcCompatReport;
+                }
+                if (ev.hasHcLayerStack) {
+                    lastHcLayerStack_ = ev.hcLayerStack;
+                }
+                if (ev.hasHcCatalog) {
+                    lastHcCatalog_ = ev.hcCatalogItems;
+                }
+                if (ev.hasHcTelemetryBefore) {
+                    lastHcBeforeTelemetry_ = ev.hcTelemetryBefore;
+                }
+                if (tweaksView_) {
+                    auto& hcView = tweaksView_->HyperCoreView();
+                    hcView.SetBusy(false);
+                    if (ev.hasHcHwContext) {
+                        hcView.SetHardwareContext(ev.hcHwSnapshot, hwProfile_, ev.hcGameSummary, ev.hcBiosRecs);
+                    }
+                    if (ev.hasHcHealthReport) {
+                        hcView.SetHealthGateReport(lastHcHealthReport_);
+                    }
+                    if (ev.hasHcDriftReport) {
+                        hcView.SetDriftReport(lastHcDriftReport_);
+                    }
+                    if (ev.hasHcCompatReport) {
+                        hcView.SetCompatReport(lastHcCompatReport_);
+                    }
+                    if (ev.hasHcLayerStack) {
+                        hcView.SetLayerStack(lastHcLayerStack_);
+                    }
+                    if (ev.hasHcPresentMon) {
+                        hcView.SetPresentMonAvailable(ev.hcPresentMonAvail);
+                    }
+                    if (ev.hasHcTelemetryBefore) {
+                        hcView.SetTelemetryBefore(lastHcBeforeTelemetry_);
+                    }
+                    if (ev.hasHcCatalog) {
+                        hcView.SetCatalogData(std::move(ev.hcCatalogItems), ev.hcMachineRec, ev.hcRecPreset);
+                    }
+                    if (ev.hasHcForecast) {
+                        hcView.SetForecast(ev.hcForecast);
+                    }
+                    if (ev.hcAnimateOnboarding) {
+                        hcView.StartOnboardingScanAnimation();
+                        EnsureAnimPacer();
+                    }
+                }
+                UpdateTrayTooltip();
+                break;
+            }
+
+            case UtilityRequestKind::HyperCoreForecastDraft: {
+                if (ev.hasHcForecast && ev.hcForecastGen == hcForecastGen_ && tweaksView_) {
+                    tweaksView_->HyperCoreView().SetForecast(ev.hcForecast);
+                }
+                break;
+            }
+
+            case UtilityRequestKind::HyperCoreApplyPlan: {
+                hyperCoreBusy_ = false;
+                if (ev.hasHcTelemetryBefore) {
+                    lastHcBeforeTelemetry_ = ev.hcTelemetryBefore;
+                }
+                if (ev.hcVssFailed) {
+                    if (tweaksView_) {
+                        auto& hcView = tweaksView_->HyperCoreView();
+                        hcView.SetBusy(false);
+                        if (ev.hasHcTelemetryBefore) {
+                            hcView.SetTelemetryBefore(lastHcBeforeTelemetry_);
+                        }
+                        hcView.SetVssFailedPrompt(true, ev.hcVssFailReason);
+                    }
+                    ToastError(
+                        ev.requestId,
+                        L"Không thể tạo điểm khôi phục trước khi áp dụng",
+                        L"Chọn \"Tiếp tục không cần VSS\" hoặc \"Hủy\" ngay trên thanh cảnh báo HyperCore"
+                    );
+                    break;
+                }
+
+                if (ev.hasHcTelemetryAfter) {
+                    lastHcAfterTelemetry_ = ev.hcTelemetryAfter;
+                }
+                if (ev.hasHcApplyResult) {
+                    lastHcApplyResult_ = ev.hcApplyResult;
+                    if (ev.hcApplyResult.needsReboot) {
+                        hcAnyAppliedNeedsReboot_ = true;
+                    }
+                }
+                if (ev.hasHcLayerStack) {
+                    lastHcLayerStack_ = ev.hcLayerStack;
+                }
+                if (ev.hasHcDriftReport) {
+                    lastHcDriftReport_ = ev.hcDriftReport;
+                }
+                if (ev.hasHcCompatReport) {
+                    lastHcCompatReport_ = ev.hcCompatReport;
+                }
+                if (ev.hasHcCatalog) {
+                    lastHcCatalog_ = ev.hcCatalogItems;
+                }
+                if (ev.hasResyncedTweaks) {
+                    if (tweaksView_) {
+                        tweaksView_->SetData(
+                            std::move(ev.tweakItems),
+                            ev.adaptiveSummary,
+                            ev.activeTweakCount,
+                            ev.totalTweakCount,
+                            ev.groupActive,
+                            ev.groupTotal
+                        );
+                    }
+                    if (homeView_) {
+                        homeView_->SetTweakCounts(ev.activeTweakCount, ev.totalTweakCount);
+                    }
+                }
+                if (tweaksView_) {
+                    auto& hcView = tweaksView_->HyperCoreView();
+                    hcView.SetBusy(false);
+                    hcView.SetVssFailedPrompt(false);
+                    if (ev.hasHcTelemetryBefore) {
+                        hcView.SetTelemetryBefore(lastHcBeforeTelemetry_);
+                    }
+                    if (ev.hasHcTelemetryAfter) {
+                        hcView.SetTelemetryAfter(lastHcAfterTelemetry_);
+                    }
+                    if (ev.hasHcDriftReport) {
+                        hcView.SetDriftReport(lastHcDriftReport_);
+                    }
+                    if (ev.hasHcCompatReport) {
+                        hcView.SetCompatReport(lastHcCompatReport_);
+                    }
+                    if (ev.hasHcLayerStack) {
+                        hcView.SetLayerStack(lastHcLayerStack_);
+                    }
+                    if (ev.hasHcCatalog) {
+                        hcView.SetCatalogData(std::move(ev.hcCatalogItems), ev.hcMachineRec, ev.hcRecPreset);
+                    }
+                    if (ev.hasHcForecast) {
+                        hcView.SetForecast(ev.hcForecast);
+                    }
+                    if (ev.hasHcApplyResult) {
+                        hcView.SetApplyResult(lastHcApplyResult_);
+                    }
+                    EnsureAnimPacer();
+                }
+                UpdateTrayTooltip();
+                if (ev.hasHcApplyResult) {
+                    if (ev.hcApplyResult.cancelled) {
+                        ToastNotice(L"Đã dừng áp dụng HyperCore an toàn", ev.hcApplyResult.summary, ToastKind::Warn);
+                    } else if (ev.hcApplyResult.ok) {
+                        ToastSuccess(
+                            ev.requestId,
+                            true,
+                            L"Đã hoàn tất áp dụng kế hoạch HyperCore",
+                            ev.hcApplyResult.summary
+                        );
+                    } else {
+                        ToastError(
+                            ev.requestId,
+                            L"Áp dụng HyperCore có hạng mục chưa thành công",
+                            ev.hcApplyResult.errorDetail.empty() ? ev.hcApplyResult.summary : ev.hcApplyResult.errorDetail
+                        );
+                    }
+                }
+                break;
+            }
+
+            case UtilityRequestKind::HyperCorePeelLayer:
+            case UtilityRequestKind::HyperCoreRestoreAll:
+            case UtilityRequestKind::HyperCoreReapplyDrifted: {
+                hyperCoreBusy_ = false;
+                if (ev.hasHcApplyResult) {
+                    lastHcApplyResult_ = ev.hcApplyResult;
+                    if (ev.kind != UtilityRequestKind::HyperCoreReapplyDrifted && ev.hcApplyResult.ok) {
+                        hcAnyAppliedNeedsReboot_ = ev.hcApplyResult.needsReboot;
+                    }
+                }
+                if (ev.hasHcLayerStack) {
+                    lastHcLayerStack_ = ev.hcLayerStack;
+                }
+                if (ev.hasHcHealthReport) {
+                    lastHcHealthReport_ = ev.hcHealthReport;
+                }
+                if (ev.hasHcDriftReport) {
+                    lastHcDriftReport_ = ev.hcDriftReport;
+                }
+                if (ev.hasHcCompatReport) {
+                    lastHcCompatReport_ = ev.hcCompatReport;
+                }
+                if (ev.hasHcCatalog) {
+                    lastHcCatalog_ = ev.hcCatalogItems;
+                }
+                if (ev.hasHcTelemetryAfter) {
+                    lastHcAfterTelemetry_ = ev.hcTelemetryAfter;
+                }
+                if (ev.hasResyncedTweaks) {
+                    if (tweaksView_) {
+                        tweaksView_->SetData(
+                            std::move(ev.tweakItems),
+                            ev.adaptiveSummary,
+                            ev.activeTweakCount,
+                            ev.totalTweakCount,
+                            ev.groupActive,
+                            ev.groupTotal
+                        );
+                    }
+                    if (homeView_) {
+                        homeView_->SetTweakCounts(ev.activeTweakCount, ev.totalTweakCount);
+                    }
+                }
+                if (tweaksView_) {
+                    auto& hcView = tweaksView_->HyperCoreView();
+                    hcView.SetBusy(false);
+                    if (ev.hasHcHealthReport) hcView.SetHealthGateReport(lastHcHealthReport_);
+                    if (ev.hasHcDriftReport)  hcView.SetDriftReport(lastHcDriftReport_);
+                    if (ev.hasHcCompatReport) hcView.SetCompatReport(lastHcCompatReport_);
+                    if (ev.hasHcLayerStack)   hcView.SetLayerStack(lastHcLayerStack_);
+                    if (ev.hasHcTelemetryAfter) hcView.SetTelemetryAfter(lastHcAfterTelemetry_);
+                    if (ev.hasHcCatalog) {
+                        hcView.SetCatalogData(std::move(ev.hcCatalogItems), ev.hcMachineRec, ev.hcRecPreset);
+                    }
+                    if (ev.hasHcForecast) {
+                        hcView.SetForecast(ev.hcForecast);
+                    }
+                    if (ev.hasHcApplyResult) {
+                        hcView.SetApplyResult(lastHcApplyResult_);
+                    }
+                    EnsureAnimPacer();
+                }
+                UpdateTrayTooltip();
+                const std::wstring okTitle =
+                    (ev.kind == UtilityRequestKind::HyperCorePeelLayer)
+                        ? L"Đã bóc lớp HyperCore thành công"
+                        : ((ev.kind == UtilityRequestKind::HyperCoreRestoreAll)
+                               ? L"Đã khôi phục về gốc 100%"
+                               : L"Đã áp dụng lại các mục bị trôi");
+                if (ev.hasHcApplyResult && ev.hcApplyResult.ok) {
+                    ToastSuccess(
+                        ev.requestId,
+                        ev.kind == UtilityRequestKind::HyperCoreReapplyDrifted,
+                        okTitle,
+                        ev.hcApplyResult.summary
+                    );
+                } else {
+                    ToastError(
+                        ev.requestId,
+                        L"Thao tác HyperCore chưa hoàn tất trọn vẹn",
+                        ev.hcApplyResult.errorDetail.empty() ? ev.hcApplyResult.summary : ev.hcApplyResult.errorDetail
+                    );
+                }
+                break;
+            }
+
+            case UtilityRequestKind::HyperCoreRunBenchmark: {
+                hyperCoreBusy_ = false;
+                if (ev.hasHcTelemetryAfter) {
+                    if (!lastHcBeforeTelemetry_.valid) {
+                        lastHcBeforeTelemetry_ = ev.hcTelemetryAfter;
+                    } else {
+                        lastHcAfterTelemetry_ = ev.hcTelemetryAfter;
+                    }
+                }
+                if (tweaksView_) {
+                    auto& hcView = tweaksView_->HyperCoreView();
+                    hcView.SetBusy(false);
+                    if (ev.hasHcPresentMon) {
+                        hcView.SetPresentMonAvailable(ev.hcPresentMonAvail);
+                    }
+                    if (ev.hasHcTelemetryAfter) {
+                        if (lastHcAfterTelemetry_.valid) {
+                            hcView.SetTelemetryAfter(lastHcAfterTelemetry_);
+                        } else {
+                            hcView.SetTelemetryBefore(lastHcBeforeTelemetry_);
+                        }
+                    }
+                    EnsureAnimPacer();
+                }
+                ToastSuccess(
+                    ev.requestId,
+                    true,
+                    L"Đã cập nhật số liệu đo thật",
+                    L"Tiến trình, RAM, Timer & độ trễ lập lịch QPC đã đo xong"
+                );
+                break;
+            }
+
+            case UtilityRequestKind::HyperCoreRunFps30s: {
+                hyperCoreBusy_ = false;
+                if (ev.hasHcFpsResult) {
+                    if (!lastHcBeforeFps_.available) {
+                        lastHcBeforeFps_ = ev.hcFpsResult;
+                    } else {
+                        lastHcAfterFps_ = ev.hcFpsResult;
+                    }
+                }
+                if (tweaksView_) {
+                    auto& hcView = tweaksView_->HyperCoreView();
+                    hcView.SetBusy(false);
+                    hcView.SetFpsResult(lastHcBeforeFps_, lastHcAfterFps_);
+                }
+                if (ev.hasHcFpsResult && ev.hcFpsResult.available) {
+                    ToastSuccess(
+                        ev.requestId,
+                        true,
+                        L"Đã đo xong FPS & 1% Low thực tế",
+                        ev.hcFpsResult.statusMessage
+                    );
+                } else {
+                    ToastNotice(
+                        L"Chưa đo được FPS từ trò chơi",
+                        ev.hasHcFpsResult ? ev.hcFpsResult.statusMessage : L"Cần mở game và có PresentMon trên máy.",
+                        ToastKind::Info
+                    );
+                }
+                break;
+            }
+
+            case UtilityRequestKind::HyperCoreExportReport: {
+                hyperCoreBusy_ = false;
+                if (tweaksView_) {
+                    tweaksView_->HyperCoreView().SetBusy(false);
+                }
+                if (ev.hasHcReportResult && ev.hcReportResult.ok) {
+                    ToastSuccess(
+                        ev.requestId,
+                        true,
+                        L"Đã xuất báo cáo HyperCore (.HTML & .TXT)",
+                        ev.hcReportResult.summary
+                    );
+                } else {
+                    ToastError(
+                        ev.requestId,
+                        L"Không thể xuất báo cáo HyperCore",
+                        ev.hasHcReportResult ? ev.hcReportResult.errorDetail : L""
+                    );
+                }
+                break;
+            }
+
+            case UtilityRequestKind::HyperCoreRestartNow: {
+                if (ev.hcRestartBannerOk) {
+                    ToastSuccess(
+                        ev.requestId,
+                        true,
+                        L"Windows sẽ khởi động lại sau 10 giây",
+                        L"Lưu lại công việc đang mở trước khi máy khởi động lại"
+                    );
+                } else {
+                    ToastError(
+                        ev.requestId,
+                        L"Không thể kích hoạt khởi động lại",
+                        ev.hcRestartBannerDetail
+                    );
                 }
                 break;
             }
@@ -10313,15 +11565,17 @@ void MainWindow::EnsureMainAppInitialized() {
         settingsView_->SetAuthSession(currentAuthSession_);
     }
 
-    StartHardwareProbe(false, appSettings_.autoSafetyCheckOnStartup, true);
-    EnqueueUtilityHomeInit();
-    EnqueueUtilityHyperCoreLoad();
-    EnqueueHyperCoreStage1StartupAudit();
-    if (!startMinimizedLaunch_ && hwnd_) {
-        ::SetTimer(hwnd_, kStartupVssDelayTimerId, 1500, nullptr);
-    }
+    StartHardwareProbe(false, hcCapturePngPath_.empty() ? appSettings_.autoSafetyCheckOnStartup : false, true);
+    if (hcCapturePngPath_.empty()) {
+        EnqueueUtilityHomeInit();
+        EnqueueUtilityHyperCoreLoad();
+        EnqueueHyperCoreStage1StartupAudit();
+        if (!startMinimizedLaunch_ && hwnd_) {
+            ::SetTimer(hwnd_, kStartupVssDelayTimerId, 1500, nullptr);
+        }
 
-    TriggerStartupUpdateFlow();
+        TriggerStartupUpdateFlow();
+    }
 }
 
 void MainWindow::MaybeAdvanceFromSplash() {
@@ -10795,6 +12049,7 @@ void MainWindow::OnShellRestored() {
 }
 
 void MainWindow::CancelAllBackgroundTasks() noexcept {
+    hcApplyCancel_.store(true, std::memory_order_release);
     autoUpdateEngine_.CancelActive();
     VoltHybridVssEngine::RequestCancel();
     bundleInstaller_.RequestCancel();

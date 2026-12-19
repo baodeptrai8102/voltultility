@@ -1860,24 +1860,23 @@ std::string AutoUpdateEngine::BuildApplyBatchScript(const std::wstring& curExePa
     const std::string verShort = cleanVer.empty() ? std::string(kVoltVersionString) : cleanVer;
     const std::string verFull = verShort + ".0";
 
+    const std::wstring targetDir = std::filesystem::path(curExePath).parent_path().wstring();
+
     std::string script;
     script.reserve(2048);
     script += "@echo off\r\n";
     script += "chcp 65001 >nul 2>&1\r\n";
     script += "set \"TARGET_EXE=" + WideToUtf8(curExePath) + "\"\r\n";
+    script += "set \"TARGET_DIR=" + WideToUtf8(targetDir) + "\"\r\n";
     script += "set \"BAK_EXE=" + WideToUtf8(curExePath) + ".bak\"\r\n";
     script += "set \"NEW_EXE=" + WideToUtf8(downloadedPath) + "\"\r\n";
     script += "set \"UPD_DIR=" + WideToUtf8(updateDir) + "\"\r\n";
     script += "set \"OLD_PID=" + std::to_string(curPid) + "\"\r\n";
-    script += "for /L %%i in (1,1,15) do (\r\n";
-    script += "  tasklist /FI \"PID eq %OLD_PID%\" 2>nul | find \"%OLD_PID%\" >nul\r\n";
-    script += "  if errorlevel 1 goto :pid_exited\r\n";
-    script += "  ping 127.0.0.1 -n 2 >nul\r\n";
-    script += ")\r\n";
-    script += ":pid_exited\r\n";
-    script += "copy /y \"%TARGET_EXE%\" \"%BAK_EXE%\" >nul 2>&1\r\n";
+    script += "ping 127.0.0.1 -n 2 >nul\r\n";
     script += "set \"COPIED=0\"\r\n";
-    script += "for /L %%r in (1,1,8) do (\r\n";
+    script += "for /L %%r in (1,1,15) do (\r\n";
+    script += "  del /f /q \"%BAK_EXE%\" >nul 2>&1\r\n";
+    script += "  if exist \"%TARGET_EXE%\" move /y \"%TARGET_EXE%\" \"%BAK_EXE%\" >nul 2>&1\r\n";
     script += "  copy /y \"%NEW_EXE%\" \"%TARGET_EXE%\" >nul 2>&1\r\n";
     script += "  if not errorlevel 1 (\r\n";
     script += "    set \"COPIED=1\"\r\n";
@@ -1887,16 +1886,17 @@ std::string AutoUpdateEngine::BuildApplyBatchScript(const std::wstring& curExePa
     script += ")\r\n";
     script += ":copy_done\r\n";
     script += "if \"%COPIED%\"==\"0\" (\r\n";
-    script += "  if exist \"%BAK_EXE%\" copy /y \"%BAK_EXE%\" \"%TARGET_EXE%\" >nul 2>&1\r\n";
-    script += "  start \"\" \"%TARGET_EXE%\"\r\n";
+    script += "  if not exist \"%TARGET_EXE%\" if exist \"%BAK_EXE%\" move /y \"%BAK_EXE%\" \"%TARGET_EXE%\" >nul 2>&1\r\n";
+    script += "  start \"\" /D \"%TARGET_DIR%\" \"%TARGET_EXE%\"\r\n";
     script += "  exit /b 1\r\n";
     script += ")\r\n";
     script += "reg query \"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\VOLTEngine_v3\" >nul 2>&1\r\n";
     script += "if not errorlevel 1 (\r\n";
     script += "  reg add \"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\VOLTEngine_v3\" /v DisplayVersion /t REG_SZ /d \"" + verFull + "\" /f >nul 2>&1\r\n";
     script += ")\r\n";
-    script += "start \"\" \"%TARGET_EXE%\" --updated-to " + verShort + "\r\n";
-    script += "ping 127.0.0.1 -n 2 >nul\r\n";
+    script += "start \"\" /D \"%TARGET_DIR%\" \"%TARGET_EXE%\" --updated-to " + verShort + "\r\n";
+    script += "ping 127.0.0.1 -n 3 >nul\r\n";
+    script += "cd /d \"%TEMP%\" >nul 2>&1\r\n";
     script += "del /f /q \"%BAK_EXE%\" >nul 2>&1\r\n";
     script += "del /f /q \"%NEW_EXE%\" >nul 2>&1\r\n";
     script += "rmdir /s /q \"%UPD_DIR%\" >nul 2>&1\r\n";
@@ -1937,7 +1937,7 @@ bool AutoUpdateEngine::ApplyUpdateAndRestart(const UpdateReleaseInfo& info,
                 nullptr,
                 nullptr,
                 FALSE,
-                CREATE_NO_WINDOW | DETACHED_PROCESS,
+                CREATE_NO_WINDOW,
                 nullptr,
                 exeDir.c_str(),
                 &si,
@@ -1988,9 +1988,9 @@ bool AutoUpdateEngine::ApplyUpdateAndRestart(const UpdateReleaseInfo& info,
             nullptr,
             nullptr,
             FALSE,
-            CREATE_NO_WINDOW | DETACHED_PROCESS,
+            CREATE_NO_WINDOW,
             nullptr,
-            updateDir.c_str(),
+            exeDir.c_str(),
             &si,
             &pi)) {
         const DWORD err = ::GetLastError();

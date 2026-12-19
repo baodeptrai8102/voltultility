@@ -10,6 +10,7 @@
 #include "core/AtomicFile.h"
 #include "core/BackupManager.h"
 #include "core/CommandRunner.h"
+#include "core/HardwareProfileDetector.h"
 #include "core/Win32Guards.h"
 #include "engine/WinRegistry.h"
 
@@ -95,7 +96,7 @@ constexpr GUID kSettingPerfBoostPol = {
     0x45bcc044U, 0xd885U, 0x43e2U, {0x86, 0x05, 0xee, 0x0e, 0xc6, 0xe9, 0x6b, 0x59},
 };
 constexpr GUID kSettingPerfEpp = {
-    0x36687f9eU, 0xe3a5U, 0x4dbfU, {0xb1, 0xdc, 0x15, 0xeb, 0x38, 0x1c, 0x50, 0xef},
+    0x36687f9eU, 0xe3a5U, 0x4dbfU, {0xb1, 0xdc, 0x15, 0xeb, 0x38, 0x1c, 0x68, 0x63},
 };
 constexpr GUID kSettingCpMinCores = {
     0x0cc5b647U, 0xc1dfU, 0x4637U, {0x89, 0x1a, 0xde, 0xc3, 0x5c, 0x31, 0x85, 0x83},
@@ -341,38 +342,69 @@ void ApplyDeepSubGuidIndices(const GUID& scheme, PowerPlanPreset preset) noexcep
         WriteBothSameIndex(scheme, kSubgroupIntelGraphics, kSettingIntelGraphicsPower, 1);
         break;
 
-    case PowerPlanPreset::HighPerformance:
-        WriteAcDcIndex(scheme, kSubgroupProcessor, kSettingProcThrottleMin, 50, 5);
+    case PowerPlanPreset::HighPerformance: {
+        const HardwareProfile hwProf = HardwareProfileDetector::GetCached();
+        const bool isDesktop = hwProf.isDesktopPowerProfile();
+        const bool wifiLocked = hwProf.isWifiDriverLocked();
+        WriteAcDcIndex(scheme, kSubgroupProcessor, kSettingProcThrottleMin, isDesktop ? 50u : 5u, 5u);
         WriteBothSameIndex(scheme, kSubgroupProcessor, kSettingProcThrottleMax, 100);
-        WriteBothSameIndex(scheme, kSubgroupProcessor, kSettingPerfBoostMode, 2);
+        if (isDesktop) {
+            WriteBothSameIndex(scheme, kSubgroupProcessor, kSettingPerfBoostMode, 2);
+            WriteBothSameIndex(scheme, kSubgroupProcessor, kSettingCpMinCores, 100);
+            WriteBothSameIndex(scheme, kSubgroupPciExpress, kSettingPcieAspm, 0);
+            WriteBothSameIndex(scheme, kSubgroupDisk, kSettingDiskIdle, 0);
+        } else {
+            // Laptop: AC-only performance tuning — NEVER clobber DC battery settings!
+            ::PowerWriteACValueIndex(nullptr, &scheme, &kSubgroupProcessor, &kSettingPerfBoostMode, 2);
+            ::PowerWriteACValueIndex(nullptr, &scheme, &kSubgroupProcessor, &kSettingCpMinCores, 100);
+            ::PowerWriteACValueIndex(nullptr, &scheme, &kSubgroupPciExpress, &kSettingPcieAspm, 0);
+            ::PowerWriteACValueIndex(nullptr, &scheme, &kSubgroupDisk, &kSettingDiskIdle, 0);
+        }
         WriteAcDcIndex(scheme, kSubgroupProcessor, kSettingPerfEpp, 10, 33);
-        WriteBothSameIndex(scheme, kSubgroupProcessor, kSettingCpMinCores, 100);
         WriteBothSameIndex(scheme, kSubgroupProcessor, kSettingIdleDisable, 0);
-        WriteBothSameIndex(scheme, kSubgroupPciExpress, kSettingPcieAspm, 0);
-        WriteBothSameIndex(scheme, kSubgroupWireless, kSettingWirelessPower, 0);
-        WriteBothSameIndex(scheme, kSubgroupUsb, kSettingUsbSuspend, 0);
-        WriteBothSameIndex(scheme, kSubgroupDisk, kSettingDiskIdle, 0);
-        WriteBothSameIndex(scheme, kSubgroupProcessor, kSettingCoolingPolicy, 1);
-        WriteBothSameIndex(scheme, kSubgroupIntelGraphics, kSettingIntelGraphicsPower, 2);
+        if (!wifiLocked) {
+            WriteBothSameIndex(scheme, kSubgroupWireless, kSettingWirelessPower, 0);
+            WriteBothSameIndex(scheme, kSubgroupUsb, kSettingUsbSuspend, 0);
+        }
+        WriteAcDcIndex(scheme, kSubgroupProcessor, kSettingCoolingPolicy, 1, isDesktop ? 1u : 0u);
+        WriteAcDcIndex(scheme, kSubgroupIntelGraphics, kSettingIntelGraphicsPower, 2, isDesktop ? 2u : 1u);
         break;
+    }
 
-    case PowerPlanPreset::UltimatePerformance:
-        WriteAcDcIndex(scheme, kSubgroupProcessor, kSettingProcThrottleMin, 80, 5);
+    case PowerPlanPreset::UltimatePerformance: {
+        const HardwareProfile hwProf = HardwareProfileDetector::GetCached();
+        const bool isDesktop = hwProf.isDesktopPowerProfile();
+        const bool wifiLocked = hwProf.isWifiDriverLocked();
+        WriteAcDcIndex(scheme, kSubgroupProcessor, kSettingProcThrottleMin, isDesktop ? 80u : 5u, 5u);
         WriteBothSameIndex(scheme, kSubgroupProcessor, kSettingProcThrottleMax, 100);
-        WriteBothSameIndex(scheme, kSubgroupProcessor, kSettingPerfBoostMode, 2);
-        WriteBothSameIndex(scheme, kSubgroupProcessor, kSettingPerfBoostPol, 100);
-        WriteAcDcIndex(scheme, kSubgroupProcessor, kSettingPerfEpp, 0, 25);
-        WriteBothSameIndex(scheme, kSubgroupProcessor, kSettingCpMinCores, 100);
+        if (isDesktop) {
+            WriteBothSameIndex(scheme, kSubgroupProcessor, kSettingPerfBoostMode, 2);
+            WriteBothSameIndex(scheme, kSubgroupProcessor, kSettingPerfBoostPol, 100);
+            WriteBothSameIndex(scheme, kSubgroupProcessor, kSettingCpMinCores, 100);
+            WriteBothSameIndex(scheme, kSubgroupProcessor, kSettingPerfIncThresh, 10);
+            WriteBothSameIndex(scheme, kSubgroupProcessor, kSettingPerfDecThresh, 8);
+            WriteBothSameIndex(scheme, kSubgroupPciExpress, kSettingPcieAspm, 0);
+            WriteBothSameIndex(scheme, kSubgroupDisk, kSettingDiskIdle, 0);
+        } else {
+            // Laptop: AC-only aggressive tuning — preserve DC battery life & thermals!
+            ::PowerWriteACValueIndex(nullptr, &scheme, &kSubgroupProcessor, &kSettingPerfBoostMode, 2);
+            ::PowerWriteACValueIndex(nullptr, &scheme, &kSubgroupProcessor, &kSettingPerfBoostPol, 100);
+            ::PowerWriteACValueIndex(nullptr, &scheme, &kSubgroupProcessor, &kSettingCpMinCores, 100);
+            ::PowerWriteACValueIndex(nullptr, &scheme, &kSubgroupProcessor, &kSettingPerfIncThresh, 10);
+            ::PowerWriteACValueIndex(nullptr, &scheme, &kSubgroupProcessor, &kSettingPerfDecThresh, 8);
+            ::PowerWriteACValueIndex(nullptr, &scheme, &kSubgroupPciExpress, &kSettingPcieAspm, 0);
+            ::PowerWriteACValueIndex(nullptr, &scheme, &kSubgroupDisk, &kSettingDiskIdle, 0);
+        }
+        WriteAcDcIndex(scheme, kSubgroupProcessor, kSettingPerfEpp, 0, isDesktop ? 0u : 30u);
         WriteBothSameIndex(scheme, kSubgroupProcessor, kSettingIdleDisable, 0);
-        WriteBothSameIndex(scheme, kSubgroupProcessor, kSettingPerfIncThresh, 10);
-        WriteBothSameIndex(scheme, kSubgroupProcessor, kSettingPerfDecThresh, 8);
-        WriteBothSameIndex(scheme, kSubgroupPciExpress, kSettingPcieAspm, 0);
-        WriteBothSameIndex(scheme, kSubgroupWireless, kSettingWirelessPower, 0);
-        WriteBothSameIndex(scheme, kSubgroupUsb, kSettingUsbSuspend, 0);
-        WriteBothSameIndex(scheme, kSubgroupDisk, kSettingDiskIdle, 0);
-        WriteBothSameIndex(scheme, kSubgroupProcessor, kSettingCoolingPolicy, 1);
-        WriteBothSameIndex(scheme, kSubgroupIntelGraphics, kSettingIntelGraphicsPower, 2);
+        if (!wifiLocked) {
+            WriteBothSameIndex(scheme, kSubgroupWireless, kSettingWirelessPower, 0);
+            WriteBothSameIndex(scheme, kSubgroupUsb, kSettingUsbSuspend, 0);
+        }
+        WriteAcDcIndex(scheme, kSubgroupProcessor, kSettingCoolingPolicy, 1, isDesktop ? 1u : 0u);
+        WriteAcDcIndex(scheme, kSubgroupIntelGraphics, kSettingIntelGraphicsPower, 2, isDesktop ? 2u : 1u);
         break;
+    }
 
     default:
         break;
@@ -1025,10 +1057,13 @@ PowerOpResult PowerProfileEngine::SetCpuBoostModeSync(uint32_t mode0to5) {
         return res;
     }
 
+    const bool isDesktop = HardwareProfileDetector::GetCached().isDesktopPowerProfile();
     const DWORD errAc = ::PowerWriteACValueIndex(
         nullptr, activePtr, &kSubgroupProcessor, &kSettingPerfBoostMode, clampedMode);
-    const DWORD errDc = ::PowerWriteDCValueIndex(
-        nullptr, activePtr, &kSubgroupProcessor, &kSettingPerfBoostMode, clampedMode);
+    const DWORD errDc = isDesktop
+                            ? ::PowerWriteDCValueIndex(
+                                  nullptr, activePtr, &kSubgroupProcessor, &kSettingPerfBoostMode, clampedMode)
+                            : ERROR_SUCCESS;
 
     if (errAc != ERROR_SUCCESS && errDc != ERROR_SUCCESS) {
         BackupManager::Instance().LogError(

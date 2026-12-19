@@ -41,6 +41,44 @@ enum class TweakRisk : int {
     Advanced = 2,
 };
 
+enum class TweakAffects : uint8_t {
+    None    = 0,
+    Audio   = 1 << 0,
+    Network = 1 << 1,
+    Storage = 1 << 2,
+    Display = 1 << 3,
+    Boot    = 1 << 4,
+};
+
+inline constexpr TweakAffects operator|(TweakAffects a, TweakAffects b) noexcept {
+    return static_cast<TweakAffects>(static_cast<uint8_t>(a) | static_cast<uint8_t>(b));
+}
+
+inline constexpr bool HasAffect(TweakAffects mask, TweakAffects flag) noexcept {
+    return (static_cast<uint8_t>(mask) & static_cast<uint8_t>(flag)) != 0;
+}
+
+inline std::string FormatTweakAffects(TweakAffects mask) {
+    if (mask == TweakAffects::None) {
+        return "None";
+    }
+    std::string out;
+    auto add = [&](TweakAffects flag, const char* name) {
+        if (HasAffect(mask, flag)) {
+            if (!out.empty()) {
+                out.push_back(',');
+            }
+            out += name;
+        }
+    };
+    add(TweakAffects::Audio, "Audio");
+    add(TweakAffects::Network, "Network");
+    add(TweakAffects::Storage, "Storage");
+    add(TweakAffects::Display, "Display");
+    add(TweakAffects::Boot, "Boot");
+    return out.empty() ? std::string("None") : out;
+}
+
 enum class GpuVendorFilter : int {
     Any        = 0,
     NvidiaOnly = 1,
@@ -125,6 +163,11 @@ enum class ActionKind : int {
     ModernStandbyS3Off,
     BgUpdatersOff,
     SteamOverlayOff,
+    PowerOverlayAdaptive,
+    AutoGameGpuPref,
+    IntelBloatServicesSafe,
+    ServiceDelayedAutoStart,
+    BrowserMemorySaver,
 };
 
 struct TweakAction {
@@ -163,6 +206,12 @@ struct TweakDef {
     int minRamGbForAuto = 0;
     GpuVendorFilter gpuFilter = GpuVendorFilter::Any;
     IconType icon = IconType::Sliders;
+    TweakAffects affects = TweakAffects::None;
+    bool safeSet = false;
+    bool expertOnly = false;
+    bool requiresConfirmRevert = false;
+    bool requiresNetProbe = false;
+    std::string addedInVersion = "baseline";
     std::vector<TweakAction> actions;
 };
 
@@ -178,6 +227,13 @@ struct TweakViewItem {
     int minRamGbForAuto = 0;
     GpuVendorFilter gpuFilter = GpuVendorFilter::Any;
     IconType icon = IconType::Sliders;
+    TweakAffects affects = TweakAffects::None;
+    bool safeSet = false;
+    bool expertOnly = false;
+    bool requiresConfirmRevert = false;
+    bool requiresNetProbe = false;
+    std::string addedInVersion = "baseline";
+    bool activeOutsideGate = false;
     bool warnLowRam = false;
     bool applicable = true;
     bool lockedOnCurrentHardware = false;
@@ -202,9 +258,11 @@ struct TweakOpSummary {
     std::wstring toastMessage;
 };
 
-std::vector<TweakDef> BuildOverviewTweaks(); // 88
-std::vector<TweakDef> BuildHardwareTweaks(); // 73
+std::vector<TweakDef> BuildOverviewTweaks(); // 93 (88 baseline + 5 v3.1)
+std::vector<TweakDef> BuildHardwareTweaks(); // 75 (73 baseline + 2 v3.1)
 std::vector<TweakDef> BuildNetworkTweaks();  // 33
 std::vector<TweakDef> BuildAdvancedTweaks(); // 73
+
+void ApplyWave53ClassificationToList(std::vector<TweakDef>& list);
 
 } // namespace volt
