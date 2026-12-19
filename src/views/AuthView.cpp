@@ -2167,7 +2167,7 @@ void AuthView::RenderRightColumn(const UiResources& ui, const LayoutMetrics& m) 
     // 2b. Welcome Title + 1-Line Subtitle
     draw::DrawTextEllipsis(
         ui,
-        isLogin ? L"Chào mừng trở lại" : L"Tạo tài khoản VOLT",
+        isLogin ? L"Chào mừng trở lại" : L"Tạo tài khoản Sora",
         fontWelcome18Bold_ ? fontWelcome18Bold_ : ui.fontHeading,
         m.welcomeTitleRect,
         Theme::BRAND34_TITLE_PRIMARY,
@@ -2176,7 +2176,7 @@ void AuthView::RenderRightColumn(const UiResources& ui, const LayoutMetrics& m) 
     draw::DrawTextEllipsis(
         ui,
         isLogin
-            ? L"Đăng nhập để đồng bộ cấu hình VOLT Engine"
+            ? L"Đăng nhập để đồng bộ cấu hình Sora Utility"
             : L"Lưu trữ an toàn cục bộ bằng mã hóa SHA-256",
         ui.fontSmall,
         m.welcomeSubRect,
@@ -2264,7 +2264,7 @@ void AuthView::RenderRightColumn(const UiResources& ui, const LayoutMetrics& m) 
         draw::DrawLine(ui, cx + 86.0f, dy, m.dividerRect.right, dy, Theme::DIVIDER_SOFT, 1.0f);
         draw::DrawTextClipped(
             ui,
-            L"hoặc bằng tài khoản VOLT",
+            L"hoặc bằng tài khoản Sora",
             fontMicro11_ ? fontMicro11_ : ui.fontBadge,
             m.dividerRect,
             Theme::TEXT_MUTED,
@@ -2551,7 +2551,7 @@ void AuthView::RenderRightColumn(const UiResources& ui, const LayoutMetrics& m) 
         const std::wstring btnText =
             busy_
                 ? (busyLabel_.empty() ? L"Đang xử lý..." : busyLabel_)
-                : (isLogin ? L"Đăng nhập" : L"Tạo tài khoản VOLT");
+                : (isLogin ? L"Đăng nhập" : L"Tạo tài khoản Sora");
 
         D2D1_RECT_F textRect = m.primaryBtnRect;
         DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_CENTER;
@@ -2703,7 +2703,7 @@ void AuthView::RenderInnerModal(const UiResources& ui, const LayoutMetrics& m) c
         const std::wstring body =
             L"Chưa cấu hình " + keyHint + L" cho " + provName +
             L" trong config/auth_config.json.\n\n"
-            L"Mở file cấu hình để dán Client ID & Secret (Redirect URI: http://127.0.0.1:48912/callback) hoặc đăng nhập trực tiếp bằng tài khoản VOLT.";
+            L"Mở file cấu hình để dán Client ID & Secret (Redirect URI: http://127.0.0.1:48912/callback) hoặc đăng nhập trực tiếp bằng tài khoản Sora.";
         draw::DrawTextClipped(
             ui,
             body,
@@ -2732,7 +2732,7 @@ void AuthView::RenderInnerModal(const UiResources& ui, const LayoutMetrics& m) c
             Theme::AUTH36_BTN_GRAD_START);
         draw::DrawTextEllipsis(
             ui,
-            L"Đăng nhập bằng tài khoản VOLT",
+            L"Đăng nhập bằng tài khoản Sora",
             fontBtn13Semi_ ? fontBtn13Semi_ : ui.fontBody,
             m.modalPriBtnRect,
             Theme::TEXT_ON_ACCENT,

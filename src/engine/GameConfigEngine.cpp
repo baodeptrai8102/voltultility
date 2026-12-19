@@ -367,7 +367,7 @@ bool RestoreFromBackupDir(const std::wstring& backupDir, std::wstring& outErr) {
             if (FileExistsW(e.targetPath)) {
                 ClearReadOnlyAttrIfSet(e.targetPath);
                 if (!::DeleteFileW(e.targetPath.c_str())) {
-                    outErr = L"Không thể gỡ tệp cấu hình do VOLT tạo.";
+                    outErr = L"Không thể gỡ tệp cấu hình do Sora tạo.";
                     return false;
                 }
             }
@@ -1501,7 +1501,7 @@ bool GameConfigEngine::IsForbiddenIfeoExe(const std::wstring& exeName) noexcept 
         return true;
     }
 
-    static constexpr std::array<std::wstring_view, 18> kExactForbidden = {
+    static constexpr std::array<std::wstring_view, 19> kExactForbidden = {
         L"csrss.exe",
         L"lsass.exe",
         L"dwm.exe",
@@ -1519,6 +1519,7 @@ bool GameConfigEngine::IsForbiddenIfeoExe(const std::wstring& exeName) noexcept 
         L"BEDaisy.sys",
         L"MsMpEng.exe",
         L"SecurityHealthService.exe",
+        L"SoraUtility.exe",
         L"VOLT.exe",
     };
     for (std::wstring_view f : kExactForbidden) {

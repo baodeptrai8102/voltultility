@@ -2293,7 +2293,7 @@ void ProToolsSubView::RenderActiveModal(const UiResources& ui,
 
         draw::DrawTextClipped(
             ui,
-            L"VOLT Engine sẽ tự động xuất bản sao lưu đầy đủ trước khi gỡ gói trình điều khiển thừa này khỏi kho Driver Store.",
+            L"Sora Utility sẽ tự động xuất bản sao lưu đầy đủ trước khi gỡ gói trình điều khiển thừa này khỏi kho Driver Store.",
             ui.fontBody,
             D2D1::RectF(ix, sumBox.bottom + 12.0f, ir, m.modalCancelRect.top - 10.0f),
             Theme::TEXT_SECONDARY,

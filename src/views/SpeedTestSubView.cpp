@@ -1064,7 +1064,7 @@ void SpeedTestSubView::RenderTachometerCard(const UiResources& ui, const LayoutM
 
     draw::DrawTextClipped(
         ui,
-        L"VOLT Hyper-Tachometer",
+        L"Sora Hyper-Tachometer",
         fontCard14Semi_ ? fontCard14Semi_ : ui.fontCardTitle,
         D2D1::RectF(ix, iy, badgeR.left - 8.0f, iy + 26.0f),
         Theme::HEADER_TITLE_DEEP,

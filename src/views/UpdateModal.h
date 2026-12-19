@@ -24,11 +24,10 @@ namespace volt {
 struct UpdateModalCallbacks {
     std::function<void(const UpdateReleaseInfo& info)> onStartDownload;
     std::function<void()> onCancelDownload;
-    std::function<void(const std::string& version)> onSkipVersion;
     std::function<void()> onRemindLater;
 };
 
-// Centered 500px VOLT Aero-Tech Auto-Update Modal (Obsidian-Steel Header + Porcelain Body,
+// Centered 568px VOLT Aero-Tech Auto-Update Modal (Obsidian-Steel Header + Porcelain Body,
 // Smooth-Scroll Changelog, Live Download/SHA-256 Progress, ZERO PushLayer, 0.0% CPU idle).
 class UpdateModal {
 public:
@@ -61,7 +60,6 @@ private:
         None = 0,
         Backdrop,
         BtnCloseX,
-        BtnSkipVersion,
         BtnRemindLater,
         BtnUpdateNow,
         BtnCancelDownload,
@@ -93,7 +91,6 @@ private:
         D2D1_RECT_F progressAreaRect{};
 
         D2D1_RECT_F footerRect{};
-        D2D1_RECT_F btnSkipRect{};
         D2D1_RECT_F btnRemindRect{};
         D2D1_RECT_F btnUpdateRect{};
         D2D1_RECT_F btnCancelDlRect{};

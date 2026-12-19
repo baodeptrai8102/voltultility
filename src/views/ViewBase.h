@@ -33,9 +33,59 @@ struct UiResources {
     IDWriteTextFormat* fontHeroNum = nullptr;    // 28px Bold (Turbo ring -XX)
     ID2D1Bitmap* appLogoBitmap = nullptr;        // Non-owning cached Taskbar icon bitmap owned by MainWindow's BrandAssets
     float contentAlpha = 1.0f;
+    float dpiScale = 1.0f;
+    bool  isScrolling = false;
+    bool  reducedMotion = false;
 };
 
 namespace draw {
+
+inline float SnapDip(const UiResources& ui, float dip) noexcept {
+    const float s = (ui.dpiScale > 0.25f) ? ui.dpiScale : 1.0f;
+    return std::round(dip * s) / s;
+}
+
+inline D2D1_RECT_F SnapRect(const UiResources& ui, const D2D1_RECT_F& r) noexcept {
+    const float left   = SnapDip(ui, r.left);
+    const float top    = SnapDip(ui, r.top);
+    const float width  = SnapDip(ui, (std::max)(0.0f, r.right - r.left));
+    const float height = SnapDip(ui, (std::max)(0.0f, r.bottom - r.top));
+    return D2D1::RectF(left, top, left + width, top + height);
+}
+
+struct ScopedScrollTextMode {
+    ID2D1HwndRenderTarget* rt = nullptr;
+    D2D1_TEXT_ANTIALIAS_MODE prevMode = D2D1_TEXT_ANTIALIAS_MODE_DEFAULT;
+    bool active = false;
+    bool scrolling = false;
+
+    ScopedScrollTextMode(const UiResources& ui, bool isScrollingNow) noexcept
+        : rt(ui.rt)
+        , scrolling(isScrollingNow) {
+        if (rt != nullptr) {
+            prevMode = rt->GetTextAntialiasMode();
+            rt->SetTextAntialiasMode(
+                scrolling ? D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE
+                          : D2D1_TEXT_ANTIALIAS_MODE_DEFAULT);
+            active = true;
+        }
+    }
+
+    ~ScopedScrollTextMode() noexcept {
+        if (active && rt != nullptr) {
+            rt->SetTextAntialiasMode(prevMode);
+        }
+    }
+
+    ScopedScrollTextMode(const ScopedScrollTextMode&) = delete;
+    ScopedScrollTextMode& operator=(const ScopedScrollTextMode&) = delete;
+
+    UiResources MakeUi(const UiResources& base) const noexcept {
+        UiResources copy = base;
+        copy.isScrolling = scrolling;
+        return copy;
+    }
+};
 
 inline D2D1_COLOR_F ApplyContentAlpha(const UiResources& ui, const D2D1_COLOR_F& color) noexcept {
     const float alphaScale = (std::clamp)(ui.contentAlpha, 0.0f, 1.0f);
@@ -165,14 +215,20 @@ inline void DrawTextClipped(const UiResources& ui,
     format->SetParagraphAlignment(vAlign);
     format->SetWordWrapping(wordWrap ? DWRITE_WORD_WRAPPING_WRAP : DWRITE_WORD_WRAPPING_NO_WRAP);
 
+    const D2D1_RECT_F drawRect = ui.isScrolling ? SnapRect(ui, rect) : rect;
+    const D2D1_DRAW_TEXT_OPTIONS opts = ui.isScrolling
+        ? D2D1_DRAW_TEXT_OPTIONS_CLIP
+        : (D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_NO_SNAP);
+
     ui.brush->SetColor(effective);
     ui.rt->DrawText(
         text.data(),
         static_cast<UINT32>(text.size()),
         format,
-        rect,
+        drawRect,
         ui.brush,
-        D2D1_DRAW_TEXT_OPTIONS_CLIP
+        opts,
+        DWRITE_MEASURING_MODE_NATURAL
     );
 
     format->SetTextAlignment(prevH);
@@ -455,8 +511,12 @@ inline void DrawTextEllipsis(const UiResources& ui,
     if (effective.a <= 0.001f) {
         return;
     }
-    const float maxW = rect.right - rect.left;
-    const float maxH = rect.bottom - rect.top;
+    const D2D1_RECT_F drawRect = ui.isScrolling ? SnapRect(ui, rect) : rect;
+    const float maxW = drawRect.right - drawRect.left;
+    const float maxH = drawRect.bottom - drawRect.top;
+    if (maxW <= 0.0f || maxH <= 0.0f) {
+        return;
+    }
     IDWriteTextLayout* layout = nullptr;
     const HRESULT hr = ui.dw->CreateTextLayout(
         text.data(),
@@ -474,18 +534,24 @@ inline void DrawTextEllipsis(const UiResources& ui,
     layout->SetWordWrapping(wordWrap ? DWRITE_WORD_WRAPPING_WRAP : DWRITE_WORD_WRAPPING_NO_WRAP);
     ApplyEllipsisTrimming(ui.dw, layout);
 
+    const D2D1_DRAW_TEXT_OPTIONS opts = ui.isScrolling
+        ? D2D1_DRAW_TEXT_OPTIONS_CLIP
+        : (D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_NO_SNAP);
     ui.brush->SetColor(effective);
     ui.rt->DrawTextLayout(
-        D2D1::Point2F(rect.left, rect.top),
+        D2D1::Point2F(drawRect.left, drawRect.top),
         layout,
         ui.brush,
-        D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        opts);
     layout->Release();
 }
 
 } // namespace draw
 
 // Expose primary helpers directly in volt namespace as well
+using draw::SnapDip;
+using draw::SnapRect;
+using draw::ScopedScrollTextMode;
 using draw::FillRoundRect;
 using draw::DrawRoundRect;
 using draw::DrawTextClipped;

@@ -218,6 +218,7 @@ struct TurboStatus {
     uint32_t processCountBefore = 0;
     int processesReduced = 0;
     int frozenAppsCount = 0;
+    double actualTimerResMs = 0.0;
     std::wstring summary;
     std::wstring errorDetail;
 };
@@ -251,6 +252,7 @@ struct TurboLiveMetrics {
     int baselinePingMs = -1;
     double baselineCpuGHz = 0.0;
     uint32_t baselineProcesses = 0;
+    double actualTimerResMs = 0.0;
 };
 
 struct TurboSessionReport {
@@ -302,6 +304,7 @@ public:
     bool BoostSingleGamePidSync(DWORD pid);
     TurboLiveMetrics CollectLiveMetricsSync() const;
     static int MeasureNetworkPingMs() noexcept;
+    static double QueryActualTimerResolutionMs() noexcept;
     bool WriteAuditLog() const;
 
     // Module 20: Battery Unplug Guard (called from WM_POWERBROADCAST PBT_APMPOWERSTATUSCHANGE)

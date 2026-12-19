@@ -1159,6 +1159,25 @@ inline constexpr D2D1_COLOR_F W54_DRIFT_TEXT                 = HexColor(0x92400E
 inline constexpr D2D1_COLOR_F W54_DRIFT_BTN_BG               = HexColor(0xFEF3C7);
 inline constexpr D2D1_COLOR_F W54_DRIFT_BTN_HOVER            = HexColor(0xFDE68A);
 
+// ---------------------------------------------------------------------------
+// Wave 55 (Sora Utility v3.3): ShutdownSubView & Overdrive v3.3 Tokens
+// ---------------------------------------------------------------------------
+inline constexpr D2D1_COLOR_F SD33_CTA_START                 = HexColor(0x2563EB);
+inline constexpr D2D1_COLOR_F SD33_CTA_END                   = HexColor(0x06B6D4);
+inline constexpr D2D1_COLOR_F SD33_CTA_HOV_START             = HexColor(0x1D4ED8);
+inline constexpr D2D1_COLOR_F SD33_CTA_HOV_END               = HexColor(0x0891B2);
+inline constexpr D2D1_COLOR_F SD33_ACTIVE_BAR                = HexColor(0x2563EB);
+inline constexpr D2D1_COLOR_F SD33_DANGER_SOFT_BG            = HexColor(0xFEE2E2);
+inline constexpr D2D1_COLOR_F SD33_DANGER_SOFT_BORDER        = HexColor(0xFCA5A5);
+inline constexpr D2D1_COLOR_F SD33_DANGER_SOFT_TEXT          = HexColor(0xB91C1C);
+inline constexpr D2D1_COLOR_F SD33_WARN_BG                   = HexColor(0xFEF3C7);
+inline constexpr D2D1_COLOR_F SD33_WARN_BORDER               = HexColor(0xFCD34D);
+inline constexpr D2D1_COLOR_F SD33_WARN_TEXT                 = HexColor(0xB45309);
+inline constexpr D2D1_COLOR_F SD33_HERO_BG_TOP               = HexColor(0xFFFFFF);
+inline constexpr D2D1_COLOR_F SD33_HERO_BG_BOT               = HexColor(0xF0F7FF);
+inline constexpr D2D1_COLOR_F SD33_PROG_TRACK                = HexColor(0xDCEAF9);
+inline constexpr D2D1_COLOR_F SD33_PROG_FILL                 = HexColor(0x2563EB);
+
 // Win32 COLORREF (0x00BBGGRR) matching BG_WIN_STOP1 (#ECF5FE) & WINDOW_OUTER_BORDER (#C4DDF7)
 inline constexpr uint32_t WINDOW_BG_COLORREF      = 0x00FEF5ECu;
 inline constexpr uint32_t WINDOW_BORDER_COLORREF  = 0x00F7DDC4u;

@@ -878,6 +878,7 @@ std::vector<PlannedBundleItem> ScanBundleDirectory(const std::wstring& bundleDir
         const std::wstring fullPath = filePath.wstring();
         if (fileName.empty() ||
             EqualsIgnoreCaseW(fileName, L"bundle_rules.json") ||
+            EqualsIgnoreCaseW(fileName, L"SoraUtility.exe") ||
             EqualsIgnoreCaseW(fileName, L"VOLT.exe")) {
             return;
         }
@@ -1358,8 +1359,9 @@ bool BundledSilentInstallerEngine::IsSafeBundleCleanupPath(const std::wstring& e
             return false;
         }
 
-        // Extra defense-in-depth: NEVER delete any directory containing VOLT.exe!
-        if (FileExistsNonDirW(JoinPath(targetDir, L"VOLT.exe"))) {
+        // Extra defense-in-depth: NEVER delete any directory containing SoraUtility.exe or VOLT.exe!
+        if (FileExistsNonDirW(JoinPath(targetDir, L"SoraUtility.exe")) ||
+            FileExistsNonDirW(JoinPath(targetDir, L"VOLT.exe"))) {
             return false;
         }
 

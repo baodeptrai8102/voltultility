@@ -737,7 +737,7 @@ void CleanerSubView::Render(const UiResources& ui, const D2D1_RECT_F& contentBou
         const float vpH = m.scrollViewport.bottom - m.scrollViewport.top;
         const float visRatio = (std::clamp)(vpH / (std::max)(1.0f, m.contentHeight), 0.14f, 1.0f);
         const float thumbH = (std::max)(34.0f, trackH * visRatio);
-        const float ratio = (std::clamp)(scroll_.CurrentY() / m.maxScroll, 0.0f, 1.0f);
+        const float ratio = (std::clamp)(scroll_.SnappedY(ui.dpiScale) / m.maxScroll, 0.0f, 1.0f);
         const float thumbTop = m.scrollTrackRect.top + (trackH - thumbH) * ratio;
         m.scrollThumbRect = D2D1::RectF(
             m.scrollTrackRect.left, thumbTop, m.scrollTrackRect.right, thumbTop + thumbH);
@@ -767,7 +767,7 @@ void CleanerSubView::RenderHeader(const UiResources& ui, const LayoutMetrics& m)
         DWRITE_PARAGRAPH_ALIGNMENT_CENTER
     );
 
-    draw::DrawTextClipped(
+    draw::DrawTextEllipsis(
         ui,
         L"Quét tệp tạm, bộ nhớ đệm và giải phóng dung lượng ổ đĩa an toàn.",
         ui.fontSmall,
@@ -875,7 +875,7 @@ void CleanerSubView::RenderSummaryStrip(const UiResources& ui, const LayoutMetri
             DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER
         );
-        draw::DrawTextClipped(
+        draw::DrawTextEllipsis(
             ui,
             L"Đang kiểm tra 13 danh mục tệp tạm, bộ nhớ đệm trình duyệt và ứng dụng.",
             fmtSmall115_ ? fmtSmall115_ : ui.fontSmall,
@@ -894,7 +894,7 @@ void CleanerSubView::RenderSummaryStrip(const UiResources& ui, const LayoutMetri
             DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER
         );
-        draw::DrawTextClipped(
+        draw::DrawTextEllipsis(
             ui,
             L"Đang xóa các mục đã chọn — tệp đang được mở sẽ tự động bỏ qua.",
             fmtSmall115_ ? fmtSmall115_ : ui.fontSmall,
@@ -916,7 +916,7 @@ void CleanerSubView::RenderSummaryStrip(const UiResources& ui, const LayoutMetri
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER
         );
         if (leftX + sizeW + 14.0f < leftRight) {
-            draw::DrawTextClipped(
+            draw::DrawTextEllipsis(
                 ui,
                 L"có thể giải phóng",
                 ui.fontSmall,
@@ -930,7 +930,7 @@ void CleanerSubView::RenderSummaryStrip(const UiResources& ui, const LayoutMetri
         const std::wstring meta =
             FormatCountWithCommas(selFiles) + L" tệp • Đã chọn " +
             std::to_wstring(selCount) + L"/" + std::to_wstring(items_.size()) + L" mục";
-        draw::DrawTextClipped(
+        draw::DrawTextEllipsis(
             ui,
             meta,
             fmtSmall115_ ? fmtSmall115_ : ui.fontSmall,
@@ -1049,166 +1049,170 @@ void CleanerSubView::RenderItemIcon(const UiResources& ui,
 }
 
 void CleanerSubView::RenderChecklistState(const UiResources& ui, const LayoutMetrics& m) const {
-    const float scrollY = scroll_.CurrentY();
+    const float scrollY = scroll_.SnappedY(ui.dpiScale);
     ui.rt->PushAxisAlignedClip(m.scrollViewport, D2D1_ANTIALIAS_MODE_ALIASED);
+    {
+        draw::ScopedScrollTextMode scrollMode(ui, scroll_.IsAnimating());
+        const UiResources scrollUi = scrollMode.MakeUi(ui);
 
-    // 1. Render the 3 white Group Cards
-    for (const auto& grp : m.groups) {
-        const float top = m.scrollViewport.top + grp.contentY - scrollY;
-        const float bottom = top + grp.height;
-        if (bottom < m.scrollViewport.top - 4.0f || top > m.scrollViewport.bottom + 4.0f) {
-            continue;
-        }
-        const D2D1_RECT_F cardR = D2D1::RectF(m.scrollViewport.left, top, m.scrollViewport.right, bottom);
-        DrawCardElevationShadow(ui, cardR, kCardRadius);
-        FillRoundRectVertCached(ui, brCardBg_, cardR, kCardRadius, Theme::BG_CARD);
-        draw::DrawRoundRect(ui, cardR, kCardRadius, Theme::TURBO_CARD20_BORDER, 1.0f);
-
-        // Group card header
-        const float divY = top + kGroupHeaderH;
-        draw::DrawLine(ui, cardR.left + 1.0f, divY, cardR.right - 1.0f, divY, Theme::ROW_DIVIDER, 1.0f);
-
-        const std::wstring_view title = GroupTitle(grp.group);
-        const float titleW = draw::MeasureTextWidth(ui, title, fmtSemi135_ ? fmtSemi135_ : ui.fontCardTitle, 260.0f);
-        draw::DrawTextClipped(
-            ui,
-            title,
-            fmtSemi135_ ? fmtSemi135_ : ui.fontCardTitle,
-            D2D1::RectF(cardR.left + 14.0f, top, cardR.left + 14.0f + titleW + 6.0f, divY),
-            Theme::TITLE_GENZ,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-        );
-
-        // Subtle item count pill next to group title
-        const std::wstring cntText = std::to_wstring(grp.itemCount) + L" mục";
-        const D2D1_RECT_F cntPill = D2D1::RectF(
-            cardR.left + 22.0f + titleW, top + 9.0f, cardR.left + 22.0f + titleW + 48.0f, divY - 9.0f);
-        draw::DrawPastelBadge(
-            ui,
-            cntPill,
-            cntText,
-            Theme::BG_SURFACE_SUBTLE,
-            Theme::TEXT_SECONDARY,
-            6.0f
-        );
-
-        // Group total scanned size on right
-        const std::wstring grpSizeStr = scanning_ ? L"..." : DeepCleanerEngine::FormatBytesHuman(grp.groupBytes);
-        draw::DrawTextClipped(
-            ui,
-            grpSizeStr,
-            ui.fontSmall,
-            D2D1::RectF(cardR.right - 120.0f, top, cardR.right - 14.0f, divY),
-            grp.groupBytes > 0 ? Theme::ACCENT_TEXT : Theme::TEXT_MUTED,
-            DWRITE_TEXT_ALIGNMENT_TRAILING,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-        );
-    }
-
-    // 2. Render all 13 compact selectable Item Rows
-    for (const auto& slot : m.itemSlots) {
-        const float top = m.scrollViewport.top + slot.contentY - scrollY;
-        const float bottom = top + slot.height;
-        if (bottom < m.scrollViewport.top - 4.0f || top > m.scrollViewport.bottom + 4.0f) {
-            continue;
-        }
-        const CleanItemSpec& item = items_[slot.itemIndex];
-        const D2D1_RECT_F rowR = D2D1::RectF(
-            m.scrollViewport.left + slot.contentX,
-            top,
-            m.scrollViewport.left + slot.contentX + slot.width,
-            bottom
-        );
-        const bool hov = (!scanning_ && !cleaning_ &&
-                          hover_.kind == HitKind::ItemRow &&
-                          hover_.index == static_cast<int>(slot.itemIndex));
-
-        const D2D1_COLOR_F rowBg = item.selected
-            ? Theme::POWER_SEL_BG
-            : (hov ? Theme::ROW_HOVER : Theme::BG_CARD);
-        const D2D1_COLOR_F rowBd = item.selected
-            ? Theme::HEADER_PILL_BORDER
-            : (hov ? Theme::BORDER_ACTIVE : Theme::ROW_DIVIDER);
-        draw::FillRoundRect(ui, rowR, 10.0f, rowBg);
-        draw::DrawRoundRect(ui, rowR, 10.0f, rowBd, 1.0f);
-
-        // VOLT AERO-TECH 3px rounded vertical indicator bar on left when checked
-        if (item.selected) {
-            const D2D1_RECT_F barR = D2D1::RectF(rowR.left + 2.0f, rowR.top + 8.0f, rowR.left + 5.0f, rowR.bottom - 8.0f);
-            draw::FillRoundRect(ui, barR, 1.5f, Theme::VERTICAL_BAR_ACTIVE);
-        }
-
-        const float cy = (rowR.top + rowR.bottom) * 0.5f;
-
-        // Checkbox (16x16)
-        const D2D1_RECT_F chkR = D2D1::RectF(rowR.left + 12.0f, cy - 8.0f, rowR.left + 28.0f, cy + 8.0f);
-        DrawCheckbox(ui, chkR, item.selected, hov);
-
-        // Vector icon (16x16, ZERO lightning)
-        const D2D1_RECT_F icoR = D2D1::RectF(chkR.right + 10.0f, cy - 8.0f, chkR.right + 26.0f, cy + 8.0f);
-        const D2D1_COLOR_F icoCol = item.selected ? Theme::TURBO_PURGE_ICE_ICON : Theme::TEXT_SECONDARY;
-        RenderItemIcon(ui, item, icoR, icoCol);
-
-        // Right-aligned scanned size
-        const std::wstring sizeStr = scanning_ ? L"..." : DeepCleanerEngine::FormatBytesHuman(item.scannedBytes);
-        const float sizeBoxW = 74.0f;
-        const D2D1_RECT_F sizeR = D2D1::RectF(rowR.right - 12.0f - sizeBoxW, rowR.top, rowR.right - 12.0f, rowR.bottom);
-        draw::DrawTextClipped(
-            ui,
-            sizeStr,
-            ui.fontSmall,
-            sizeR,
-            (!scanning_ && item.scannedBytes > 0) ? Theme::CLEAN_FREED_BLUE : Theme::TEXT_MUTED,
-            DWRITE_TEXT_ALIGNMENT_TRAILING,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-        );
-
-        // Optional caution pill (for acct_sessions) placed to the left of sizeR
-        float titleRight = sizeR.left - 8.0f;
-        if (item.hasCautionBadge && !item.cautionText.empty()) {
-            const float textW = draw::MeasureTextWidth(ui, item.cautionText, ui.fontBadge, 200.0f);
-            const float pillW = (std::min)(196.0f, (std::max)(118.0f, textW + 28.0f));
-            const D2D1_RECT_F pillR = D2D1::RectF(titleRight - pillW, cy - 10.5f, titleRight, cy + 10.5f);
-            if (pillR.left > icoR.right + 120.0f) {
-                draw::FillRoundRect(ui, pillR, 6.0f, Theme::RISK_WARN_BG);
-                draw::DrawRoundRect(ui, pillR, 6.0f, Theme::VSS_BADGE_BORDER, 1.0f);
-                icons::DrawWarnTriangleMini(
-                    ui,
-                    D2D1::RectF(pillR.left + 6.0f, cy - 5.5f, pillR.left + 17.0f, cy + 5.5f),
-                    Theme::RISK_WARN_TEXT
-                );
-                draw::DrawTextClipped(
-                    ui,
-                    item.cautionText,
-                    ui.fontBadge,
-                    D2D1::RectF(pillR.left + 19.0f, pillR.top, pillR.right - 6.0f, pillR.bottom),
-                    Theme::RISK_WARN_TEXT,
-                    DWRITE_TEXT_ALIGNMENT_CENTER,
-                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-                );
-                titleRight = pillR.left - 10.0f;
+        // 1. Render the 3 white Group Cards (viewport-culled)
+        for (const auto& grp : m.groups) {
+            const float top = m.scrollViewport.top + grp.contentY - scrollY;
+            const float bottom = top + grp.height;
+            if (bottom < m.scrollViewport.top - 4.0f || top > m.scrollViewport.bottom + 4.0f) {
+                continue;
             }
+            const D2D1_RECT_F cardR = D2D1::RectF(m.scrollViewport.left, top, m.scrollViewport.right, bottom);
+            DrawCardElevationShadow(scrollUi, cardR, kCardRadius);
+            FillRoundRectVertCached(scrollUi, brCardBg_, cardR, kCardRadius, Theme::BG_CARD);
+            draw::DrawRoundRect(scrollUi, cardR, kCardRadius, Theme::TURBO_CARD20_BORDER, 1.0f);
+
+            // Group card header
+            const float divY = top + kGroupHeaderH;
+            draw::DrawLine(scrollUi, cardR.left + 1.0f, divY, cardR.right - 1.0f, divY, Theme::ROW_DIVIDER, 1.0f);
+
+            const std::wstring_view title = GroupTitle(grp.group);
+            const float titleW = draw::MeasureTextWidth(scrollUi, title, fmtSemi135_ ? fmtSemi135_ : scrollUi.fontCardTitle, 260.0f);
+            draw::DrawTextEllipsis(
+                scrollUi,
+                title,
+                fmtSemi135_ ? fmtSemi135_ : scrollUi.fontCardTitle,
+                D2D1::RectF(cardR.left + 14.0f, top, (std::min)(cardR.right - 180.0f, cardR.left + 14.0f + titleW + 6.0f), divY),
+                Theme::TITLE_GENZ,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+            );
+
+            // Subtle item count pill next to group title
+            const std::wstring cntText = std::to_wstring(grp.itemCount) + L" mục";
+            const D2D1_RECT_F cntPill = D2D1::RectF(
+                cardR.left + 22.0f + titleW, top + 9.0f, cardR.left + 22.0f + titleW + 48.0f, divY - 9.0f);
+            draw::DrawPastelBadge(
+                scrollUi,
+                cntPill,
+                cntText,
+                Theme::BG_SURFACE_SUBTLE,
+                Theme::TEXT_SECONDARY,
+                6.0f
+            );
+
+            // Group total scanned size on right
+            const std::wstring grpSizeStr = scanning_ ? L"..." : DeepCleanerEngine::FormatBytesHuman(grp.groupBytes);
+            draw::DrawTextClipped(
+                scrollUi,
+                grpSizeStr,
+                scrollUi.fontSmall,
+                D2D1::RectF(cardR.right - 120.0f, top, cardR.right - 14.0f, divY),
+                grp.groupBytes > 0 ? Theme::ACCENT_TEXT : Theme::TEXT_MUTED,
+                DWRITE_TEXT_ALIGNMENT_TRAILING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+            );
         }
 
-        // Title
-        const D2D1_RECT_F titleR = D2D1::RectF(icoR.right + 9.0f, rowR.top, (std::max)(icoR.right + 40.0f, titleRight), rowR.bottom);
-        draw::DrawTextClipped(
-            ui,
-            item.title,
-            fmtSemi125_ ? fmtSemi125_ : ui.fontBody,
-            titleR,
-            Theme::CARD_BENTO_TITLE,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-        );
+        // 2. Render all 13 compact selectable Item Rows (viewport-culled)
+        for (const auto& slot : m.itemSlots) {
+            const float top = m.scrollViewport.top + slot.contentY - scrollY;
+            const float bottom = top + slot.height;
+            if (bottom < m.scrollViewport.top - 4.0f || top > m.scrollViewport.bottom + 4.0f) {
+                continue;
+            }
+            const CleanItemSpec& item = items_[slot.itemIndex];
+            const D2D1_RECT_F rowR = D2D1::RectF(
+                m.scrollViewport.left + slot.contentX,
+                top,
+                m.scrollViewport.left + slot.contentX + slot.width,
+                bottom
+            );
+            const bool hov = (!scanning_ && !cleaning_ &&
+                              hover_.kind == HitKind::ItemRow &&
+                              hover_.index == static_cast<int>(slot.itemIndex));
+
+            const D2D1_COLOR_F rowBg = item.selected
+                ? Theme::POWER_SEL_BG
+                : (hov ? Theme::ROW_HOVER : Theme::BG_CARD);
+            const D2D1_COLOR_F rowBd = item.selected
+                ? Theme::HEADER_PILL_BORDER
+                : (hov ? Theme::BORDER_ACTIVE : Theme::ROW_DIVIDER);
+            draw::FillRoundRect(scrollUi, rowR, 10.0f, rowBg);
+            draw::DrawRoundRect(scrollUi, rowR, 10.0f, rowBd, 1.0f);
+
+            // VOLT AERO-TECH 3px rounded vertical indicator bar on left when checked
+            if (item.selected) {
+                const D2D1_RECT_F barR = D2D1::RectF(rowR.left + 2.0f, rowR.top + 8.0f, rowR.left + 5.0f, rowR.bottom - 8.0f);
+                draw::FillRoundRect(scrollUi, barR, 1.5f, Theme::VERTICAL_BAR_ACTIVE);
+            }
+
+            const float cy = (rowR.top + rowR.bottom) * 0.5f;
+
+            // Checkbox (16x16)
+            const D2D1_RECT_F chkR = D2D1::RectF(rowR.left + 12.0f, cy - 8.0f, rowR.left + 28.0f, cy + 8.0f);
+            DrawCheckbox(scrollUi, chkR, item.selected, hov);
+
+            // Vector icon (16x16, ZERO lightning)
+            const D2D1_RECT_F icoR = D2D1::RectF(chkR.right + 10.0f, cy - 8.0f, chkR.right + 26.0f, cy + 8.0f);
+            const D2D1_COLOR_F icoCol = item.selected ? Theme::TURBO_PURGE_ICE_ICON : Theme::TEXT_SECONDARY;
+            RenderItemIcon(scrollUi, item, icoR, icoCol);
+
+            // Right-aligned scanned size
+            const std::wstring sizeStr = scanning_ ? L"..." : DeepCleanerEngine::FormatBytesHuman(item.scannedBytes);
+            const float sizeBoxW = 74.0f;
+            const D2D1_RECT_F sizeR = D2D1::RectF(rowR.right - 12.0f - sizeBoxW, rowR.top, rowR.right - 12.0f, rowR.bottom);
+            draw::DrawTextClipped(
+                scrollUi,
+                sizeStr,
+                scrollUi.fontSmall,
+                sizeR,
+                (!scanning_ && item.scannedBytes > 0) ? Theme::CLEAN_FREED_BLUE : Theme::TEXT_MUTED,
+                DWRITE_TEXT_ALIGNMENT_TRAILING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+            );
+
+            // Optional caution pill (for acct_sessions) placed to the left of sizeR
+            float titleRight = sizeR.left - 8.0f;
+            if (item.hasCautionBadge && !item.cautionText.empty()) {
+                const float textW = draw::MeasureTextWidth(scrollUi, item.cautionText, scrollUi.fontBadge, 200.0f);
+                const float pillW = (std::min)(196.0f, (std::max)(118.0f, textW + 28.0f));
+                const D2D1_RECT_F pillR = D2D1::RectF(titleRight - pillW, cy - 10.5f, titleRight, cy + 10.5f);
+                if (pillR.left > icoR.right + 120.0f) {
+                    draw::FillRoundRect(scrollUi, pillR, 6.0f, Theme::RISK_WARN_BG);
+                    draw::DrawRoundRect(scrollUi, pillR, 6.0f, Theme::VSS_BADGE_BORDER, 1.0f);
+                    icons::DrawWarnTriangleMini(
+                        scrollUi,
+                        D2D1::RectF(pillR.left + 6.0f, cy - 5.5f, pillR.left + 17.0f, cy + 5.5f),
+                        Theme::RISK_WARN_TEXT
+                    );
+                    draw::DrawTextEllipsis(
+                        scrollUi,
+                        item.cautionText,
+                        scrollUi.fontBadge,
+                        D2D1::RectF(pillR.left + 19.0f, pillR.top, pillR.right - 6.0f, pillR.bottom),
+                        Theme::RISK_WARN_TEXT,
+                        DWRITE_TEXT_ALIGNMENT_CENTER,
+                        DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+                    );
+                    titleRight = pillR.left - 10.0f;
+                }
+            }
+
+            // Title (fmtSemi125_ has ellipsis trimming sign attached)
+            const D2D1_RECT_F titleR = D2D1::RectF(icoR.right + 9.0f, rowR.top, (std::max)(icoR.right + 40.0f, titleRight), rowR.bottom);
+            draw::DrawTextClipped(
+                scrollUi,
+                item.title,
+                fmtSemi125_ ? fmtSemi125_ : scrollUi.fontBody,
+                titleR,
+                Theme::CARD_BENTO_TITLE,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+            );
+        }
     }
 
     ui.rt->PopAxisAlignedClip();
 }
 
 void CleanerSubView::RenderReportState(const UiResources& ui, const LayoutMetrics& m) const {
-    const float scrollY = scroll_.CurrentY();
+    const float scrollY = scroll_.SnappedY(ui.dpiScale);
     auto toScreen = [&](const D2D1_RECT_F& c) {
         return D2D1::RectF(
             m.scrollViewport.left + c.left,
@@ -1217,274 +1221,284 @@ void CleanerSubView::RenderReportState(const UiResources& ui, const LayoutMetric
             m.scrollViewport.top + c.bottom - scrollY
         );
     };
+    auto inVp = [&](const D2D1_RECT_F& r) noexcept {
+        return r.bottom >= m.scrollViewport.top - 4.0f && r.top <= m.scrollViewport.bottom + 4.0f;
+    };
 
     ui.rt->PushAxisAlignedClip(m.scrollViewport, D2D1_ANTIALIAS_MODE_ALIASED);
-
-    // 1. Left Summary Card ("Bạn vừa giải phóng")
     {
+        draw::ScopedScrollTextMode scrollMode(ui, scroll_.IsAnimating());
+        const UiResources scrollUi = scrollMode.MakeUi(ui);
+
+        // 1. Left Summary Card ("Bạn vừa giải phóng")
         const D2D1_RECT_F lc = toScreen(m.reportLeftCardContent);
-        DrawCardElevationShadow(ui, lc, kCardRadius);
-        FillRoundRectVertCached(ui, brCardBg_, lc, kCardRadius, Theme::BG_CARD);
-        draw::DrawRoundRect(ui, lc, kCardRadius, Theme::TURBO_CARD20_BORDER, 1.0f);
-        DrawTechBrackets(ui, lc, 8.0f, 10.0f, Theme::TECH_BRACKET_IDLE);
+        if (inVp(lc)) {
+            DrawCardElevationShadow(scrollUi, lc, kCardRadius);
+            FillRoundRectVertCached(scrollUi, brCardBg_, lc, kCardRadius, Theme::BG_CARD);
+            draw::DrawRoundRect(scrollUi, lc, kCardRadius, Theme::TURBO_CARD20_BORDER, 1.0f);
+            DrawTechBrackets(scrollUi, lc, 8.0f, 10.0f, Theme::TECH_BRACKET_IDLE);
 
-        const float lx = lc.left + 18.0f;
-        const float lr = lc.right - 18.0f;
+            const float lx = lc.left + 18.0f;
+            const float lr = lc.right - 18.0f;
 
-        draw::DrawTextClipped(
-            ui,
-            L"Bạn vừa giải phóng",
-            fmtSemi135_ ? fmtSemi135_ : ui.fontCardTitle,
-            D2D1::RectF(lx, lc.top + 16.0f, lr, lc.top + 36.0f),
-            Theme::TEXT_SECONDARY,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-        );
-
-        const std::wstring heroVal = DeepCleanerEngine::FormatBytesHuman(report_.totalFreedBytes);
-        draw::DrawTextClipped(
-            ui,
-            heroVal,
-            fmtHero30_ ? fmtHero30_ : ui.fontHeroNum,
-            D2D1::RectF(lx, lc.top + 40.0f, lr, lc.top + 80.0f),
-            Theme::CLEAN_FREED_BLUE,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-        );
-
-        const std::wstring sub =
-            L"Đã dọn " + std::to_wstring(report_.itemsCleanedCount) +
-            L" mục đã chọn • Tệp đang dùng được bỏ qua an toàn.";
-        draw::DrawTextClipped(
-            ui,
-            sub,
-            ui.fontSmall,
-            D2D1::RectF(lx, lc.top + 84.0f, lr, lc.top + 124.0f),
-            Theme::TEXT_SECONDARY,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
-            true
-        );
-
-        // "Quét lại" (Tactile Ice-Blue) + "Xong" (Secondary)
-        const D2D1_RECT_F rRescan = toScreen(m.reportRescanBtnContent);
-        const bool resHov = !scanning_ && hover_.kind == HitKind::ReportBtnRescan;
-        const bool resPrs = !scanning_ && pressed_.kind == HitKind::ReportBtnRescan;
-        if (resPrs) {
-            draw::FillRoundRect(ui, rRescan, 9.0f, Theme::TURBO_PURGE_ICE_PRESSED_BG);
-            draw::DrawRoundRect(ui, rRescan, 9.0f, Theme::TURBO_PURGE_ICE_PRESSED_BORDER, 1.2f);
-        } else {
-            FillRoundRectVertCached(
-                ui,
-                resHov ? brIceBtnHover_ : brIceBtn_,
-                rRescan,
-                9.0f,
-                resHov ? Theme::TURBO_PURGE_ICE_HOVER_TOP : Theme::TURBO_PURGE_ICE_TOP
-            );
-            draw::DrawRoundRect(
-                ui, rRescan, 9.0f,
-                resHov ? Theme::TURBO_PURGE_ICE_HOVER_BORDER : Theme::TURBO_PURGE_ICE_BORDER, 1.2f);
-            draw::DrawLine(
-                ui, rRescan.left + 9.0f, rRescan.top + 1.0f, rRescan.right - 9.0f, rRescan.top + 1.0f,
-                Theme::TURBO_PURGE_ICE_SHEEN, 1.0f);
-        }
-        draw::DrawTextClipped(
-            ui,
-            L"Quét lại",
-            ui.fontSmall,
-            rRescan,
-            resHov ? Theme::TURBO_PURGE_ICE_HOVER_TEXT : Theme::TURBO_PURGE_ICE_TEXT,
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-        );
-
-        const D2D1_RECT_F rDone = toScreen(m.reportDoneBtnContent);
-        draw::DrawSecondaryButton(
-            ui,
-            rDone,
-            L"Xong",
-            hover_.kind == HitKind::ReportBtnDone,
-            pressed_.kind == HitKind::ReportBtnDone,
-            9.0f
-        );
-    }
-
-    // 2. Right Disk Comparison Card ("Ổ đĩa OS (C:)")
-    {
-        const D2D1_RECT_F rc = toScreen(m.reportRightCardContent);
-        DrawCardElevationShadow(ui, rc, kCardRadius);
-        FillRoundRectVertCached(ui, brCardBg_, rc, kCardRadius, Theme::BG_CARD);
-        draw::DrawRoundRect(ui, rc, kCardRadius, Theme::TURBO_CARD20_BORDER, 1.0f);
-
-        const float rx = rc.left + 18.0f;
-        const float rr = rc.right - 18.0f;
-
-        draw::DrawTextClipped(
-            ui,
-            L"Ổ đĩa OS (C:)",
-            fmtSemi135_ ? fmtSemi135_ : ui.fontCardTitle,
-            D2D1::RectF(rx, rc.top + 16.0f, rr, rc.top + 36.0f),
-            Theme::TEXT_SECONDARY,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-        );
-
-        const uint64_t osDelta = (report_.osFreeAfterBytes > report_.osFreeBeforeBytes)
-            ? (report_.osFreeAfterBytes - report_.osFreeBeforeBytes)
-            : report_.totalFreedBytes;
-        const std::wstring gainStr = L"+" + DeepCleanerEngine::FormatBytesHuman(osDelta);
-        const float gainW = draw::MeasureTextWidth(ui, gainStr, fmtGain22_ ? fmtGain22_ : ui.fontMetric, 160.0f);
-        draw::DrawTextClipped(
-            ui,
-            gainStr,
-            fmtGain22_ ? fmtGain22_ : ui.fontMetric,
-            D2D1::RectF(rx, rc.top + 38.0f, (std::min)(rr, rx + gainW + 4.0f), rc.top + 68.0f),
-            Theme::CLEAN_GAIN_GREEN,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-        );
-        if (rx + gainW + 12.0f < rr) {
             draw::DrawTextClipped(
-                ui,
-                L"dung lượng trống tăng thêm sau khi dọn",
-                fmtSmall115_ ? fmtSmall115_ : ui.fontSmall,
-                D2D1::RectF(rx + gainW + 10.0f, rc.top + 43.0f, rr, rc.top + 66.0f),
+                scrollUi,
+                L"Bạn vừa giải phóng",
+                fmtSemi135_ ? fmtSemi135_ : scrollUi.fontCardTitle,
+                D2D1::RectF(lx, lc.top + 16.0f, lr, lc.top + 36.0f),
                 Theme::TEXT_SECONDARY,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER
             );
-        }
 
-        const double totalD = (report_.osTotalBytes > 0) ? static_cast<double>(report_.osTotalBytes) : 1.0;
-        const float usedBeforeRatio = static_cast<float>((std::clamp)(
-            (report_.osTotalBytes > report_.osFreeBeforeBytes)
-                ? (static_cast<double>(report_.osTotalBytes - report_.osFreeBeforeBytes) / totalD)
-                : 0.0,
-            0.0, 1.0));
-        const float usedAfterRatio = static_cast<float>((std::clamp)(
-            (report_.osTotalBytes > report_.osFreeAfterBytes)
-                ? (static_cast<double>(report_.osTotalBytes - report_.osFreeAfterBytes) / totalD)
-                : 0.0,
-            0.0, 1.0));
-
-        auto drawCompBar = [&](float topY, std::wstring_view label, uint64_t freeBytes, float usedRatio) {
+            const std::wstring heroVal = DeepCleanerEngine::FormatBytesHuman(report_.totalFreedBytes);
             draw::DrawTextClipped(
-                ui, label, fmtSmall115_ ? fmtSmall115_ : ui.fontSmall,
-                D2D1::RectF(rx, topY, rx + 140.0f, topY + 16.0f),
-                Theme::TEXT_PRIMARY, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            draw::DrawTextClipped(
-                ui, L"Còn trống " + FormatGb1Dec(freeBytes), fmtSmall115_ ? fmtSmall115_ : ui.fontSmall,
-                D2D1::RectF(rx + 140.0f, topY, rr, topY + 16.0f),
-                Theme::TEXT_SECONDARY, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                scrollUi,
+                heroVal,
+                fmtHero30_ ? fmtHero30_ : scrollUi.fontHeroNum,
+                D2D1::RectF(lx, lc.top + 40.0f, lr, lc.top + 80.0f),
+                Theme::CLEAN_FREED_BLUE,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+            );
 
-            const D2D1_RECT_F track = D2D1::RectF(rx, topY + 20.0f, rr, topY + 30.0f);
-            draw::FillRoundRect(ui, track, 5.0f, Theme::CLEAN_BAR_FREE);
-            const float usedW = (track.right - track.left) * usedRatio;
-            if (usedW > 2.0f) {
-                const D2D1_RECT_F usedR = D2D1::RectF(track.left, track.top, track.left + usedW, track.bottom);
-                draw::FillRoundRect(ui, usedR, 5.0f, Theme::CLEAN_BAR_USED);
-            }
-        };
-
-        drawCompBar(rc.top + 78.0f, L"Trước khi dọn", report_.osFreeBeforeBytes, usedBeforeRatio);
-        drawCompBar(rc.top + 118.0f, L"Sau khi dọn", report_.osFreeAfterBytes, usedAfterRatio);
-
-        // Compact legend at card bottom
-        const float legY = rc.bottom - 18.0f;
-        draw::FillCircle(ui, rx + 5.0f, legY, 4.0f, Theme::CLEAN_BAR_USED);
-        draw::DrawTextClipped(
-            ui, L"Đã dùng", fmtSmall115_ ? fmtSmall115_ : ui.fontSmall,
-            D2D1::RectF(rx + 14.0f, legY - 8.0f, rx + 82.0f, legY + 8.0f),
-            Theme::TEXT_SECONDARY, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-
-        draw::FillCircle(ui, rx + 92.0f, legY, 4.0f, Theme::CLEAN_BAR_FREE);
-        draw::DrawTextClipped(
-            ui, L"Còn trống", fmtSmall115_ ? fmtSmall115_ : ui.fontSmall,
-            D2D1::RectF(rx + 101.0f, legY - 8.0f, rx + 184.0f, legY + 8.0f),
-            Theme::TEXT_SECONDARY, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    }
-
-    // 3. Bottom Card ("Chi tiết đã dọn")
-    {
-        const D2D1_RECT_F dc = toScreen(m.reportDetailsCardContent);
-        DrawCardElevationShadow(ui, dc, kCardRadius);
-        FillRoundRectVertCached(ui, brCardBg_, dc, kCardRadius, Theme::BG_CARD);
-        draw::DrawRoundRect(ui, dc, kCardRadius, Theme::TURBO_CARD20_BORDER, 1.0f);
-
-        const float divY = dc.top + 38.0f;
-        draw::DrawLine(ui, dc.left + 1.0f, divY, dc.right - 1.0f, divY, Theme::ROW_DIVIDER, 1.0f);
-
-        draw::DrawTextClipped(
-            ui,
-            L"Chi tiết đã dọn",
-            fmtSemi135_ ? fmtSemi135_ : ui.fontCardTitle,
-            D2D1::RectF(dc.left + 16.0f, dc.top, dc.left + 220.0f, divY),
-            Theme::TITLE_GENZ,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-        );
-
-        const std::wstring filesMeta = FormatCountWithCommas(report_.totalFilesDeleted) + L" tệp đã xóa";
-        draw::DrawTextClipped(
-            ui,
-            filesMeta,
-            ui.fontSmall,
-            D2D1::RectF(dc.right - 180.0f, dc.top, dc.right - 16.0f, divY),
-            Theme::TEXT_SECONDARY,
-            DWRITE_TEXT_ALIGNMENT_TRAILING,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-        );
-
-        const float innerW = (std::max)(120.0f, (dc.right - dc.left) - 28.0f);
-        const float colW = (std::max)(80.0f, (innerW - 10.0f) * 0.5f);
-        const float startY = divY + 10.0f;
-
-        if (report_.details.empty()) {
-            draw::DrawTextClipped(
-                ui,
-                L"Không có mục nào được dọn trong phiên này.",
-                ui.fontSmall,
-                D2D1::RectF(dc.left + 16.0f, startY, dc.right - 16.0f, startY + 32.0f),
+            const std::wstring sub =
+                L"Đã dọn " + std::to_wstring(report_.itemsCleanedCount) +
+                L" mục đã chọn • Tệp đang dùng được bỏ qua an toàn.";
+            draw::DrawTextEllipsis(
+                scrollUi,
+                sub,
+                scrollUi.fontSmall,
+                D2D1::RectF(lx, lc.top + 84.0f, lr, lc.top + 124.0f),
                 Theme::TEXT_SECONDARY,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+                true
+            );
+
+            // "Quét lại" (Tactile Ice-Blue) + "Xong" (Secondary)
+            const D2D1_RECT_F rRescan = toScreen(m.reportRescanBtnContent);
+            const bool resHov = !scanning_ && hover_.kind == HitKind::ReportBtnRescan;
+            const bool resPrs = !scanning_ && pressed_.kind == HitKind::ReportBtnRescan;
+            if (resPrs) {
+                draw::FillRoundRect(scrollUi, rRescan, 9.0f, Theme::TURBO_PURGE_ICE_PRESSED_BG);
+                draw::DrawRoundRect(scrollUi, rRescan, 9.0f, Theme::TURBO_PURGE_ICE_PRESSED_BORDER, 1.2f);
+            } else {
+                FillRoundRectVertCached(
+                    scrollUi,
+                    resHov ? brIceBtnHover_ : brIceBtn_,
+                    rRescan,
+                    9.0f,
+                    resHov ? Theme::TURBO_PURGE_ICE_HOVER_TOP : Theme::TURBO_PURGE_ICE_TOP
+                );
+                draw::DrawRoundRect(
+                    scrollUi, rRescan, 9.0f,
+                    resHov ? Theme::TURBO_PURGE_ICE_HOVER_BORDER : Theme::TURBO_PURGE_ICE_BORDER, 1.2f);
+                draw::DrawLine(
+                    scrollUi, rRescan.left + 9.0f, rRescan.top + 1.0f, rRescan.right - 9.0f, rRescan.top + 1.0f,
+                    Theme::TURBO_PURGE_ICE_SHEEN, 1.0f);
+            }
+            draw::DrawTextClipped(
+                scrollUi,
+                L"Quét lại",
+                scrollUi.fontSmall,
+                rRescan,
+                resHov ? Theme::TURBO_PURGE_ICE_HOVER_TEXT : Theme::TURBO_PURGE_ICE_TEXT,
                 DWRITE_TEXT_ALIGNMENT_CENTER,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER
             );
-        } else {
-            for (size_t i = 0; i < report_.details.size(); ++i) {
-                const auto& d = report_.details[i];
-                const size_t row = i / 2u;
-                const size_t col = i % 2u;
-                const float rx = dc.left + 14.0f + static_cast<float>(col) * (colW + 10.0f);
-                const float ry = startY + static_cast<float>(row) * (kDetailRowH + 8.0f);
-                const D2D1_RECT_F itemR = D2D1::RectF(rx, ry, rx + colW, ry + kDetailRowH);
 
-                draw::FillRoundRect(ui, itemR, 9.0f, Theme::BG_CARD_TINT);
-                draw::DrawRoundRect(ui, itemR, 9.0f, Theme::ROW_DIVIDER, 1.0f);
+            const D2D1_RECT_F rDone = toScreen(m.reportDoneBtnContent);
+            draw::DrawSecondaryButton(
+                scrollUi,
+                rDone,
+                L"Xong",
+                hover_.kind == HitKind::ReportBtnDone,
+                pressed_.kind == HitKind::ReportBtnDone,
+                9.0f
+            );
+        }
 
-                const float cy = (itemR.top + itemR.bottom) * 0.5f;
-                draw::FillCircle(ui, itemR.left + 13.0f, cy, 3.5f,
-                                 d.freedBytes > 0 ? Theme::CLEAN_GAIN_GREEN : Theme::TEXT_MUTED);
+        // 2. Right Disk Comparison Card ("Ổ đĩa OS (C:)")
+        const D2D1_RECT_F rc = toScreen(m.reportRightCardContent);
+        if (inVp(rc)) {
+            DrawCardElevationShadow(scrollUi, rc, kCardRadius);
+            FillRoundRectVertCached(scrollUi, brCardBg_, rc, kCardRadius, Theme::BG_CARD);
+            draw::DrawRoundRect(scrollUi, rc, kCardRadius, Theme::TURBO_CARD20_BORDER, 1.0f);
 
-                const std::wstring fStr = DeepCleanerEngine::FormatBytesHuman(d.freedBytes);
-                draw::DrawTextClipped(
-                    ui,
-                    fStr,
-                    ui.fontSmall,
-                    D2D1::RectF(itemR.right - 84.0f, itemR.top, itemR.right - 12.0f, itemR.bottom),
-                    d.freedBytes > 0 ? Theme::CLEAN_FREED_BLUE : Theme::TEXT_MUTED,
-                    DWRITE_TEXT_ALIGNMENT_TRAILING,
-                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-                );
+            const float rx = rc.left + 18.0f;
+            const float rr = rc.right - 18.0f;
 
-                draw::DrawTextClipped(
-                    ui,
-                    d.title,
-                    fmtSemi125_ ? fmtSemi125_ : ui.fontSmall,
-                    D2D1::RectF(itemR.left + 24.0f, itemR.top, itemR.right - 88.0f, itemR.bottom),
-                    Theme::CARD_BENTO_TITLE,
+            draw::DrawTextClipped(
+                scrollUi,
+                L"Ổ đĩa OS (C:)",
+                fmtSemi135_ ? fmtSemi135_ : scrollUi.fontCardTitle,
+                D2D1::RectF(rx, rc.top + 16.0f, rr, rc.top + 36.0f),
+                Theme::TEXT_SECONDARY,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+            );
+
+            const uint64_t osDelta = (report_.osFreeAfterBytes > report_.osFreeBeforeBytes)
+                ? (report_.osFreeAfterBytes - report_.osFreeBeforeBytes)
+                : report_.totalFreedBytes;
+            const std::wstring gainStr = L"+" + DeepCleanerEngine::FormatBytesHuman(osDelta);
+            const float gainW = draw::MeasureTextWidth(scrollUi, gainStr, fmtGain22_ ? fmtGain22_ : scrollUi.fontMetric, 160.0f);
+            draw::DrawTextClipped(
+                scrollUi,
+                gainStr,
+                fmtGain22_ ? fmtGain22_ : scrollUi.fontMetric,
+                D2D1::RectF(rx, rc.top + 38.0f, (std::min)(rr, rx + gainW + 4.0f), rc.top + 68.0f),
+                Theme::CLEAN_GAIN_GREEN,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+            );
+            if (rx + gainW + 12.0f < rr) {
+                draw::DrawTextEllipsis(
+                    scrollUi,
+                    L"dung lượng trống tăng thêm sau khi dọn",
+                    fmtSmall115_ ? fmtSmall115_ : scrollUi.fontSmall,
+                    D2D1::RectF(rx + gainW + 10.0f, rc.top + 43.0f, rr, rc.top + 66.0f),
+                    Theme::TEXT_SECONDARY,
                     DWRITE_TEXT_ALIGNMENT_LEADING,
                     DWRITE_PARAGRAPH_ALIGNMENT_CENTER
                 );
+            }
+
+            const double totalD = (report_.osTotalBytes > 0) ? static_cast<double>(report_.osTotalBytes) : 1.0;
+            const float usedBeforeRatio = static_cast<float>((std::clamp)(
+                (report_.osTotalBytes > report_.osFreeBeforeBytes)
+                    ? (static_cast<double>(report_.osTotalBytes - report_.osFreeBeforeBytes) / totalD)
+                    : 0.0,
+                0.0, 1.0));
+            const float usedAfterRatio = static_cast<float>((std::clamp)(
+                (report_.osTotalBytes > report_.osFreeAfterBytes)
+                    ? (static_cast<double>(report_.osTotalBytes - report_.osFreeAfterBytes) / totalD)
+                    : 0.0,
+                0.0, 1.0));
+
+            auto drawCompBar = [&](float topY, std::wstring_view label, uint64_t freeBytes, float usedRatio) {
+                draw::DrawTextClipped(
+                    scrollUi, label, fmtSmall115_ ? fmtSmall115_ : scrollUi.fontSmall,
+                    D2D1::RectF(rx, topY, rx + 140.0f, topY + 16.0f),
+                    Theme::TEXT_PRIMARY, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                draw::DrawTextClipped(
+                    scrollUi, L"Còn trống " + FormatGb1Dec(freeBytes), fmtSmall115_ ? fmtSmall115_ : scrollUi.fontSmall,
+                    D2D1::RectF(rx + 140.0f, topY, rr, topY + 16.0f),
+                    Theme::TEXT_SECONDARY, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+                const D2D1_RECT_F track = D2D1::RectF(rx, topY + 20.0f, rr, topY + 30.0f);
+                draw::FillRoundRect(scrollUi, track, 5.0f, Theme::CLEAN_BAR_FREE);
+                const float usedW = (track.right - track.left) * usedRatio;
+                if (usedW > 2.0f) {
+                    const D2D1_RECT_F usedR = D2D1::RectF(track.left, track.top, track.left + usedW, track.bottom);
+                    draw::FillRoundRect(scrollUi, usedR, 5.0f, Theme::CLEAN_BAR_USED);
+                }
+            };
+
+            drawCompBar(rc.top + 78.0f, L"Trước khi dọn", report_.osFreeBeforeBytes, usedBeforeRatio);
+            drawCompBar(rc.top + 118.0f, L"Sau khi dọn", report_.osFreeAfterBytes, usedAfterRatio);
+
+            // Compact legend at card bottom
+            const float legY = rc.bottom - 18.0f;
+            draw::FillCircle(scrollUi, rx + 5.0f, legY, 4.0f, Theme::CLEAN_BAR_USED);
+            draw::DrawTextClipped(
+                scrollUi, L"Đã dùng", fmtSmall115_ ? fmtSmall115_ : scrollUi.fontSmall,
+                D2D1::RectF(rx + 14.0f, legY - 8.0f, rx + 82.0f, legY + 8.0f),
+                Theme::TEXT_SECONDARY, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+            draw::FillCircle(scrollUi, rx + 92.0f, legY, 4.0f, Theme::CLEAN_BAR_FREE);
+            draw::DrawTextClipped(
+                scrollUi, L"Còn trống", fmtSmall115_ ? fmtSmall115_ : scrollUi.fontSmall,
+                D2D1::RectF(rx + 101.0f, legY - 8.0f, rx + 184.0f, legY + 8.0f),
+                Theme::TEXT_SECONDARY, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        }
+
+        // 3. Bottom Card ("Chi tiết đã dọn", viewport-culled)
+        const D2D1_RECT_F dc = toScreen(m.reportDetailsCardContent);
+        if (inVp(dc)) {
+            DrawCardElevationShadow(scrollUi, dc, kCardRadius);
+            FillRoundRectVertCached(scrollUi, brCardBg_, dc, kCardRadius, Theme::BG_CARD);
+            draw::DrawRoundRect(scrollUi, dc, kCardRadius, Theme::TURBO_CARD20_BORDER, 1.0f);
+
+            const float divY = dc.top + 38.0f;
+            draw::DrawLine(scrollUi, dc.left + 1.0f, divY, dc.right - 1.0f, divY, Theme::ROW_DIVIDER, 1.0f);
+
+            draw::DrawTextClipped(
+                scrollUi,
+                L"Chi tiết đã dọn",
+                fmtSemi135_ ? fmtSemi135_ : scrollUi.fontCardTitle,
+                D2D1::RectF(dc.left + 16.0f, dc.top, dc.left + 220.0f, divY),
+                Theme::TITLE_GENZ,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+            );
+
+            const std::wstring filesMeta = FormatCountWithCommas(report_.totalFilesDeleted) + L" tệp đã xóa";
+            draw::DrawTextClipped(
+                scrollUi,
+                filesMeta,
+                scrollUi.fontSmall,
+                D2D1::RectF(dc.right - 180.0f, dc.top, dc.right - 16.0f, divY),
+                Theme::TEXT_SECONDARY,
+                DWRITE_TEXT_ALIGNMENT_TRAILING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+            );
+
+            const float innerW = (std::max)(120.0f, (dc.right - dc.left) - 28.0f);
+            const float colW = (std::max)(80.0f, (innerW - 10.0f) * 0.5f);
+            const float startY = divY + 10.0f;
+
+            if (report_.details.empty()) {
+                draw::DrawTextEllipsis(
+                    scrollUi,
+                    L"Không có mục nào được dọn trong phiên này.",
+                    scrollUi.fontSmall,
+                    D2D1::RectF(dc.left + 16.0f, startY, dc.right - 16.0f, startY + 32.0f),
+                    Theme::TEXT_SECONDARY,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+                );
+            } else {
+                for (size_t i = 0; i < report_.details.size(); ++i) {
+                    const auto& d = report_.details[i];
+                    const size_t row = i / 2u;
+                    const size_t col = i % 2u;
+                    const float rx = dc.left + 14.0f + static_cast<float>(col) * (colW + 10.0f);
+                    const float ry = startY + static_cast<float>(row) * (kDetailRowH + 8.0f);
+                    const D2D1_RECT_F itemR = D2D1::RectF(rx, ry, rx + colW, ry + kDetailRowH);
+                    if (!inVp(itemR)) {
+                        continue;
+                    }
+
+                    draw::FillRoundRect(scrollUi, itemR, 9.0f, Theme::BG_CARD_TINT);
+                    draw::DrawRoundRect(scrollUi, itemR, 9.0f, Theme::ROW_DIVIDER, 1.0f);
+
+                    const float cy = (itemR.top + itemR.bottom) * 0.5f;
+                    draw::FillCircle(scrollUi, itemR.left + 13.0f, cy, 3.5f,
+                                     d.freedBytes > 0 ? Theme::CLEAN_GAIN_GREEN : Theme::TEXT_MUTED);
+
+                    const std::wstring fStr = DeepCleanerEngine::FormatBytesHuman(d.freedBytes);
+                    draw::DrawTextClipped(
+                        scrollUi,
+                        fStr,
+                        scrollUi.fontSmall,
+                        D2D1::RectF(itemR.right - 84.0f, itemR.top, itemR.right - 12.0f, itemR.bottom),
+                        d.freedBytes > 0 ? Theme::CLEAN_FREED_BLUE : Theme::TEXT_MUTED,
+                        DWRITE_TEXT_ALIGNMENT_TRAILING,
+                        DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+                    );
+
+                    draw::DrawTextClipped(
+                        scrollUi,
+                        d.title,
+                        fmtSemi125_ ? fmtSemi125_ : scrollUi.fontSmall,
+                        D2D1::RectF(itemR.left + 24.0f, itemR.top, itemR.right - 88.0f, itemR.bottom),
+                        Theme::CARD_BENTO_TITLE,
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                        DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+                    );
+                }
             }
         }
     }
@@ -1496,7 +1510,7 @@ void CleanerSubView::RenderBottomFade(const UiResources& ui, const LayoutMetrics
     if (!ui.rt || !brBottomFade_ || m.maxScroll <= 0.5f) {
         return;
     }
-    const float remaining = m.maxScroll - scroll_.CurrentY();
+    const float remaining = m.maxScroll - scroll_.SnappedY(ui.dpiScale);
     if (remaining <= 1.0f) {
         return;
     }
@@ -1713,10 +1727,12 @@ bool CleanerSubView::OnMouseWheel(float delta, const D2D1_RECT_F& contentBounds)
         return false;
     }
 
-    const float notches = (std::fabs(delta) > 20.0f) ? (delta / 120.0f) : delta;
     const float prevTarget = scroll_.TargetY();
-    scroll_.OnWheelNotches(notches);
-    return scroll_.IsAnimating() || (std::fabs(scroll_.TargetY() - prevTarget) >= 0.25f);
+    const float prevCur = scroll_.CurrentY();
+    scroll_.OnWheelDelta(delta);
+    return scroll_.IsAnimating() ||
+           (std::fabs(scroll_.TargetY() - prevTarget) >= 0.05f) ||
+           (std::fabs(scroll_.CurrentY() - prevCur) >= 0.05f);
 }
 
 void CleanerSubView::OnDeactivate() {

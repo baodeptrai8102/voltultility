@@ -40,7 +40,7 @@ constexpr float kDnsRowHeight = 56.0f;
 constexpr float kDnsTableHeaderH = 36.0f;
 constexpr size_t kMaxSearchLen = 64u;
 
-constexpr std::array<std::wstring_view, 15> kSidebarLabels = {
+constexpr std::array<std::wstring_view, 16> kSidebarLabels = {
     L"HYPERCORE",
     L"Tổng quan",
     L"Phần cứng",
@@ -52,13 +52,14 @@ constexpr std::array<std::wstring_view, 15> kSidebarLabels = {
     L"Quản lý App",
     L"Khởi động",
     L"Quản lý nguồn",
+    L"Hẹn giờ tắt máy",
     L"Công cụ & BIOS",
     L"Tối ưu theo Game",
     L"Sức khỏe máy",
     L"Linh kiện"
 };
 
-constexpr std::array<IconType, 15> kSidebarIcons = {
+constexpr std::array<IconType, 16> kSidebarIcons = {
     IconType::Layers,
     IconType::Gauge,
     IconType::Cpu,
@@ -70,6 +71,7 @@ constexpr std::array<IconType, 15> kSidebarIcons = {
     IconType::Apps,
     IconType::Sliders,
     IconType::Gauge,
+    IconType::Clock,
     IconType::Wrench,
     IconType::Apps,
     IconType::Shield,
@@ -1193,6 +1195,14 @@ void TweaksView::SetInventoryCallbacks(InventorySubViewCallbacks cb) {
     inventorySubView_.SetCallbacks(std::move(cb));
 }
 
+void TweaksView::SetShutdownCallbacks(ShutdownSubViewCallbacks cb) {
+    shutdownSubView_.SetCallbacks(std::move(cb));
+}
+
+void TweaksView::SetShutdownScheduleActive(bool active) noexcept {
+    shutdownScheduleActive_ = active;
+}
+
 bool TweaksView::IsInventoryFullscreenOverlayActive() const noexcept {
     return activeSidebarIdx_ == kSidebarInventoryIndex &&
            inventorySubView_.IsFullscreenOverlayActive();
@@ -1351,6 +1361,9 @@ bool TweaksView::IsActiveSubViewModalOrPopupOpen() const noexcept {
     if (activeSidebarIdx_ == kSidebarPowerIndex) {
         return powerSubView_.IsPopupOpen();
     }
+    if (activeSidebarIdx_ == kSidebarShutdownIndex) {
+        return shutdownSubView_.IsPopupOpen();
+    }
     if (activeSidebarIdx_ == kSidebarProToolsIndex) {
         return proToolsSubView_.IsModalOpen();
     }
@@ -1386,6 +1399,9 @@ void TweaksView::DeactivateSubView(int sidebarIdx) {
         break;
     case kSidebarPowerIndex:
         powerSubView_.OnDeactivate();
+        break;
+    case kSidebarShutdownIndex:
+        shutdownSubView_.OnDeactivate();
         break;
     case kSidebarProToolsIndex:
         proToolsSubView_.OnDeactivate();
@@ -1739,9 +1755,9 @@ TweaksView::LayoutMetrics TweaksView::ComputeLayout(const D2D1_RECT_F& bounds) c
         kBottomBlockH + 5.0f;
     const float availForItems = (std::max)(225.0f, sidebarH - fixedChromeH);
     const float itemGap = (availForItems >= 445.0f) ? 2.0f : ((availForItems >= 380.0f) ? 1.5f : 1.0f);
-    // 15 items have 12 intra-group gaps (6 in Group 1 + 5 in Group 2 + 1 in Group 3)
+    // 16 items have 13 intra-group gaps (6 in Group 1 + 6 in Group 2 + 1 in Group 3)
     const float itemH = (std::clamp)(
-        (availForItems - 12.0f * itemGap) / static_cast<float>(kSidebarCount),
+        (availForItems - 13.0f * itemGap) / static_cast<float>(kSidebarCount),
         15.0f,
         28.0f
     );
@@ -1856,7 +1872,7 @@ TweaksView::LayoutMetrics TweaksView::ComputeLayout(const D2D1_RECT_F& bounds) c
             const float trackH = m.scrollTrackRect.bottom - m.scrollTrackRect.top;
             const float visibleRatio = (std::clamp)(viewportH / (std::max)(1.0f, m.contentHeight), 0.14f, 1.0f);
             const float thumbH = (std::max)(34.0f, trackH * visibleRatio);
-            const float scrollRatio = (std::clamp)(scroll_.CurrentY() / m.maxScroll, 0.0f, 1.0f);
+            const float scrollRatio = (std::clamp)(scroll_.SnappedY(lastDpiScale_) / m.maxScroll, 0.0f, 1.0f);
             const float thumbTop = m.scrollTrackRect.top + (trackH - thumbH) * scrollRatio;
             m.scrollThumbRect = D2D1::RectF(trackLeft, thumbTop, trackRight, thumbTop + thumbH);
         }
@@ -2035,7 +2051,7 @@ TweaksView::LayoutMetrics TweaksView::ComputeLayout(const D2D1_RECT_F& bounds) c
             const float trackH = m.scrollTrackRect.bottom - m.scrollTrackRect.top;
             const float visibleRatio = (std::clamp)(viewportH / (std::max)(1.0f, m.contentHeight), 0.14f, 1.0f);
             const float thumbH = (std::max)(34.0f, trackH * visibleRatio);
-            const float scrollRatio = (std::clamp)(scroll_.CurrentY() / m.maxScroll, 0.0f, 1.0f);
+            const float scrollRatio = (std::clamp)(scroll_.SnappedY(lastDpiScale_) / m.maxScroll, 0.0f, 1.0f);
             const float thumbTop = m.scrollTrackRect.top + (trackH - thumbH) * scrollRatio;
             m.scrollThumbRect = D2D1::RectF(trackLeft, thumbTop, trackRight, thumbTop + thumbH);
         }
@@ -2133,7 +2149,7 @@ D2D1_RECT_F TweaksView::ComputeCardRect(const LayoutMetrics& m, size_t filteredP
     const size_t row = filteredPos / 2u;
     const size_t col = filteredPos % 2u;
     const float left = m.gridViewport.left + static_cast<float>(col) * (m.colWidth + kGridGap);
-    const float top = m.gridViewport.top + static_cast<float>(row) * (kCardHeight + kGridGap) - scroll_.CurrentY();
+    const float top = m.gridViewport.top + static_cast<float>(row) * (kCardHeight + kGridGap) - scroll_.SnappedY(lastDpiScale_);
     return D2D1::RectF(left, top, left + m.colWidth, top + kCardHeight);
 }
 
@@ -2156,7 +2172,7 @@ D2D1_RECT_F TweaksView::ComputeRiskPillRect(const D2D1_RECT_F& cardRect, const T
 }
 
 D2D1_RECT_F TweaksView::ComputeDnsRowRect(const LayoutMetrics& m, size_t rowIndex) const noexcept {
-    const float top = m.dnsRowsViewport.top + static_cast<float>(rowIndex) * kDnsRowHeight - scroll_.CurrentY();
+    const float top = m.dnsRowsViewport.top + static_cast<float>(rowIndex) * kDnsRowHeight - scroll_.SnappedY(lastDpiScale_);
     return D2D1::RectF(m.dnsRowsViewport.left, top, m.dnsRowsViewport.right, top + kDnsRowHeight);
 }
 
@@ -2203,7 +2219,8 @@ void TweaksView::StartSidebarAnimation(const LayoutMetrics& m, int newSidebarIdx
     const float targetY = m.sidebarGroupRects[idx].top;
     const float minPillY = m.sidebarGroupRects[0].top;
     const float maxPillY = m.sidebarGroupRects[kSidebarCount - 1].top;
-    if (!sidebarPillInitialized_ ||
+    if (SmoothScrollController::IsReducedMotionEnabled() ||
+        !sidebarPillInitialized_ ||
         sidebarPillCurrentY_ < minPillY - 0.5f ||
         sidebarPillCurrentY_ > maxPillY + 0.5f) {
         sidebarPillStartY_ = targetY;
@@ -2249,7 +2266,7 @@ void TweaksView::StartSubTabAnimation(const LayoutMetrics& m, int newSubIdx) noe
     }
     const int idx = (std::clamp)(newSubIdx, 0, m.subTabCount - 1);
     const D2D1_RECT_F& target = m.subTabRects[idx];
-    if (!subTabInitialized_) {
+    if (SmoothScrollController::IsReducedMotionEnabled() || !subTabInitialized_) {
         SnapSubTabUnderline(m);
         return;
     }
@@ -2345,7 +2362,7 @@ TweaksView::HitResult TweaksView::HitTest(float x, float y, const LayoutMetrics&
             }
         }
         if (draw::PointInRect(x, y, m.dnsRowsViewport)) {
-            const float relY = (y - m.dnsRowsViewport.top) + scroll_.CurrentY();
+            const float relY = (y - m.dnsRowsViewport.top) + scroll_.SnappedY(lastDpiScale_);
             if (relY >= 0.0f) {
                 const size_t idx = static_cast<size_t>(relY / kDnsRowHeight);
                 if (idx < dnsProviders_.size()) {
@@ -2424,7 +2441,7 @@ TweaksView::HitResult TweaksView::HitTest(float x, float y, const LayoutMetrics&
 
     // 2-Column Card Grid
     if (draw::PointInRect(x, y, m.gridViewport)) {
-        const float relY = (y - m.gridViewport.top) + scroll_.CurrentY();
+        const float relY = (y - m.gridViewport.top) + scroll_.SnappedY(lastDpiScale_);
         if (relY >= 0.0f) {
             const float rowPitch = kCardHeight + kGridGap;
             const size_t row = static_cast<size_t>(relY / rowPitch);
@@ -2495,6 +2512,7 @@ void TweaksView::Render(const UiResources& ui, const D2D1_RECT_F& bounds) {
     }
 
     EnsureCachedBrushes(ui);
+    lastDpiScale_ = (ui.dpiScale > 0.25f) ? ui.dpiScale : 1.0f;
     lastBounds_ = bounds;
     hasLastBounds_ = true;
     ClampScroll(bounds);
@@ -2548,6 +2566,9 @@ void TweaksView::Render(const UiResources& ui, const D2D1_RECT_F& bounds) {
         case kSidebarPowerIndex:
             powerSubView_.Render(ui, m.subViewBounds);
             break;
+        case kSidebarShutdownIndex:
+            shutdownSubView_.Render(ui, m.subViewBounds);
+            break;
         case kSidebarProToolsIndex:
             proToolsSubView_.Render(ui, m.subViewBounds);
             break;
@@ -2586,7 +2607,7 @@ void TweaksView::Render(const UiResources& ui, const D2D1_RECT_F& bounds) {
         RenderBottomFade(ui, m);
         RenderScrollbar(ui, m);
 
-        if (!confirmModal_.open && hover_.kind == HitKind::CardRiskPill) {
+        if (!confirmModal_.open && !scroll_.IsAnimating() && hover_.kind == HitKind::CardRiskPill) {
             RenderRiskTooltip(ui, bounds, m);
         }
     }
@@ -2754,6 +2775,8 @@ void TweaksView::RenderSidebar(const UiResources& ui, const LayoutMetrics& m) co
             hasActiveDot = dnsAdapter_.hasAdapter && !dnsAdapter_.isDhcp;
         } else if (i == kSidebarSpeedTestIndex) {
             hasActiveDot = speedTestSubView_.IsRunning();
+        } else if (i == kSidebarShutdownIndex) {
+            hasActiveDot = shutdownScheduleActive_;
         } else {
             hasActiveDot = (gIdx >= 0 && gIdx < kGroupCount && groupActive_[gIdx] > 0);
         }
@@ -3528,8 +3551,14 @@ void TweaksView::RenderCardGrid(const UiResources& ui, const LayoutMetrics& m) c
         cachedLayoutColW_ = m.colWidth;
     }
 
-    // Viewport culling for locked 60 FPS Intel UHD scrolling
-    const float scrollY = scroll_.CurrentY();
+    // Viewport culling for locked 60 FPS Intel UHD scrolling + Zero-Jitter pixel-snapped text
+    const draw::ScopedScrollTextMode scrollMode(ui, scroll_.IsAnimating());
+    const UiResources scrollUi = scrollMode.MakeUi(ui);
+    const D2D1_DRAW_TEXT_OPTIONS layoutTextOpts = scrollUi.isScrolling
+        ? D2D1_DRAW_TEXT_OPTIONS_CLIP
+        : (D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_NO_SNAP);
+
+    const float scrollY = scroll_.SnappedY(scrollUi.dpiScale);
     const float rowPitch = kCardHeight + kGridGap;
     const float viewportH = m.gridViewport.bottom - m.gridViewport.top;
     const size_t totalRows = (filteredIndices_.size() + 1u) / 2u;
@@ -3557,15 +3586,15 @@ void TweaksView::RenderCardGrid(const UiResources& ui, const LayoutMetrics& m) c
 
             // Tactile Bento ON vs OFF card surface (cached gradient brush — ZERO per-frame alloc!)
             if (isOn) {
-                FillRoundRectCached(ui, brCardOn_, cardR, Theme::RADIUS_CARD, Theme::CARD_BENTO_ON_TOP);
-                draw::DrawRoundRect(ui, cardR, Theme::RADIUS_CARD, Theme::CARD_BENTO_ON_BORDER, 1.3f);
+                FillRoundRectCached(scrollUi, brCardOn_, cardR, Theme::RADIUS_CARD, Theme::CARD_BENTO_ON_TOP);
+                draw::DrawRoundRect(scrollUi, cardR, Theme::RADIUS_CARD, Theme::CARD_BENTO_ON_BORDER, 1.3f);
             } else {
                 if (cardHovered) {
-                    draw::FillRoundRect(ui, cardR, Theme::RADIUS_CARD, Theme::CARD_BENTO_OFF_HOVER);
-                    draw::DrawRoundRect(ui, cardR, Theme::RADIUS_CARD, Theme::CARD_BENTO_OFF_HOVER_BORDER, 1.0f);
+                    draw::FillRoundRect(scrollUi, cardR, Theme::RADIUS_CARD, Theme::CARD_BENTO_OFF_HOVER);
+                    draw::DrawRoundRect(scrollUi, cardR, Theme::RADIUS_CARD, Theme::CARD_BENTO_OFF_HOVER_BORDER, 1.0f);
                 } else {
-                    draw::FillRoundRect(ui, cardR, Theme::RADIUS_CARD, Theme::BG_CARD);
-                    draw::DrawRoundRect(ui, cardR, Theme::RADIUS_CARD, Theme::CARD_OFF_BORDER, 1.0f);
+                    draw::FillRoundRect(scrollUi, cardR, Theme::RADIUS_CARD, Theme::BG_CARD);
+                    draw::DrawRoundRect(scrollUi, cardR, Theme::RADIUS_CARD, Theme::CARD_OFF_BORDER, 1.0f);
                 }
             }
 
@@ -3577,7 +3606,7 @@ void TweaksView::RenderCardGrid(const UiResources& ui, const LayoutMetrics& m) c
                     cardR.left + 5.0f,
                     cardR.bottom - 10.0f
                 );
-                draw::FillRoundRect(ui, redStrip, 1.5f, Theme::RISK49_HIGH_STRIP);
+                draw::FillRoundRect(scrollUi, redStrip, 1.5f, Theme::RISK49_HIGH_STRIP);
             }
 
             const float ix = cardR.left + kCardPadX;
@@ -3587,7 +3616,7 @@ void TweaksView::RenderCardGrid(const UiResources& ui, const LayoutMetrics& m) c
             // 1. Top Row: 30x30 (9px radius) Icon Box + Cached Title Layout + optional compat pill
             const D2D1_RECT_F iconBoxR = D2D1::RectF(ix, iy, ix + kIconBoxSize, iy + kIconBoxSize);
             draw::FillRoundRect(
-                ui,
+                scrollUi,
                 iconBoxR,
                 9.0f,
                 isOn ? Theme::CARD_ON_ICON_BG : Theme::CARD_OFF_ICON_BG
@@ -3601,27 +3630,27 @@ void TweaksView::RenderCardGrid(const UiResources& ui, const LayoutMetrics& m) c
             const D2D1_COLOR_F iconStrokeCol = !item.applicable
                 ? Theme::TEXT_MUTED
                 : (isOn ? Theme::CARD_ON_ICON_STROKE : Theme::CARD_OFF_ICON_STROKE);
-            icons::DrawTweakIcon(ui, item.icon, iconInnerR, iconStrokeCol, 1.75f);
+            icons::DrawTweakIcon(scrollUi, item.icon, iconInnerR, iconStrokeCol, 1.75f);
 
             float titleRight = ir;
             if (item.lockedOnCurrentHardware) {
                 const std::wstring_view lockText = !item.hardwareLockBadge.empty()
                     ? std::wstring_view(item.hardwareLockBadge)
                     : std::wstring_view(L"Chỉ dành cho PC (LAN)");
-                const float pillW = (std::min)(176.0f, MeasureBadgeWidth(ui, lockText, 78.0f) + 16.0f);
+                const float pillW = (std::min)(176.0f, MeasureBadgeWidth(scrollUi, lockText, 78.0f) + 16.0f);
                 const D2D1_RECT_F pillR = D2D1::RectF(ir - pillW, iy + 5.0f, ir, iy + 25.0f);
                 const float pCy = (pillR.top + pillR.bottom) * 0.5f;
-                draw::FillRoundRect(ui, pillR, Theme::RADIUS_BADGE, Theme::LOCK36_PILL_BG);
-                draw::DrawRoundRect(ui, pillR, Theme::RADIUS_BADGE, Theme::BORDER_DEFAULT, 1.0f);
+                draw::FillRoundRect(scrollUi, pillR, Theme::RADIUS_BADGE, Theme::LOCK36_PILL_BG);
+                draw::DrawRoundRect(scrollUi, pillR, Theme::RADIUS_BADGE, Theme::BORDER_DEFAULT, 1.0f);
                 icons::DrawLockMini(
-                    ui,
+                    scrollUi,
                     D2D1::RectF(pillR.left + 6.0f, pCy - 5.5f, pillR.left + 17.0f, pCy + 5.5f),
                     Theme::LOCK36_PILL_TEXT
                 );
                 draw::DrawTextEllipsis(
-                    ui,
+                    scrollUi,
                     lockText,
-                    ui.fontBadge,
+                    scrollUi.fontBadge,
                     D2D1::RectF(pillR.left + 19.0f, pillR.top, pillR.right - 6.0f, pillR.bottom),
                     Theme::LOCK36_PILL_TEXT,
                     DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -3633,7 +3662,7 @@ void TweaksView::RenderCardGrid(const UiResources& ui, const LayoutMetrics& m) c
                     ? std::wstring_view(item.compatPill)
                     : std::wstring_view(L"Không áp dụng cho máy này");
                 const float maxBadgeW = item.applicable ? 134.0f : 186.0f;
-                const float pillW = (std::min)(maxBadgeW, MeasureBadgeWidth(ui, badgeText, 44.0f) + (item.applicable ? 0.0f : 4.0f));
+                const float pillW = (std::min)(maxBadgeW, MeasureBadgeWidth(scrollUi, badgeText, 44.0f) + (item.applicable ? 0.0f : 4.0f));
                 const D2D1_RECT_F pillR = D2D1::RectF(ir - pillW, iy + 5.0f, ir, iy + 25.0f);
                 D2D1_COLOR_F pBg = Theme::ACCENT_SOFT_BG;
                 D2D1_COLOR_F pFg = Theme::ACCENT_TEXT;
@@ -3644,7 +3673,7 @@ void TweaksView::RenderCardGrid(const UiResources& ui, const LayoutMetrics& m) c
                     pBg = Theme::STATUS_WARN_BG;
                     pFg = Theme::STATUS_WARN;
                 }
-                draw::DrawPastelBadge(ui, pillR, badgeText, pBg, pFg, Theme::RADIUS_BADGE);
+                draw::DrawPastelBadge(scrollUi, pillR, badgeText, pBg, pFg, Theme::RADIUS_BADGE);
                 titleRight = pillR.left - 8.0f;
             }
 
@@ -3658,9 +3687,9 @@ void TweaksView::RenderCardGrid(const UiResources& ui, const LayoutMetrics& m) c
             D2D1_RECT_F newChipRect{};
             bool hasNewChipRect = false;
             if (showNewChip && (titleRight - titleLeft) >= 84.0f) {
-                const float chipW = (std::clamp)(MeasureBadgeWidth(ui, L"Mới", 36.0f), 36.0f, 48.0f);
+                const float chipW = (std::clamp)(MeasureBadgeWidth(scrollUi, L"Mới", 36.0f), 36.0f, 48.0f);
                 const float maxTitleBeforeChip = (std::max)(28.0f, (titleRight - titleLeft) - chipW - 8.0f);
-                const float rawTitleW = draw::MeasureTextWidth(ui, item.title, ui.fontCardTitle, maxTitleBeforeChip + 24.0f);
+                const float rawTitleW = draw::MeasureTextWidth(scrollUi, item.title, scrollUi.fontCardTitle, maxTitleBeforeChip + 24.0f);
                 const float drawnTitleW = (std::min)(maxTitleBeforeChip, (rawTitleW > 1.0f) ? rawTitleW : maxTitleBeforeChip);
                 const float chipLeft = (std::min)(titleRight - chipW, titleLeft + drawnTitleW + 7.0f);
                 newChipRect = D2D1::RectF(chipLeft, iy + 5.5f, chipLeft + chipW, iy + 24.5f);
@@ -3787,20 +3816,20 @@ void TweaksView::RenderCardGrid(const UiResources& ui, const LayoutMetrics& m) c
             }
 
             const D2D1_COLOR_F titleCol = draw::ApplyContentAlpha(
-                ui, item.applicable ? Theme::CARD_BENTO_TITLE : Theme::TEXT_MUTED);
+                scrollUi, item.applicable ? Theme::CARD_BENTO_TITLE : Theme::TEXT_MUTED);
             if (cached.titleLayout && titleCol.a > 0.001f) {
-                ui.brush->SetColor(titleCol);
-                ui.rt->DrawTextLayout(
-                    D2D1::Point2F(titleLeft, titleTop),
+                scrollUi.brush->SetColor(titleCol);
+                scrollUi.rt->DrawTextLayout(
+                    D2D1::Point2F(draw::SnapDip(scrollUi, titleLeft), draw::SnapDip(scrollUi, titleTop)),
                     cached.titleLayout,
-                    ui.brush,
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP
+                    scrollUi.brush,
+                    layoutTextOpts
                 );
             } else if (!cached.titleLayout && titleCol.a > 0.001f) {
                 draw::DrawTextEllipsis(
-                    ui,
+                    scrollUi,
                     item.title,
-                    ui.fontCardTitle,
+                    scrollUi.fontCardTitle,
                     D2D1::RectF(titleLeft, titleTop, titleLeft + titleMaxW, titleTop + titleH),
                     item.applicable ? Theme::CARD_BENTO_TITLE : Theme::TEXT_MUTED,
                     DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -3810,12 +3839,12 @@ void TweaksView::RenderCardGrid(const UiResources& ui, const LayoutMetrics& m) c
             }
 
             if (hasNewChipRect) {
-                draw::FillRoundRect(ui, newChipRect, 6.0f, Theme::W54_NEW_BG);
-                draw::DrawRoundRect(ui, newChipRect, 6.0f, Theme::W54_NEW_BORDER, 1.0f);
+                draw::FillRoundRect(scrollUi, newChipRect, 6.0f, Theme::W54_NEW_BG);
+                draw::DrawRoundRect(scrollUi, newChipRect, 6.0f, Theme::W54_NEW_BORDER, 1.0f);
                 draw::DrawTextClipped(
-                    ui,
+                    scrollUi,
                     L"Mới",
-                    ui.fontBadge,
+                    scrollUi.fontBadge,
                     newChipRect,
                     Theme::W54_NEW_TEXT,
                     DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -3825,20 +3854,20 @@ void TweaksView::RenderCardGrid(const UiResources& ui, const LayoutMetrics& m) c
 
             // 2. Middle Row: Cached 2-line wrapped Vietnamese description with ellipsis (ZERO per-frame layout build!)
             const D2D1_COLOR_F descCol = draw::ApplyContentAlpha(
-                ui, item.applicable ? Theme::CARD_BENTO_DESC : Theme::TEXT_MUTED);
+                scrollUi, item.applicable ? Theme::CARD_BENTO_DESC : Theme::TEXT_MUTED);
             if (cached.descLayout && descCol.a > 0.001f) {
-                ui.brush->SetColor(descCol);
-                ui.rt->DrawTextLayout(
-                    D2D1::Point2F(ix, descTop),
+                scrollUi.brush->SetColor(descCol);
+                scrollUi.rt->DrawTextLayout(
+                    D2D1::Point2F(draw::SnapDip(scrollUi, ix), draw::SnapDip(scrollUi, descTop)),
                     cached.descLayout,
-                    ui.brush,
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP
+                    scrollUi.brush,
+                    layoutTextOpts
                 );
             } else if (!cached.descLayout && descCol.a > 0.001f) {
                 draw::DrawTextEllipsis(
-                    ui,
+                    scrollUi,
                     item.description,
-                    ui.fontSmall,
+                    scrollUi.fontSmall,
                     D2D1::RectF(ix, descTop, ir, descTop + descH),
                     item.applicable ? Theme::CARD_BENTO_DESC : Theme::TEXT_MUTED,
                     DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -3866,9 +3895,9 @@ void TweaksView::RenderCardGrid(const UiResources& ui, const LayoutMetrics& m) c
                 riskLabel = IsSecurityBypassTweakId(item.id) ? L"Bỏ bảo mật" : L"Rủi ro cao";
             }
 
-            draw::FillRoundRect(ui, riskR, 7.0f, pillBg);
+            draw::FillRoundRect(scrollUi, riskR, 7.0f, pillBg);
             draw::DrawRoundRect(
-                ui,
+                scrollUi,
                 riskR,
                 7.0f,
                 riskHovered ? Theme::WithAlpha(pillFg, 0.65f) : pillBorder,
@@ -3877,16 +3906,16 @@ void TweaksView::RenderCardGrid(const UiResources& ui, const LayoutMetrics& m) c
             const float rcy = (riskR.top + riskR.bottom) * 0.5f;
             const D2D1_RECT_F miniR = D2D1::RectF(riskR.left + 6.0f, rcy - 5.5f, riskR.left + 17.0f, rcy + 5.5f);
             if (item.risk == TweakRisk::Safe) {
-                icons::DrawShieldCheckMini(ui, miniR, pillFg);
+                icons::DrawShieldCheckMini(scrollUi, miniR, pillFg);
             } else if (item.risk == TweakRisk::Caution) {
-                icons::DrawWarnTriangleMini(ui, miniR, pillFg);
+                icons::DrawWarnTriangleMini(scrollUi, miniR, pillFg);
             } else {
-                icons::DrawShieldAlertMini(ui, miniR, pillFg);
+                icons::DrawShieldAlertMini(scrollUi, miniR, pillFg);
             }
             draw::DrawTextClipped(
-                ui,
+                scrollUi,
                 riskLabel,
-                ui.fontBadge,
+                scrollUi.fontBadge,
                 D2D1::RectF(miniR.right + 4.0f, riskR.top, riskR.right - 5.0f, riskR.bottom),
                 pillFg,
                 DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -3902,11 +3931,11 @@ void TweaksView::RenderCardGrid(const UiResources& ui, const LayoutMetrics& m) c
                     ? Theme::CARD_REBOOT_LABEL
                     : Theme::ON_DOT_TEXT;
                 const float dotCx = riskR.right + 11.5f;
-                draw::FillCircle(ui, dotCx, rcy, 2.5f, stateCol);
+                draw::FillCircle(scrollUi, dotCx, rcy, 2.5f, stateCol);
                 draw::DrawTextEllipsis(
-                    ui,
+                    scrollUi,
                     stateText,
-                    ui.fontBadge,
+                    scrollUi.fontBadge,
                     D2D1::RectF(dotCx + 6.5f, riskR.top, toggleR.left - 8.0f, riskR.bottom),
                     stateCol,
                     DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -3941,15 +3970,15 @@ void TweaksView::RenderCardGrid(const UiResources& ui, const LayoutMetrics& m) c
                     const float chipLeft = isOn ? (riskR.right + 74.0f) : (riskR.right + 7.0f);
                     const float maxChipW = (toggleR.left - 8.0f) - chipLeft;
                     if (maxChipW >= 68.0f) {
-                        const float desiredW = MeasureBadgeWidth(ui, affLabel, 58.0f) + 6.0f;
+                        const float desiredW = MeasureBadgeWidth(scrollUi, affLabel, 58.0f) + 6.0f;
                         const float chipW = (std::min)(maxChipW, desiredW);
                         const D2D1_RECT_F chipR = D2D1::RectF(chipLeft, riskR.top + 0.5f, chipLeft + chipW, riskR.bottom - 0.5f);
-                        draw::FillRoundRect(ui, chipR, 6.0f, affBg);
-                        draw::DrawRoundRect(ui, chipR, 6.0f, affBorder, 1.0f);
+                        draw::FillRoundRect(scrollUi, chipR, 6.0f, affBg);
+                        draw::DrawRoundRect(scrollUi, chipR, 6.0f, affBorder, 1.0f);
                         draw::DrawTextEllipsis(
-                            ui,
+                            scrollUi,
                             affLabel,
-                            ui.fontBadge,
+                            scrollUi.fontBadge,
                             D2D1::RectF(chipR.left + 6.0f, chipR.top, chipR.right - 6.0f, chipR.bottom),
                             affText,
                             DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -3965,13 +3994,13 @@ void TweaksView::RenderCardGrid(const UiResources& ui, const LayoutMetrics& m) c
                 const float h = toggleR.bottom - toggleR.top;
                 const float rad = h * 0.5f;
                 const float cy = (toggleR.top + toggleR.bottom) * 0.5f;
-                draw::FillRoundRect(ui, toggleR, rad, Theme::LOCK36_PILL_BG);
-                draw::DrawRoundRect(ui, toggleR, rad, Theme::TOGGLE_OFF_BORDER, 1.0f);
+                draw::FillRoundRect(scrollUi, toggleR, rad, Theme::LOCK36_PILL_BG);
+                draw::DrawRoundRect(scrollUi, toggleR, rad, Theme::TOGGLE_OFF_BORDER, 1.0f);
                 const float thumbR = (std::max)(2.0f, (h - 6.0f) * 0.5f);
-                draw::FillCircle(ui, toggleR.left + rad, cy, thumbR, Theme::WithAlpha(Theme::TEXT_ON_ACCENT, 0.78f));
-                draw::DrawCircle(ui, toggleR.left + rad, cy, thumbR, Theme::TOGGLE_OFF_BORDER, 1.0f);
+                draw::FillCircle(scrollUi, toggleR.left + rad, cy, thumbR, Theme::WithAlpha(Theme::TEXT_ON_ACCENT, 0.78f));
+                draw::DrawCircle(scrollUi, toggleR.left + rad, cy, thumbR, Theme::TOGGLE_OFF_BORDER, 1.0f);
                 icons::DrawLockMini(
-                    ui,
+                    scrollUi,
                     D2D1::RectF(toggleR.right - 15.0f, cy - 5.0f, toggleR.right - 5.0f, cy + 5.0f),
                     Theme::LOCK36_PILL_TEXT
                 );
@@ -3983,7 +4012,7 @@ void TweaksView::RenderCardGrid(const UiResources& ui, const LayoutMetrics& m) c
                 const bool toggleEnabled = !busy_ && item.applicable && !IsTweakPending(item.id);
                 const bool toggleHovered = toggleEnabled &&
                     (hover_.kind == HitKind::CardToggle && hover_.index == static_cast<int>(pos));
-                DrawSleekToggle(ui, toggleR, animPos, toggleHovered, toggleEnabled, brToggleOn_, brToggleOnHover_);
+                DrawSleekToggle(scrollUi, toggleR, animPos, toggleHovered, toggleEnabled, brToggleOn_, brToggleOnHover_);
             }
         }
     }
@@ -4404,6 +4433,9 @@ void TweaksView::RenderDnsPanel(const UiResources& ui, const LayoutMetrics& m) c
 
     // Scrollable Provider Rows Viewport (10 built-in + custom user DNS entries)
     ui.rt->PushAxisAlignedClip(m.dnsRowsViewport, D2D1_ANTIALIAS_MODE_ALIASED);
+    {
+    const draw::ScopedScrollTextMode dnsScrollMode(ui, scroll_.IsAnimating());
+    const UiResources scrollUi = dnsScrollMode.MakeUi(ui);
     for (size_t i = 0; i < dnsProviders_.size(); ++i) {
         const D2D1_RECT_F rowR = ComputeDnsRowRect(m, i);
         if (rowR.bottom < m.dnsRowsViewport.top - 2.0f || rowR.top > m.dnsRowsViewport.bottom + 2.0f) {
@@ -4416,43 +4448,43 @@ void TweaksView::RenderDnsPanel(const UiResources& ui, const LayoutMetrics& m) c
              hover_.kind == HitKind::DnsRowDeleteBtn);
 
         if (rowHovered) {
-            const D2D1_COLOR_F hovCol = draw::ApplyContentAlpha(ui, Theme::ROW_HOVER);
+            const D2D1_COLOR_F hovCol = draw::ApplyContentAlpha(scrollUi, Theme::ROW_HOVER);
             if (hovCol.a > 0.001f) {
-                ui.brush->SetColor(hovCol);
-                ui.rt->FillRectangle(rowR, ui.brush);
+                scrollUi.brush->SetColor(hovCol);
+                scrollUi.rt->FillRectangle(rowR, scrollUi.brush);
             }
         } else if (entry.isActive) {
-            const D2D1_COLOR_F actCol = draw::ApplyContentAlpha(ui, Theme::BG_CARD_TINT);
+            const D2D1_COLOR_F actCol = draw::ApplyContentAlpha(scrollUi, Theme::BG_CARD_TINT);
             if (actCol.a > 0.001f) {
-                ui.brush->SetColor(actCol);
-                ui.rt->FillRectangle(rowR, ui.brush);
+                scrollUi.brush->SetColor(actCol);
+                scrollUi.rt->FillRectangle(rowR, scrollUi.brush);
             }
         }
 
         if (i + 1u < dnsProviders_.size()) {
-            draw::DrawLine(ui, rowR.left + 14.0f, rowR.bottom - 0.5f, rowR.right - 14.0f, rowR.bottom - 0.5f, Theme::ROW_DIVIDER, 1.0f);
+            draw::DrawLine(scrollUi, rowR.left + 14.0f, rowR.bottom - 0.5f, rowR.right - 14.0f, rowR.bottom - 0.5f, Theme::ROW_DIVIDER, 1.0f);
         }
 
         const float rcy = (rowR.top + rowR.bottom) * 0.5f;
 
         // Col 0: 34x34 Multi-Color Brand Vector Icon (rounded 10px) + Name + 1-line subtitle
         const D2D1_RECT_F brandR = D2D1::RectF(col0X, rcy - 17.0f, col0X + 34.0f, rcy + 17.0f);
-        RenderDnsBrandIcon(ui, brandR, entry.id, entry.isCustom);
+        RenderDnsBrandIcon(scrollUi, brandR, entry.id, entry.isCustom);
 
         const float nameX = brandR.right + 12.0f;
         draw::DrawTextEllipsis(
-            ui,
+            scrollUi,
             entry.name,
-            ui.fontCardTitle,
+            scrollUi.fontCardTitle,
             D2D1::RectF(nameX, rowR.top + 9.0f, col1X - 10.0f, rowR.top + 29.0f),
             Theme::TITLE_GENZ,
             DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER
         );
         draw::DrawTextEllipsis(
-            ui,
+            scrollUi,
             entry.subtitle,
-            ui.fontBadge,
+            scrollUi.fontBadge,
             D2D1::RectF(nameX, rowR.top + 29.0f, col1X - 10.0f, rowR.top + 47.0f),
             Theme::TEXT_SECONDARY,
             DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -4464,9 +4496,9 @@ void TweaksView::RenderDnsPanel(const UiResources& ui, const LayoutMetrics& m) c
             ? entry.primaryIp
             : (entry.primaryIp + L"  •  " + entry.secondaryIp);
         draw::DrawTextEllipsis(
-            ui,
+            scrollUi,
             ipPair,
-            ui.fontBody,
+            scrollUi.fontBody,
             D2D1::RectF(col1X, rowR.top, col2X - 8.0f, rowR.bottom),
             Theme::TEXT_PRIMARY,
             DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -4477,7 +4509,7 @@ void TweaksView::RenderDnsPanel(const UiResources& ui, const LayoutMetrics& m) c
         const D2D1_RECT_F pingColR = D2D1::RectF(col2X, rowR.top, col3X - 8.0f, rowR.bottom);
         if (entry.pingMs < 0) {
             draw::DrawTextClipped(
-                ui, L"—", ui.fontBody, pingColR, Theme::TEXT_MUTED,
+                scrollUi, L"—", scrollUi.fontBody, pingColR, Theme::TEXT_MUTED,
                 DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER
             );
         } else {
@@ -4493,7 +4525,7 @@ void TweaksView::RenderDnsPanel(const UiResources& ui, const LayoutMetrics& m) c
                 pFg = Theme::DNS_PING_MED_TEXT;
             }
             const std::wstring pingStr = std::to_wstring(entry.pingMs) + L" ms";
-            draw::DrawPastelBadge(ui, pPillR, pingStr, pBg, pFg, 8.0f);
+            draw::DrawPastelBadge(scrollUi, pPillR, pingStr, pBg, pFg, 8.0f);
         }
 
         // Col 3a: Compact delete '×' button for custom DNS rows
@@ -4508,27 +4540,27 @@ void TweaksView::RenderDnsPanel(const UiResources& ui, const LayoutMetrics& m) c
                 ? Theme::BORDER_DEFAULT
                 : ((dHov || dPrs) ? Theme::DANGER_BTN_BORDER : Theme::DANGER_SOFT_BORDER);
             const D2D1_COLOR_F dFg = dnsBusy ? Theme::TEXT_MUTED : Theme::DANGER_TEXT;
-            draw::FillRoundRect(ui, delR, 8.0f, dBg);
-            draw::DrawRoundRect(ui, delR, 8.0f, dBd, 1.0f);
-            DrawCloseGlyph(ui, (delR.left + delR.right) * 0.5f, (delR.top + delR.bottom) * 0.5f, dFg);
+            draw::FillRoundRect(scrollUi, delR, 8.0f, dBg);
+            draw::DrawRoundRect(scrollUi, delR, 8.0f, dBd, 1.0f);
+            DrawCloseGlyph(scrollUi, (delR.left + delR.right) * 0.5f, (delR.top + delR.bottom) * 0.5f, dFg);
         }
 
         // Col 3b: Action button (Áp dụng / Đang dùng / Đang lưu...)
         const D2D1_RECT_F btnR = ComputeDnsApplyBtnRect(rowR);
         const bool isApplyingThis = (!dnsApplyingId_.empty() && dnsApplyingId_ == entry.id);
         if (isApplyingThis) {
-            draw::FillRoundRect(ui, btnR, 8.0f, Theme::TURBO_PURGE_ICE_TOP);
-            draw::DrawRoundRect(ui, btnR, 8.0f, Theme::TURBO_PURGE_ICE_BORDER, 1.0f);
+            draw::FillRoundRect(scrollUi, btnR, 8.0f, Theme::TURBO_PURGE_ICE_TOP);
+            draw::DrawRoundRect(scrollUi, btnR, 8.0f, Theme::TURBO_PURGE_ICE_BORDER, 1.0f);
             draw::DrawTextClipped(
-                ui, L"Đang lưu...", ui.fontBadge, btnR,
+                scrollUi, L"Đang lưu...", scrollUi.fontBadge, btnR,
                 Theme::WithAlpha(Theme::TURBO_PURGE_ICE_TEXT, 0.72f),
                 DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER
             );
         } else if (entry.isActive) {
-            draw::FillRoundRect(ui, btnR, 8.0f, Theme::RISK_SAFE_BG);
-            draw::DrawRoundRect(ui, btnR, 8.0f, Theme::TURBO_BANNER_BORDER, 1.0f);
+            draw::FillRoundRect(scrollUi, btnR, 8.0f, Theme::RISK_SAFE_BG);
+            draw::DrawRoundRect(scrollUi, btnR, 8.0f, Theme::TURBO_BANNER_BORDER, 1.0f);
             draw::DrawTextClipped(
-                ui, L"Đang dùng", ui.fontBadge, btnR,
+                scrollUi, L"Đang dùng", scrollUi.fontBadge, btnR,
                 Theme::RISK_SAFE_TEXT,
                 DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER
             );
@@ -4537,26 +4569,27 @@ void TweaksView::RenderDnsPanel(const UiResources& ui, const LayoutMetrics& m) c
             const bool bPrs = !dnsBusy && (pressed_.kind == HitKind::DnsRowApplyBtn && pressed_.index == static_cast<int>(i));
             D2D1_COLOR_F bFg = Theme::TURBO_PURGE_ICE_TEXT;
             if (dnsBusy) {
-                draw::FillRoundRect(ui, btnR, 8.0f, Theme::BG_SURFACE_SUBTLE);
-                draw::DrawRoundRect(ui, btnR, 8.0f, Theme::BORDER_DEFAULT, 1.0f);
+                draw::FillRoundRect(scrollUi, btnR, 8.0f, Theme::BG_SURFACE_SUBTLE);
+                draw::DrawRoundRect(scrollUi, btnR, 8.0f, Theme::BORDER_DEFAULT, 1.0f);
                 bFg = Theme::TEXT_MUTED;
             } else if (bPrs) {
-                draw::FillRoundRect(ui, btnR, 8.0f, Theme::TURBO_PURGE_ICE_PRESSED_BG);
-                draw::DrawRoundRect(ui, btnR, 8.0f, Theme::TURBO_PURGE_ICE_PRESSED_BORDER, 1.0f);
+                draw::FillRoundRect(scrollUi, btnR, 8.0f, Theme::TURBO_PURGE_ICE_PRESSED_BG);
+                draw::DrawRoundRect(scrollUi, btnR, 8.0f, Theme::TURBO_PURGE_ICE_PRESSED_BORDER, 1.0f);
                 bFg = Theme::TURBO_PURGE_ICE_HOVER_TEXT;
             } else if (bHov) {
-                FillRoundRectCached(ui, brIceBtnHover_, btnR, 8.0f, Theme::TURBO_PURGE_ICE_HOVER_TOP);
-                draw::DrawRoundRect(ui, btnR, 8.0f, Theme::TURBO_PURGE_ICE_HOVER_BORDER, 1.0f);
+                FillRoundRectCached(scrollUi, brIceBtnHover_, btnR, 8.0f, Theme::TURBO_PURGE_ICE_HOVER_TOP);
+                draw::DrawRoundRect(scrollUi, btnR, 8.0f, Theme::TURBO_PURGE_ICE_HOVER_BORDER, 1.0f);
                 bFg = Theme::TURBO_PURGE_ICE_HOVER_TEXT;
             } else {
-                FillRoundRectCached(ui, brIceBtn_, btnR, 8.0f, Theme::TURBO_PURGE_ICE_TOP);
-                draw::DrawRoundRect(ui, btnR, 8.0f, Theme::TURBO_PURGE_ICE_BORDER, 1.0f);
+                FillRoundRectCached(scrollUi, brIceBtn_, btnR, 8.0f, Theme::TURBO_PURGE_ICE_TOP);
+                draw::DrawRoundRect(scrollUi, btnR, 8.0f, Theme::TURBO_PURGE_ICE_BORDER, 1.0f);
             }
             draw::DrawTextClipped(
-                ui, L"Áp dụng", ui.fontBadge, btnR, bFg,
+                scrollUi, L"Áp dụng", scrollUi.fontBadge, btnR, bFg,
                 DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER
             );
         }
+    }
     }
     ui.rt->PopAxisAlignedClip();
 
@@ -4569,7 +4602,7 @@ void TweaksView::RenderBottomFade(const UiResources& ui, const LayoutMetrics& m)
     if (!ui.rt || !fadeBr || m.maxScroll <= 0.5f) {
         return;
     }
-    const float remaining = m.maxScroll - scroll_.CurrentY();
+    const float remaining = m.maxScroll - scroll_.SnappedY(ui.dpiScale);
     if (remaining <= 1.0f) {
         return;
     }
@@ -4782,7 +4815,7 @@ void TweaksView::RenderConfirmModal(const UiResources& ui,
 
         draw::DrawTextEllipsis(
             ui,
-            L"Tự tạo nhanh điểm khôi phục VOLT + VSS trước khi áp dụng",
+            L"Tự tạo nhanh điểm khôi phục Sora + VSS trước khi áp dụng",
             ui.fontSmall,
             D2D1::RectF(boxR.right + 10.0f, vr.top, vr.right - 10.0f, vr.bottom),
             vssChecked ? Theme::RISK49_SAFE_ACCENT : Theme::TEXT_PRIMARY,
@@ -5050,6 +5083,7 @@ bool TweaksView::OnMouseMove(float x, float y, const D2D1_RECT_F& bounds) {
             case kSidebarAppsIndex:       dirty = appManagerSubView_.OnMouseMove(x, y, m.subViewBounds) || dirty; break;
             case kSidebarStartupIndex:  dirty = startupSubView_.OnMouseMove(x, y, m.subViewBounds) || dirty; break;
             case kSidebarPowerIndex:    dirty = powerSubView_.OnMouseMove(x, y, m.subViewBounds) || dirty; break;
+            case kSidebarShutdownIndex: dirty = shutdownSubView_.OnMouseMove(x, y, m.subViewBounds) || dirty; break;
             case kSidebarProToolsIndex: dirty = proToolsSubView_.OnMouseMove(x, y, m.subViewBounds) || dirty; break;
             case kSidebarGameConfigIndex: dirty = gameConfigSubView_.OnMouseMove(x, y, m.subViewBounds) || dirty; break;
             case kSidebarInventoryIndex:  dirty = inventorySubView_.OnMouseMove(x, y, m.subViewBounds) || dirty; break;
@@ -5073,6 +5107,7 @@ bool TweaksView::OnMouseMove(float x, float y, const D2D1_RECT_F& bounds) {
         case kSidebarAppsIndex:      dirty = appManagerSubView_.OnMouseMove(sx, sy, m.subViewBounds) || dirty; break;
         case kSidebarStartupIndex:   dirty = startupSubView_.OnMouseMove(sx, sy, m.subViewBounds) || dirty; break;
         case kSidebarPowerIndex:      dirty = powerSubView_.OnMouseMove(sx, sy, m.subViewBounds) || dirty; break;
+        case kSidebarShutdownIndex:   dirty = shutdownSubView_.OnMouseMove(sx, sy, m.subViewBounds) || dirty; break;
         case kSidebarProToolsIndex:   dirty = proToolsSubView_.OnMouseMove(sx, sy, m.subViewBounds) || dirty; break;
         case kSidebarGameConfigIndex: dirty = gameConfigSubView_.OnMouseMove(sx, sy, m.subViewBounds) || dirty; break;
         case kSidebarHealthIndex:     dirty = healthCheckSubView_.OnMouseMove(sx, sy, m.subViewBounds) || dirty; break;
@@ -5118,6 +5153,7 @@ bool TweaksView::OnMouseDown(float x, float y, const D2D1_RECT_F& bounds) {
             case kSidebarAppsIndex:       return appManagerSubView_.OnMouseDown(x, y, m.subViewBounds);
             case kSidebarStartupIndex:  return startupSubView_.OnMouseDown(x, y, m.subViewBounds);
             case kSidebarPowerIndex:      return powerSubView_.OnMouseDown(x, y, m.subViewBounds);
+            case kSidebarShutdownIndex:   return shutdownSubView_.OnMouseDown(x, y, m.subViewBounds);
             case kSidebarProToolsIndex:   return proToolsSubView_.OnMouseDown(x, y, m.subViewBounds);
             case kSidebarGameConfigIndex: return gameConfigSubView_.OnMouseDown(x, y, m.subViewBounds);
             case kSidebarInventoryIndex:  return inventorySubView_.OnMouseDown(x, y, m.subViewBounds);
@@ -5139,6 +5175,7 @@ bool TweaksView::OnMouseDown(float x, float y, const D2D1_RECT_F& bounds) {
         case kSidebarAppsIndex:      return appManagerSubView_.OnMouseDown(x, y, m.subViewBounds);
         case kSidebarStartupIndex:   return startupSubView_.OnMouseDown(x, y, m.subViewBounds);
         case kSidebarPowerIndex:      return powerSubView_.OnMouseDown(x, y, m.subViewBounds);
+        case kSidebarShutdownIndex:   return shutdownSubView_.OnMouseDown(x, y, m.subViewBounds);
         case kSidebarProToolsIndex:   return proToolsSubView_.OnMouseDown(x, y, m.subViewBounds);
         case kSidebarGameConfigIndex: return gameConfigSubView_.OnMouseDown(x, y, m.subViewBounds);
         case kSidebarHealthIndex:     return healthCheckSubView_.OnMouseDown(x, y, m.subViewBounds);
@@ -5218,6 +5255,7 @@ bool TweaksView::OnMouseUp(float x, float y, const D2D1_RECT_F& bounds) {
         case kSidebarAppsIndex:      return appManagerSubView_.OnMouseUp(x, y, m.subViewBounds);
         case kSidebarStartupIndex:   return startupSubView_.OnMouseUp(x, y, m.subViewBounds);
         case kSidebarPowerIndex:      return powerSubView_.OnMouseUp(x, y, m.subViewBounds);
+        case kSidebarShutdownIndex:   return shutdownSubView_.OnMouseUp(x, y, m.subViewBounds);
         case kSidebarProToolsIndex:   return proToolsSubView_.OnMouseUp(x, y, m.subViewBounds);
         case kSidebarGameConfigIndex: return gameConfigSubView_.OnMouseUp(x, y, m.subViewBounds);
         case kSidebarHealthIndex:     return healthCheckSubView_.OnMouseUp(x, y, m.subViewBounds);
@@ -5506,6 +5544,7 @@ bool TweaksView::OnMouseWheel(float delta, const D2D1_RECT_F& bounds) {
         case kSidebarAppsIndex:      return appManagerSubView_.OnMouseWheel(delta, m.subViewBounds);
         case kSidebarStartupIndex:   return startupSubView_.OnMouseWheel(delta, m.subViewBounds);
         case kSidebarPowerIndex:      return powerSubView_.OnMouseWheel(delta, m.subViewBounds);
+        case kSidebarShutdownIndex:   return shutdownSubView_.OnMouseWheel(delta, m.subViewBounds);
         case kSidebarProToolsIndex:   return proToolsSubView_.OnMouseWheel(delta, m.subViewBounds);
         case kSidebarGameConfigIndex: return gameConfigSubView_.OnMouseWheel(delta, m.subViewBounds);
         case kSidebarHealthIndex:     return healthCheckSubView_.OnMouseWheel(delta, m.subViewBounds);
@@ -5523,9 +5562,8 @@ bool TweaksView::OnMouseWheel(float delta, const D2D1_RECT_F& bounds) {
         return false;
     }
 
-    const float notches = (std::fabs(delta) > 20.0f) ? (delta / 120.0f) : delta;
     const float prevTarget = scroll_.TargetY();
-    scroll_.OnWheelNotches(notches);
+    scroll_.OnWheelDelta(delta);
     return scroll_.IsAnimating() || (std::fabs(scroll_.TargetY() - prevTarget) >= 0.25f);
 }
 
@@ -5651,6 +5689,9 @@ bool TweaksView::OnKeyDown(WPARAM vk) {
         if (activeSidebarIdx_ == kSidebarPowerIndex) {
             return powerSubView_.OnKeyDown(vk);
         }
+        if (activeSidebarIdx_ == kSidebarShutdownIndex) {
+            return shutdownSubView_.OnKeyDown(vk);
+        }
         if (activeSidebarIdx_ == kSidebarProToolsIndex) {
             return proToolsSubView_.OnKeyDown(vk);
         }
@@ -5732,6 +5773,7 @@ void TweaksView::OnDeactivate() {
     appManagerSubView_.OnDeactivate();
     startupSubView_.OnDeactivate();
     powerSubView_.OnDeactivate();
+    shutdownSubView_.OnDeactivate();
     proToolsSubView_.OnDeactivate();
     gameConfigSubView_.OnDeactivate();
     healthCheckSubView_.OnDeactivate();
@@ -5751,6 +5793,7 @@ void TweaksView::OnDiscardDeviceResources() noexcept {
     appManagerSubView_.OnDiscardDeviceResources();
     startupSubView_.OnDiscardDeviceResources();
     powerSubView_.OnDiscardDeviceResources();
+    shutdownSubView_.OnDiscardDeviceResources();
     proToolsSubView_.OnDiscardDeviceResources();
     gameConfigSubView_.OnDiscardDeviceResources();
     healthCheckSubView_.OnDiscardDeviceResources();
@@ -5774,6 +5817,7 @@ bool TweaksView::WantsHandCursor() const noexcept {
         case kSidebarAppsIndex:      return appManagerSubView_.WantsHandCursor();
         case kSidebarStartupIndex:   return startupSubView_.WantsHandCursor();
         case kSidebarPowerIndex:      return powerSubView_.WantsHandCursor();
+        case kSidebarShutdownIndex:   return shutdownSubView_.WantsHandCursor();
         case kSidebarProToolsIndex:   return proToolsSubView_.WantsHandCursor();
         case kSidebarGameConfigIndex: return gameConfigSubView_.WantsHandCursor();
         case kSidebarHealthIndex:     return healthCheckSubView_.WantsHandCursor();
@@ -5852,6 +5896,8 @@ UiCursor TweaksView::GetDesiredCursor() const noexcept {
             return cleanerSubView_.WantsHandCursor() ? UiCursor::Hand : UiCursor::Arrow;
         case kSidebarPowerIndex:
             return powerSubView_.WantsHandCursor() ? UiCursor::Hand : UiCursor::Arrow;
+        case kSidebarShutdownIndex:
+            return shutdownSubView_.WantsHandCursor() ? UiCursor::Hand : UiCursor::Arrow;
         case kSidebarProToolsIndex:
             return proToolsSubView_.GetDesiredCursor();
         case kSidebarGameConfigIndex:
@@ -5877,6 +5923,9 @@ bool TweaksView::HasOpenDropdown() const noexcept {
     if (activeSidebarIdx_ == kSidebarPowerIndex) {
         return powerSubView_.HasOpenDropdown();
     }
+    if (activeSidebarIdx_ == kSidebarShutdownIndex) {
+        return shutdownSubView_.HasOpenDropdown();
+    }
     return false;
 }
 
@@ -5886,6 +5935,9 @@ bool TweaksView::CloseOpenDropdown() noexcept {
     }
     if (activeSidebarIdx_ == kSidebarPowerIndex) {
         return powerSubView_.CloseOpenDropdown();
+    }
+    if (activeSidebarIdx_ == kSidebarShutdownIndex) {
+        return shutdownSubView_.CloseOpenDropdown();
     }
     return false;
 }
@@ -5999,6 +6051,7 @@ bool TweaksView::UpdateAnimation(float dtSeconds) {
         case kSidebarAppsIndex:      anyActive = appManagerSubView_.UpdateAnimation(dt) || anyActive; break;
         case kSidebarStartupIndex:   anyActive = startupSubView_.UpdateAnimation(dt) || anyActive; break;
         case kSidebarPowerIndex:      anyActive = powerSubView_.UpdateAnimation(dt) || anyActive; break;
+        case kSidebarShutdownIndex:   anyActive = shutdownSubView_.UpdateAnimation(dt) || anyActive; break;
         case kSidebarProToolsIndex:   anyActive = proToolsSubView_.UpdateAnimation(dt) || anyActive; break;
         case kSidebarGameConfigIndex: anyActive = gameConfigSubView_.UpdateAnimation(dt) || anyActive; break;
         case kSidebarHealthIndex:     anyActive = healthCheckSubView_.UpdateAnimation(dt) || anyActive; break;
@@ -6027,6 +6080,7 @@ bool TweaksView::NeedsAnimation() const noexcept {
         case kSidebarAppsIndex:      return appManagerSubView_.NeedsAnimation();
         case kSidebarStartupIndex:   return startupSubView_.NeedsAnimation();
         case kSidebarPowerIndex:      return powerSubView_.NeedsAnimation();
+        case kSidebarShutdownIndex:   return shutdownSubView_.NeedsAnimation();
         case kSidebarProToolsIndex:   return proToolsSubView_.NeedsAnimation();
         case kSidebarGameConfigIndex: return gameConfigSubView_.NeedsAnimation();
         case kSidebarHealthIndex:     return healthCheckSubView_.NeedsAnimation();

@@ -53,11 +53,13 @@
 #include "engine/HyperCoreOrchestrator.h"
 #include "engine/MicrosoftRuntimeBootstrapEngine.h"
 #include "engine/PartitionEngine.h"
+#include "engine/PerfAuditEngine.h"
 #include "engine/PowerProfileEngine.h"
 #include "engine/ProToolsEngine.h"
 #include "engine/ProfileManager.h"
 #include "engine/RestorePointManager.h"
 #include "engine/SafetyNetEngine.h"
+#include "engine/ShutdownScheduler.h"
 #include "engine/SpeedTestEngine.h"
 #include "engine/StartupManagerEngine.h"
 #include "engine/SystemRepairer.h"
@@ -132,8 +134,12 @@ public:
     static constexpr UINT_PTR kTimerProToolsCorePoll   = 11;
     static constexpr UINT_PTR kHyperCoreCaptureTimerId = 12;
     static constexpr UINT_PTR kWave53CaptureTimerId    = 13;
-    static constexpr UINT_PTR kTurboLiveTimerId        = 14;
-    static constexpr UINT_PTR kWave54CaptureTimerId    = 15;
+    static constexpr UINT_PTR kTurboLiveTimerId          = 14;
+    static constexpr UINT_PTR kWave54CaptureTimerId      = 15;
+    static constexpr UINT_PTR kUpdateModalCaptureTimerId = 16;
+    static constexpr UINT_PTR kShutdownTickTimerId       = 17;
+    static constexpr UINT_PTR kV33CaptureTimerId         = 18;
+    static constexpr UINT_PTR kIdleCpuBenchTimerId       = 19;
 
     static constexpr UINT kWmProbeDone               = WM_APP + 1;
     static constexpr UINT kWmShellRestored           = WM_APP + 4;
@@ -155,6 +161,7 @@ public:
     static constexpr UINT kWmUpdateDownloadDone      = WM_APP + 27;
     static constexpr UINT kWmHyperCoreProgress       = WM_APP + 28;
     static constexpr UINT kWmDiagProgress            = WM_APP + 29;
+    static constexpr UINT kWmShutdownUpdate          = WM_APP + 30;
 
     enum class AppStage : int {
         Splash  = 0,
@@ -168,6 +175,9 @@ public:
     static constexpr UINT kTrayCmdPurgeRam           = 4003;
     static constexpr UINT kTrayCmdExit               = 4004;
     static constexpr UINT kTrayCmdOpenHyperCore      = 4005;
+    static constexpr UINT kTrayCmdOpenShutdown       = 4006;
+
+    static constexpr uint64_t kShutdownWarnToastReqId = 0x5344574E00000001ULL;
 
     static constexpr int kHotkeyRestoreShell         = 1001;
 
@@ -196,6 +206,10 @@ public:
                 std::wstring openHyperCoreCapturePng = L"",
                 std::wstring captureWave53Dir = L"");
     void SetWave54CaptureDir(std::wstring dir);
+    void SetUpdateModalCapturePng(std::wstring pngPath);
+    void SetV33CaptureDir(std::wstring dir, int scrollBenchSec = 2);
+    void SetIdleCpuBenchSeconds(int seconds);
+    void SetCaptureOverrideDpi(int dpi) noexcept;
     int RunMessageLoop();
 
     void ShowToast(std::wstring message, ToastTone tone = ToastTone::Ok, std::wstring subtitle = L"");
@@ -442,7 +456,14 @@ private:
         ExportSupportReport         = 88,
         DiagScanInventory           = 89,
         DiagRunHealthCheck          = 90,
-        DiagExportReport            = 91
+        DiagExportReport            = 91,
+        ShutdownStartupLoad         = 92,
+        ShutdownStart               = 93,
+        ShutdownCancel              = 94,
+        ShutdownSnooze10            = 95,
+        ShutdownExecMissed          = 96,
+        ShutdownDismissMissed       = 97,
+        PerfAuditRun                = 98
     };
 
     struct UtilityRequest {
@@ -514,6 +535,8 @@ private:
         bool                            diagHasCachedInv    = false;
         HardwareInventoryReport         diagCachedInv{};
         HealthCheckReport               diagCachedHealth{};
+        // Sora Utility v3.3 ShutdownScheduler payloads
+        ShutdownScheduleConfig          shutdownCfg{};
     };
 
     struct UtilityDoneEvent {
@@ -684,6 +707,13 @@ private:
         bool                            hasDiagHealthReport    = false;
         DiagnosticsExportResult         diagExportResult{};
         bool                            hasDiagExportResult    = false;
+        // Sora Utility v3.3 ShutdownScheduler & PerfAuditEngine payloads
+        ShutdownScheduleState           shutdownState{};
+        bool                            hasShutdownState       = false;
+        bool                            shutdownOpOk           = false;
+        std::wstring                    shutdownOpError;
+        PerfDiagnosisReport             perfReport{};
+        bool                            hasPerfReport          = false;
     };
 
     static LRESULT CALLBACK StaticWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -692,7 +722,9 @@ private:
     // Direct2D / DirectWrite resources & rounded window chrome
     bool CreateDeviceIndependentResources();
     bool EnsureDeviceResources();
+    void DiscardChildDeviceResources() noexcept;
     void DiscardDeviceResources() noexcept;
+    bool CaptureSceneToWicPng(const std::wstring& pngPath, UINT targetDpi, int& outW, int& outH);
     void ResizeRenderTarget(UINT widthPx, UINT heightPx) noexcept;
     void ComputeFixedWindowSize(float dpi, int& outW, int& outH) const noexcept;
     void UpdateWindowRoundedRegion() noexcept;
@@ -1000,6 +1032,25 @@ private:
     void OnDiagProgress();
     void HandleWave53CaptureTimer();
     void HandleWave54CaptureTimer();
+    void HandleUpdateModalCaptureTimer();
+
+    // Sora Utility v3.3 ShutdownScheduler, PerfAuditEngine, Hardware Summary & Capture/Bench orchestration
+    bool ShouldRunShutdownTickTimer() const noexcept;
+    void SyncShutdownTickTimer() noexcept;
+    void SyncShutdownUiState(const ShutdownScheduleState& st);
+    void OnShutdownAsyncUpdate();
+    void EnqueueShutdownStartupLoad();
+    void EnqueueShutdownStart(const ShutdownScheduleConfig& cfg);
+    void EnqueueShutdownCancel();
+    void EnqueueShutdownSnooze10();
+    void EnqueueShutdownExecMissed();
+    void EnqueueShutdownDismissMissed();
+    void EnqueuePerfAuditRun();
+    void SyncTurboHardwareSummaryToView();
+    bool ConfirmExitIfShutdownNeedsAppAlive();
+    bool IsCaptureOverrideDpiActive() const noexcept;
+    void HandleV33CaptureTimer();
+    void HandleIdleCpuBenchTimer();
 
     // System Tray & Toast-setting helpers
     std::wstring BuildTrayTooltipText() const;
@@ -1427,6 +1478,35 @@ private:
     bool                            wave54ThermalStopped_       = false;
     bool                            wave54EtwStopped_           = false;
     std::vector<std::string>        wave54CaptureLogLines_;
+
+    // UpdateModal Visual Verification Capture Mode (--capture-update-modal=<pngPath> ONLY)
+    std::wstring                    updateModalCapturePngPath_;
+    int                             updateModalCapturePhase_     = 0;
+    ULONGLONG                       updateModalCapturePhaseTick_ = 0;
+
+    // Sora Utility v3.3 ShutdownScheduler & PerfAudit UI state (0.0% CPU idle when settled)
+    ShutdownScheduleState           lastShutdownState_{};
+    bool                            shutdownBusy_             = false;
+    bool                            shutdownTickTimerRunning_ = false;
+    std::mutex                      shutdownUpdateMutex_;
+    ShutdownScheduleState           pendingShutdownUpdate_{};
+    bool                            hasPendingShutdownUpdate_ = false;
+    bool                            perfAuditBusy_            = false;
+
+    // Sora Utility v3.3 Automated Visual Verification & Scroll Benchmark (--capture-v33-views=<dir>)
+    std::wstring                    v33CaptureDir_;
+    int                             v33ScrollBenchSec_        = 2;
+    int                             v33CapturePhase_          = 0;
+    ULONGLONG                       v33CapturePhaseTick_      = 0;
+    int                             captureOverrideDpi_       = 0;
+    std::vector<std::string>        v33CaptureLogLines_;
+
+    // Sora Utility v3.3 Automated Idle CPU Benchmark (--idle-cpu-bench=<seconds>)
+    int                             idleCpuBenchSec_          = 0;
+    int                             idleCpuBenchPhase_        = 0;
+    ULONGLONG                       idleCpuBenchStartTick_    = 0;
+    FILETIME                        idleCpuBenchKernelStart_{};
+    FILETIME                        idleCpuBenchUserStart_{};
 
     // Hotkey shell restore worker
     std::atomic<bool> shellRestoreRunning_{false};

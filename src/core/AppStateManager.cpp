@@ -453,12 +453,12 @@ int AppStateManager::CompareVersionNumeric(std::string_view a, std::string_view 
 
 std::wstring AppStateManager::GetChangelogVi(std::string_view version) {
     if (!version.empty() && CompareVersionNumeric(version, "3.1") == 0) {
-        return L"Có gì mới ở VOLT Engine v3.1:\n"
+        return L"Có gì mới ở Sora Utility v3.1:\n"
                L"• Bộ Lưới An Toàn (SafetyNet): áp dụng theo 4 tầng có kiểm tra âm thanh/mạng tự động, tự hoàn tác khi bất thường, hộp thoại xác nhận hiển thị 15 giây và gói khôi phục ngoại tuyến.\n"
                L"• 7 tinh chỉnh an toàn mới cho CPU Intel Speed Shift, hồ sơ nguồn thích ứng, ưu tiên GPU tự động cho game, tối ưu Office, trình duyệt và làm gọn dịch vụ nền.\n"
                L"• Trang Bản đồ phần cứng & Kiểm tra sức khỏe máy (Health Check) đo thật 100% và gợi ý sửa 1 chạm.";
     }
-    return L"Có gì mới ở VOLT Engine v3.2:\n"
+    return L"Có gì mới ở Sora Utility v3.2:\n"
            L"• Chế độ Overdrive (Tăng tốc chơi game) mở rộng lên 20 mô-đun thật: thêm cô lập nhân CPU cho game, tạm đóng băng tiến trình nền, bảo vệ nhiệt tự động, đo khung hình FPS thời gian thực, ưu tiên gói tin mạng trò chơi và chống tụt hiệu năng khi dùng pin.\n"
            L"• Đại tu HyperCore theo bố cục 3 tầng gọn gàng (Thẻ trạng thái → 3 mức tối ưu Cơ bản / Trung bình / Tối đa → Danh sách tinh chỉnh rõ ràng) kèm theo dõi trôi cấu hình chính xác và tên hiển thị tiếng Việt hoàn toàn tự nhiên.";
 }

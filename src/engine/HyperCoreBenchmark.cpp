@@ -868,7 +868,7 @@ bool HyperCoreBenchmark::IsExcludedUserAppProcess(const std::wstring& exeName) n
         return false;
     }
 
-    static constexpr std::array<const wchar_t*, 48> kUserApps = {
+    static constexpr std::array<const wchar_t*, 50> kUserApps = {
         L"chrome",
         L"msedge",
         L"msedgewebview2",
@@ -893,6 +893,8 @@ bool HyperCoreBenchmark::IsExcludedUserAppProcess(const std::wstring& exeName) n
         L"cmd",
         L"powershell",
         L"pwsh",
+        L"sorautility",
+        L"sorautility_setup",
         L"volt",
         L"volt_setup",
         L"steam",
@@ -1406,7 +1408,7 @@ HyperCoreReportResult HyperCoreBenchmark::ExportReportSync(const HyperCoreReport
     html += "@media print{body{background:#FFF;padding:0;}.card,.hdr{border:1px solid #CBD5E1;break-inside:avoid;}}";
     html += "</style></head><body><div class=\"wrap\">";
 
-    html += "<div class=\"hdr\"><div><div class=\"brand\">VOLT <span>HYPERCORE</span> — Báo cáo tối ưu</div>";
+    html += "<div class=\"hdr\"><div><div class=\"brand\">Sora <span>HYPERCORE</span> — Báo cáo tối ưu</div>";
     html += "<div style=\"font-size:13px;color:#475569;margin-top:4px;\">Kế hoạch: <b>" + EscapeHtmlW(planStr) + "</b></div></div>";
     html += "<div class=\"meta\"><div><b>" + EscapeHtmlUtf8(brandUtf8) + "</b></div><div>Thời gian: " + EscapeHtmlW(stampPretty) + "</div></div></div>";
 

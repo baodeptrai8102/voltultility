@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 
-project(VOLT VERSION 3.2.0 LANGUAGES CXX)
+project(VOLT VERSION 3.3.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -64,6 +64,8 @@ set(VOLT_SOURCES
     src/engine/DynamicPriorityEngine.cpp
     src/engine/GameConfigEngine.cpp
     src/engine/ProToolsEngine.cpp
+    src/engine/ShutdownScheduler.cpp
+    src/engine/PerfAuditEngine.cpp
     src/ui/MenuAnimator.cpp
     src/ui/BrandAssets.cpp
     src/ui/SmoothScrollController.cpp
@@ -87,6 +89,7 @@ set(VOLT_SOURCES
     src/views/AppManagerSubView.cpp
     src/views/StartupSubView.cpp
     src/views/PowerSubView.cpp
+    src/views/ShutdownSubView.cpp
     src/views/HyperCoreSubView.cpp
     src/views/SpeedTestSubView.cpp
     src/views/ProToolsSubView.cpp
@@ -102,7 +105,7 @@ set(VOLT_SOURCES
 add_executable(VOLT WIN32 ${VOLT_SOURCES})
 
 set_target_properties(VOLT PROPERTIES
-    OUTPUT_NAME "VOLT"
+    OUTPUT_NAME "SoraUtility"
     MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
 )
 
@@ -182,11 +185,11 @@ target_link_libraries(VOLT PRIVATE
     version.lib
 )
 
-# Automatically sync the built VOLT.exe to release/VOLT.exe after every build
+# Automatically sync the built SoraUtility.exe to release/SoraUtility.exe after every build
 add_custom_command(TARGET VOLT POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_SOURCE_DIR}/release"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:VOLT>" "${CMAKE_SOURCE_DIR}/release/VOLT.exe"
-    COMMENT "Syncing built VOLT.exe to ${CMAKE_SOURCE_DIR}/release/VOLT.exe"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:VOLT>" "${CMAKE_SOURCE_DIR}/release/SoraUtility.exe"
+    COMMENT "Syncing built SoraUtility.exe to ${CMAKE_SOURCE_DIR}/release/SoraUtility.exe"
     VERBATIM
 )
 
@@ -207,11 +210,11 @@ add_executable(VOLT_Setup WIN32 ${VOLT_SETUP_SOURCES})
 add_dependencies(VOLT_Setup VOLT)
 
 set_source_files_properties(installer/SetupResources.rc PROPERTIES
-    OBJECT_DEPENDS "${CMAKE_SOURCE_DIR}/release/VOLT.exe;${CMAKE_SOURCE_DIR}/installer/default_auth_config.json;${CMAKE_SOURCE_DIR}/installer/default_update_config.json"
+    OBJECT_DEPENDS "${CMAKE_SOURCE_DIR}/release/SoraUtility.exe;${CMAKE_SOURCE_DIR}/installer/default_auth_config.json;${CMAKE_SOURCE_DIR}/installer/default_update_config.json"
 )
 
 set_target_properties(VOLT_Setup PROPERTIES
-    OUTPUT_NAME "VOLT_Setup"
+    OUTPUT_NAME "SoraUtility_Setup"
     MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
 )
 
@@ -279,10 +282,10 @@ target_link_libraries(VOLT_Setup PRIVATE
     version.lib
 )
 
-# Automatically sync the built VOLT_Setup.exe to release/VOLT_Setup.exe after every build
+# Automatically sync the built SoraUtility_Setup.exe to release/SoraUtility_Setup.exe after every build
 add_custom_command(TARGET VOLT_Setup POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_SOURCE_DIR}/release"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:VOLT_Setup>" "${CMAKE_SOURCE_DIR}/release/VOLT_Setup.exe"
-    COMMENT "Syncing built VOLT_Setup.exe to ${CMAKE_SOURCE_DIR}/release/VOLT_Setup.exe"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:VOLT_Setup>" "${CMAKE_SOURCE_DIR}/release/SoraUtility_Setup.exe"
+    COMMENT "Syncing built SoraUtility_Setup.exe to ${CMAKE_SOURCE_DIR}/release/SoraUtility_Setup.exe"
     VERBATIM
 )

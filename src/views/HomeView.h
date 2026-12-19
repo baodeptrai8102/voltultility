@@ -8,6 +8,7 @@
 
 #include "engine/HardwareProbe.h"
 #include "engine/HomeTelemetry.h"
+#include "engine/PerfAuditEngine.h"
 #include "views/ViewBase.h"
 
 namespace volt {
@@ -28,6 +29,9 @@ struct HomeViewCallbacks {
     std::function<void()> onCheckUpdates;
     std::function<void()> onOpenDiscord;
     std::function<void()> onOpenLegal;
+    std::function<void()> onOpenShutdown;
+    std::function<void()> onRunPerfAudit;
+    std::function<void(const std::string&)> onPerfRecommendedAction;
 };
 
 class HomeView final : public ViewBase {
@@ -62,6 +66,8 @@ public:
     void SetLastCleanedEpoch(uint64_t epochSec);
     void SetCleanReminderDue(bool due) noexcept;
     void SetBusyAction(const std::wstring& busyLabel);
+    void SetShutdownBadge(bool active, const std::wstring& shortLabel);
+    void SetPerfDiagnosis(const PerfDiagnosisReport& report, bool auditing);
 
     // ViewBase overrides
     void Render(const UiResources& ui, const D2D1_RECT_F& bounds) override;
@@ -82,6 +88,10 @@ private:
         HeaderTurboPill,
         MetricTab,
         LiveTogglePill,
+        PerfAuditBtn,
+        PerfActionBtn,
+        PerfRerunBtn,
+        PerfCloseBtn,
         QuickAction,
         PowerPlanCard,
         DrivePill,
@@ -89,6 +99,7 @@ private:
         OpenPartitionsBtn,
         StatusTweaksChip,
         StatusRestoreChip,
+        StatusShutdownChip,
         CheckUpdatesBtn,
         OpenDiscordBtn,
         OpenLegalBtn
@@ -108,6 +119,11 @@ private:
         D2D1_RECT_F l1Card{};
         std::array<D2D1_RECT_F, 4> metricTabRects{};
         D2D1_RECT_F liveToggleRect{};
+        D2D1_RECT_F perfAuditBtn{};
+        D2D1_RECT_F perfOverlayRect{};
+        D2D1_RECT_F perfCloseBtn{};
+        D2D1_RECT_F perfActionBtn{};
+        D2D1_RECT_F perfRerunBtn{};
         D2D1_RECT_F chartPlotRect{};
 
         D2D1_RECT_F l2Card{};
@@ -129,6 +145,7 @@ private:
         D2D1_RECT_F r2Card{};
         D2D1_RECT_F statusTweaksChip{};
         D2D1_RECT_F statusRestoreChip{};
+        D2D1_RECT_F statusShutdownChip{};
 
         D2D1_RECT_F r3Card{};
         D2D1_RECT_F openLegalBtn{};
@@ -176,6 +193,12 @@ private:
     uint64_t lastCleanedEpochSec_ = 0;
     bool cleanReminderDue_ = false;
     std::wstring busyActionLabel_;
+    bool shutdownActive_ = false;
+    std::wstring shutdownShortLabel_ = L"Chưa hẹn";
+    PerfDiagnosisReport perfReport_{};
+    bool hasPerfReport_ = false;
+    bool perfAuditing_ = false;
+    bool perfPanelOpen_ = false;
 
     HitResult hover_{};
     HitResult pressed_{};

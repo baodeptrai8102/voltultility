@@ -206,8 +206,10 @@ ToastManager::ToastEntry::ToastEntry(ToastEntry&& other) noexcept
     : state(other.state)
     , kind(other.kind)
     , reqId(other.reqId)
+    , sticky(other.sticky)
     , title(std::move(other.title))
     , subtitle(std::move(other.subtitle))
+    , actions(std::move(other.actions))
     , enterElapsed(other.enterElapsed)
     , exitElapsed(other.exitElapsed)
     , spinnerDeg(other.spinnerDeg)
@@ -224,7 +226,9 @@ ToastManager::ToastEntry::ToastEntry(ToastEntry&& other) noexcept
     , cachedBoxW(other.cachedBoxW)
     , cachedTitleH(other.cachedTitleH)
     , cachedSubH(other.cachedSubH)
-    , cachedBoxH(other.cachedBoxH) {
+    , cachedActionRowH(other.cachedActionRowH)
+    , cachedBoxH(other.cachedBoxH)
+    , cachedActionWidths(std::move(other.cachedActionWidths)) {
     other.titleLayout = nullptr;
     other.subLayout   = nullptr;
 }
@@ -232,30 +236,34 @@ ToastManager::ToastEntry::ToastEntry(ToastEntry&& other) noexcept
 ToastManager::ToastEntry& ToastManager::ToastEntry::operator=(ToastEntry&& other) noexcept {
     if (this != &other) {
         ReleaseLayouts();
-        state           = other.state;
-        kind            = other.kind;
-        reqId           = other.reqId;
-        title           = std::move(other.title);
-        subtitle        = std::move(other.subtitle);
-        enterElapsed    = other.enterElapsed;
-        exitElapsed     = other.exitElapsed;
-        spinnerDeg      = other.spinnerDeg;
-        holdDurationMs  = other.holdDurationMs;
-        holdExpireTick  = other.holdExpireTick;
-        currentSlotY    = other.currentSlotY;
-        startSlotY      = other.startSlotY;
-        targetSlotY     = other.targetSlotY;
-        slotAnimElapsed = other.slotAnimElapsed;
-        titleLayout     = other.titleLayout;
-        subLayout       = other.subLayout;
-        naturalTextW    = other.naturalTextW;
-        layoutMaxW      = other.layoutMaxW;
-        cachedBoxW      = other.cachedBoxW;
-        cachedTitleH    = other.cachedTitleH;
-        cachedSubH      = other.cachedSubH;
-        cachedBoxH      = other.cachedBoxH;
-        other.titleLayout = nullptr;
-        other.subLayout   = nullptr;
+        state              = other.state;
+        kind               = other.kind;
+        reqId              = other.reqId;
+        sticky             = other.sticky;
+        title              = std::move(other.title);
+        subtitle           = std::move(other.subtitle);
+        actions            = std::move(other.actions);
+        enterElapsed       = other.enterElapsed;
+        exitElapsed        = other.exitElapsed;
+        spinnerDeg         = other.spinnerDeg;
+        holdDurationMs     = other.holdDurationMs;
+        holdExpireTick     = other.holdExpireTick;
+        currentSlotY       = other.currentSlotY;
+        startSlotY         = other.startSlotY;
+        targetSlotY        = other.targetSlotY;
+        slotAnimElapsed    = other.slotAnimElapsed;
+        titleLayout        = other.titleLayout;
+        subLayout          = other.subLayout;
+        naturalTextW       = other.naturalTextW;
+        layoutMaxW         = other.layoutMaxW;
+        cachedBoxW         = other.cachedBoxW;
+        cachedTitleH       = other.cachedTitleH;
+        cachedSubH         = other.cachedSubH;
+        cachedActionRowH   = other.cachedActionRowH;
+        cachedBoxH         = other.cachedBoxH;
+        cachedActionWidths = std::move(other.cachedActionWidths);
+        other.titleLayout  = nullptr;
+        other.subLayout    = nullptr;
     }
     return *this;
 }
@@ -269,9 +277,14 @@ void ToastManager::ToastEntry::ReleaseLayouts() const noexcept {
 void ToastManager::ToastEntry::InvalidateText() noexcept {
     ReleaseLayouts();
     naturalTextW = -1.0f;
-    cachedTitleH = 18.0f;
-    cachedSubH   = subtitle.empty() ? 0.0f : 15.0f;
-    cachedBoxH   = subtitle.empty() ? kHeight1Line : kHeight2Line;
+    cachedActionWidths.clear();
+    cachedTitleH     = 18.0f;
+    cachedSubH       = subtitle.empty() ? 0.0f : 15.0f;
+    cachedActionRowH = actions.empty() ? 0.0f : (kActionTopGap + kActionBtnH);
+    const float baseH = subtitle.empty() ? kHeight1Line : kHeight2Line;
+    cachedBoxH = actions.empty()
+        ? baseH
+        : (10.0f + cachedTitleH + (subtitle.empty() ? 0.0f : (kTitleSubGap + cachedSubH)) + cachedActionRowH + 10.0f);
 }
 
 // ============================================================================
@@ -331,9 +344,15 @@ void ToastManager::EnsureTextFormats(IDWriteFactory* dw) noexcept {
         return;
     }
     ReleaseTextFormats();
-    cachedDw_       = dw;
-    cachedTitleFmt_ = CreateTrimmedFormat(dw, 13.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, &cachedTitleEllipsis_);
-    cachedSubFmt_   = CreateTrimmedFormat(dw, 11.0f, DWRITE_FONT_WEIGHT_REGULAR, &cachedSubEllipsis_);
+    cachedDw_        = dw;
+    cachedTitleFmt_  = CreateTrimmedFormat(dw, 13.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, &cachedTitleEllipsis_);
+    cachedSubFmt_    = CreateTrimmedFormat(dw, 11.0f, DWRITE_FONT_WEIGHT_REGULAR, &cachedSubEllipsis_);
+    cachedActionFmt_ = CreateTrimmedFormat(dw, 11.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, &cachedActionEllipsis_);
+    if (cachedActionFmt_) {
+        cachedActionFmt_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        cachedActionFmt_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        cachedActionFmt_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    }
     for (auto& t : toasts_) {
         t.InvalidateText();
     }
@@ -343,8 +362,10 @@ void ToastManager::ReleaseTextFormats() noexcept {
     for (auto& t : toasts_) {
         t.ReleaseLayouts();
     }
+    SafeRelease(cachedActionEllipsis_);
     SafeRelease(cachedSubEllipsis_);
     SafeRelease(cachedTitleEllipsis_);
+    SafeRelease(cachedActionFmt_);
     SafeRelease(cachedSubFmt_);
     SafeRelease(cachedTitleFmt_);
     cachedDw_ = nullptr;
@@ -367,7 +388,11 @@ bool ToastManager::EnsureEntryLayouts(const UiResources& ui,
     const float prevBoxH = entry.cachedBoxH;
     if (!ui.dw) {
         entry.cachedBoxW = (std::clamp)(entry.cachedBoxW, 210.0f, maxSafeW);
-        entry.cachedBoxH = entry.subtitle.empty() ? kHeight1Line : kHeight2Line;
+        const float baseH = entry.subtitle.empty() ? kHeight1Line : kHeight2Line;
+        entry.cachedActionRowH = entry.actions.empty() ? 0.0f : (kActionTopGap + kActionBtnH);
+        entry.cachedBoxH = entry.actions.empty()
+            ? baseH
+            : (10.0f + 18.0f + (entry.subtitle.empty() ? 0.0f : (kTitleSubGap + 15.0f)) + entry.cachedActionRowH + 10.0f);
         return std::fabs(entry.cachedBoxH - prevBoxH) > 0.25f;
     }
     IDWriteTextFormat* titleFmt = cachedTitleFmt_ ? cachedTitleFmt_ : (ui.fontBody ? ui.fontBody : ui.fontCardTitle);
@@ -377,9 +402,11 @@ bool ToastManager::EnsureEntryLayouts(const UiResources& ui,
     }
 
     const bool hasSub = !entry.subtitle.empty();
+    const bool hasActions = !entry.actions.empty();
 
     // 1. Measure real natural single-line width via IDWriteTextLayout::GetMetrics() ONCE per text change!
-    if (entry.naturalTextW < 0.0f || !entry.titleLayout || (hasSub && !entry.subLayout)) {
+    if (entry.naturalTextW < 0.0f || !entry.titleLayout || (hasSub && !entry.subLayout) ||
+        entry.cachedActionWidths.size() != entry.actions.size()) {
         entry.ReleaseLayouts();
         float maxW = 0.0f;
 
@@ -411,12 +438,48 @@ bool ToastManager::EnsureEntryLayouts(const UiResources& ui,
             }
         }
 
+        entry.cachedActionWidths.clear();
+        if (hasActions) {
+            IDWriteTextFormat* actFmt = cachedActionFmt_ ? cachedActionFmt_ : (ui.fontBadge ? ui.fontBadge : subFmt);
+            entry.cachedActionWidths.reserve(entry.actions.size());
+            float actionsTotalW = 0.0f;
+            for (size_t i = 0; i < entry.actions.size(); ++i) {
+                float lblW = 48.0f;
+                if (actFmt && !entry.actions[i].label.empty()) {
+                    IDWriteTextLayout* btnLayout = nullptr;
+                    if (SUCCEEDED(ui.dw->CreateTextLayout(
+                            entry.actions[i].label.data(),
+                            static_cast<UINT32>(entry.actions[i].label.size()),
+                            actFmt,
+                            600.0f,
+                            kActionBtnH,
+                            &btnLayout)) && btnLayout) {
+                        DWRITE_TEXT_METRICS bm{};
+                        if (SUCCEEDED(btnLayout->GetMetrics(&bm))) {
+                            lblW = std::ceil(bm.widthIncludingTrailingWhitespace);
+                        }
+                        btnLayout->Release();
+                    }
+                }
+                const float btnW = (std::max)(kActionBtnMinW, lblW + kActionBtnPadX * 2.0f);
+                entry.cachedActionWidths.push_back(btnW);
+                actionsTotalW += btnW;
+                if (i + 1 < entry.actions.size()) {
+                    actionsTotalW += kActionBtnGap;
+                }
+            }
+            maxW = (std::max)(maxW, actionsTotalW);
+        }
+
         entry.naturalTextW = std::ceil(maxW) + 2.0f;
         entry.layoutMaxW   = -1.0f;
     }
 
-    // 2. Auto-fit card width cleanly into [210.0f, maxSafeW] using exact 62px chrome (18+15+11+18)
-    entry.cachedBoxW = (std::clamp)(entry.naturalTextW + kChromeWidth, 210.0f, maxSafeW);
+    // 2. Auto-fit card width cleanly into [210.0f, maxSafeW] using exact 62px chrome (18+15+11+18).
+    //    Keep sticky countdown toast width stable across 60s -> 9s updates to avoid horizontal jitter.
+    const float desiredBoxW = entry.naturalTextW + kChromeWidth;
+    const float stableW = entry.sticky ? (std::max)(entry.cachedBoxW, desiredBoxW) : desiredBoxW;
+    entry.cachedBoxW = (std::clamp)(stableW, 210.0f, maxSafeW);
     const float availTextW = (std::max)(40.0f, entry.cachedBoxW - kChromeWidth);
 
     // 3. Clamp cached layouts to availTextW & measure wrapped 2-line heights ONLY when width/text changes!
@@ -441,11 +504,16 @@ bool ToastManager::EnsureEntryLayouts(const UiResources& ui,
             }
         }
 
-        entry.cachedTitleH = titleH;
-        entry.cachedSubH   = subH;
-        entry.cachedBoxH   = hasSub
-            ? (std::max)(kHeight2Line, 9.0f + titleH + kTitleSubGap + subH + 9.0f)
-            : (std::max)(kHeight1Line, 10.0f + titleH + 10.0f);
+        entry.cachedTitleH     = titleH;
+        entry.cachedSubH       = subH;
+        entry.cachedActionRowH = hasActions ? (kActionTopGap + kActionBtnH) : 0.0f;
+        if (hasActions) {
+            entry.cachedBoxH = 10.0f + titleH + (hasSub ? (kTitleSubGap + subH) : 0.0f) + entry.cachedActionRowH + 10.0f;
+        } else {
+            entry.cachedBoxH = hasSub
+                ? (std::max)(kHeight2Line, 9.0f + titleH + kTitleSubGap + subH + 9.0f)
+                : (std::max)(kHeight1Line, 10.0f + titleH + 10.0f);
+        }
         entry.layoutMaxW = availTextW;
     }
 
@@ -468,6 +536,19 @@ ToastManager::ToastEntry* ToastManager::FindByReqId(uint64_t reqId) noexcept {
     return nullptr;
 }
 
+void ToastManager::EvictOldestNonStickyIfFull() noexcept {
+    while (toasts_.size() >= kMaxStackedToasts) {
+        auto it = std::find_if(toasts_.begin(), toasts_.end(), [](const ToastEntry& e) noexcept {
+            return !e.sticky;
+        });
+        if (it != toasts_.end()) {
+            toasts_.erase(it);
+        } else {
+            break;
+        }
+    }
+}
+
 void ToastManager::RecalculateStackTargets() noexcept {
     float accumY = 0.0f;
     // Newest toast (back) sits at slotY = 0; older toast above it sits at newest.Height() + kStackGap.
@@ -487,7 +568,7 @@ void ToastManager::ScheduleNextHoldTimer() noexcept {
     ULONGLONG earliestRemainMs = 0;
 
     for (const auto& t : toasts_) {
-        if (t.state != State::Holding || t.holdExpireTick == 0) {
+        if (t.state != State::Holding || t.sticky || t.holdExpireTick == 0) {
             continue;
         }
         const ULONGLONG rem = (t.holdExpireTick > now) ? (t.holdExpireTick - now) : 16ULL;
@@ -523,6 +604,8 @@ void ToastManager::ShowLoading(uint64_t reqId, std::wstring title, std::wstring 
         }
         existing->state          = State::Loading;
         existing->kind           = ToastKind::Info;
+        existing->sticky         = false;
+        existing->actions.clear();
         existing->title          = std::move(title);
         existing->subtitle       = std::move(subtitle);
         existing->exitElapsed    = 0.0f;
@@ -533,9 +616,7 @@ void ToastManager::ShowLoading(uint64_t reqId, std::wstring title, std::wstring 
         return;
     }
 
-    while (toasts_.size() >= kMaxStackedToasts) {
-        toasts_.erase(toasts_.begin());
-    }
+    EvictOldestNonStickyIfFull();
 
     ToastEntry entry{};
     entry.state           = State::Loading;
@@ -582,6 +663,8 @@ void ToastManager::FinishSuccess(
         }
         existing->state          = State::Holding;
         existing->kind           = targetKind;
+        existing->sticky         = false;
+        existing->actions.clear();
         existing->title          = std::move(title);
         existing->subtitle       = std::move(subtitle);
         existing->exitElapsed    = 0.0f;
@@ -595,9 +678,7 @@ void ToastManager::FinishSuccess(
         return;
     }
 
-    while (toasts_.size() >= kMaxStackedToasts) {
-        toasts_.erase(toasts_.begin());
-    }
+    EvictOldestNonStickyIfFull();
 
     ToastEntry entry{};
     entry.state           = State::Holding;
@@ -630,6 +711,8 @@ void ToastManager::FinishError(
         }
         existing->state          = State::Holding;
         existing->kind           = ToastKind::Error;
+        existing->sticky         = false;
+        existing->actions.clear();
         existing->title          = std::move(title);
         existing->subtitle       = std::move(subtitle);
         existing->exitElapsed    = 0.0f;
@@ -643,9 +726,7 @@ void ToastManager::FinishError(
         return;
     }
 
-    while (toasts_.size() >= kMaxStackedToasts) {
-        toasts_.erase(toasts_.begin());
-    }
+    EvictOldestNonStickyIfFull();
 
     ToastEntry entry{};
     entry.state           = State::Holding;
@@ -668,9 +749,7 @@ void ToastManager::ShowNotice(std::wstring title, std::wstring subtitle, ToastKi
         return;
     }
 
-    while (toasts_.size() >= kMaxStackedToasts) {
-        toasts_.erase(toasts_.begin());
-    }
+    EvictOldestNonStickyIfFull();
 
     ToastEntry entry{};
     entry.state           = State::Holding;
@@ -688,12 +767,97 @@ void ToastManager::ShowNotice(std::wstring title, std::wstring subtitle, ToastKi
     ScheduleNextHoldTimer();
 }
 
+void ToastManager::ShowOrUpdateStickyActionToast(
+    uint64_t reqId,
+    std::wstring title,
+    std::wstring subtitle,
+    ToastKind kind,
+    std::vector<ToastActionButton> actions) {
+    if (title.empty()) {
+        return;
+    }
+
+    if (ToastEntry* existing = FindByReqId(reqId)) {
+        bool labelsChanged = (existing->title != title) || (existing->subtitle != subtitle) ||
+                             (existing->actions.size() != actions.size());
+        if (!labelsChanged) {
+            for (size_t i = 0; i < actions.size(); ++i) {
+                if (existing->actions[i].label != actions[i].label ||
+                    existing->actions[i].isDanger != actions[i].isDanger) {
+                    labelsChanged = true;
+                    break;
+                }
+            }
+        }
+        if (existing->state == State::Exiting) {
+            existing->enterElapsed = kEnterSec;
+            existing->exitElapsed  = 0.0f;
+        }
+        existing->state          = State::Holding;
+        existing->sticky         = true;
+        existing->kind           = kind;
+        existing->holdExpireTick = 0;
+        existing->title          = std::move(title);
+        existing->subtitle       = std::move(subtitle);
+        existing->actions        = std::move(actions);
+        if (labelsChanged) {
+            existing->InvalidateText();
+            RecalculateStackTargets();
+        }
+        ScheduleNextHoldTimer();
+        return;
+    }
+
+    EvictOldestNonStickyIfFull();
+
+    ToastEntry entry{};
+    entry.state           = State::Holding;
+    entry.kind            = kind;
+    entry.reqId           = reqId;
+    entry.sticky          = true;
+    entry.title           = std::move(title);
+    entry.subtitle        = std::move(subtitle);
+    entry.actions         = std::move(actions);
+    entry.enterElapsed    = 0.0f;
+    entry.holdDurationMs  = 0;
+    entry.holdExpireTick  = 0;
+    entry.slotAnimElapsed = kSlotSlideSec;
+    entry.InvalidateText();
+    toasts_.push_back(std::move(entry));
+    RecalculateStackTargets();
+    ScheduleNextHoldTimer();
+}
+
+void ToastManager::DismissByReqId(uint64_t reqId) noexcept {
+    if (reqId == 0) {
+        return;
+    }
+    bool changed = false;
+    for (auto& t : toasts_) {
+        if (t.reqId == reqId && t.state != State::Exiting) {
+            t.state          = State::Exiting;
+            t.exitElapsed    = 0.0f;
+            t.holdExpireTick = 0;
+            t.sticky         = false;
+            changed          = true;
+        }
+    }
+    if (hoverReqId_ == reqId) {
+        hoverReqId_     = 0;
+        hoverActionIdx_ = -1;
+        hoverAnyToast_  = false;
+    }
+    if (changed) {
+        ScheduleNextHoldTimer();
+    }
+}
+
 void ToastManager::OnHoldTimerExpired() noexcept {
     const ULONGLONG now = ::GetTickCount64();
     bool anyExpired = false;
 
     for (auto& t : toasts_) {
-        if (t.state == State::Holding && t.holdExpireTick != 0 && now + 15ULL >= t.holdExpireTick) {
+        if (t.state == State::Holding && !t.sticky && t.holdExpireTick != 0 && now + 15ULL >= t.holdExpireTick) {
             t.state          = State::Exiting;
             t.exitElapsed    = 0.0f;
             t.holdExpireTick = 0;
@@ -701,10 +865,10 @@ void ToastManager::OnHoldTimerExpired() noexcept {
         }
     }
 
-    // Fallback if timer fired with all holding toasts un-stamped
+    // Fallback if timer fired with all non-sticky holding toasts un-stamped
     if (!anyExpired) {
         for (auto& t : toasts_) {
-            if (t.state == State::Holding) {
+            if (t.state == State::Holding && !t.sticky) {
                 t.state          = State::Exiting;
                 t.exitElapsed    = 0.0f;
                 t.holdExpireTick = 0;
@@ -719,6 +883,9 @@ void ToastManager::ResetHidden() noexcept {
     toasts_.clear();
     pendingHoldStart_  = false;
     pendingHoldCancel_ = true;
+    hoverReqId_        = 0;
+    hoverActionIdx_    = -1;
+    hoverAnyToast_     = false;
 }
 
 bool ToastManager::ConsumeHoldStart(UINT& outHoldMs) noexcept {
@@ -772,7 +939,7 @@ bool ToastManager::Update(float dtSeconds) noexcept {
 
         if (t.enterElapsed < kEnterSec) {
             t.enterElapsed = (std::min)(kEnterSec, t.enterElapsed + dt);
-            if (t.enterElapsed >= kEnterSec && t.state == State::Holding && t.holdExpireTick == 0) {
+            if (t.enterElapsed >= kEnterSec && t.state == State::Holding && !t.sticky && t.holdExpireTick == 0) {
                 t.holdExpireTick    = now + static_cast<ULONGLONG>(t.holdDurationMs);
                 holdScheduleChanged = true;
             }
@@ -790,7 +957,7 @@ bool ToastManager::Update(float dtSeconds) noexcept {
             t.spinnerDeg = std::fmod(t.spinnerDeg + kSpinnerDegPerSec * dt, 360.0f);
             ++it;
         } else if (t.state == State::Holding) {
-            if (t.holdExpireTick != 0 && now >= t.holdExpireTick) {
+            if (!t.sticky && t.holdExpireTick != 0 && now >= t.holdExpireTick) {
                 t.state          = State::Exiting;
                 t.exitElapsed    = 0.0f;
                 t.holdExpireTick = 0;
@@ -887,6 +1054,98 @@ D2D1_COLOR_F ToastManager::AccentColorFor(const ToastEntry& entry) const noexcep
     }
 }
 
+std::vector<D2D1_RECT_F> ToastManager::ComputeActionButtonRects(const ToastEntry& entry,
+                                                                const D2D1_RECT_F& card) const noexcept {
+    std::vector<D2D1_RECT_F> rects;
+    const size_t n = entry.actions.size();
+    if (n == 0) {
+        return rects;
+    }
+
+    const float startX = card.left + kPadX + kIconSize + kIconTextGap;
+    const float maxR   = card.right - kPadX;
+    const float availW = (std::max)(40.0f, maxR - startX);
+    const float btnBot = card.bottom - 10.0f;
+    const float btnTop = btnBot - kActionBtnH;
+
+    std::vector<float> widths(n, kActionBtnMinW);
+    float totalW = 0.0f;
+    if (entry.cachedActionWidths.size() == n) {
+        for (size_t i = 0; i < n; ++i) {
+            widths[i] = entry.cachedActionWidths[i];
+            totalW += widths[i];
+        }
+    } else {
+        const float evenW = (availW - kActionBtnGap * static_cast<float>(n - 1)) / static_cast<float>(n);
+        for (size_t i = 0; i < n; ++i) {
+            widths[i] = (std::max)(56.0f, evenW);
+            totalW += widths[i];
+        }
+    }
+
+    const float totalGaps = kActionBtnGap * static_cast<float>(n - 1);
+    if (totalW + totalGaps > availW && totalW > 1.0f) {
+        const float scale = (std::max)(0.25f, (availW - totalGaps) / totalW);
+        for (float& w : widths) {
+            w = std::floor(w * scale);
+        }
+    }
+
+    rects.reserve(n);
+    float x = startX;
+    for (size_t i = 0; i < n; ++i) {
+        const float rightX = (std::min)(maxR, x + widths[i]);
+        rects.push_back(D2D1::RectF(x, btnTop, rightX, btnBot));
+        x = rightX + kActionBtnGap;
+    }
+    return rects;
+}
+
+bool ToastManager::OnMouseMove(float x, float y, float clientW, float clientH) noexcept {
+    uint64_t nextReqId   = 0;
+    int      nextActIdx  = -1;
+    bool     nextAnyCard = false;
+
+    if (!toasts_.empty() && x >= 0.0f && y >= 0.0f) {
+        for (auto it = toasts_.rbegin(); it != toasts_.rend(); ++it) {
+            if (it->state == State::Exiting) {
+                continue;
+            }
+            const D2D1_RECT_F r = ComputeEntryRect(*it, clientW, clientH);
+            if (!draw::PointInRect(x, y, r)) {
+                continue;
+            }
+            if (!it->actions.empty()) {
+                const auto btnRects = ComputeActionButtonRects(*it, r);
+                for (size_t bi = 0; bi < btnRects.size(); ++bi) {
+                    if (draw::PointInRect(x, y, btnRects[bi])) {
+                        nextReqId   = it->reqId;
+                        nextActIdx  = static_cast<int>(bi);
+                        nextAnyCard = true;
+                        break;
+                    }
+                }
+            }
+            if (nextActIdx < 0 && !it->sticky) {
+                nextAnyCard = true;
+            }
+            break;
+        }
+    }
+
+    const bool changed = (nextReqId != hoverReqId_) ||
+                         (nextActIdx != hoverActionIdx_) ||
+                         (nextAnyCard != hoverAnyToast_);
+    hoverReqId_     = nextReqId;
+    hoverActionIdx_ = nextActIdx;
+    hoverAnyToast_  = nextAnyCard;
+    return changed;
+}
+
+bool ToastManager::WantsHandCursor() const noexcept {
+    return hoverActionIdx_ >= 0 || hoverAnyToast_;
+}
+
 bool ToastManager::HitTest(float x, float y, float clientW, float clientH) const noexcept {
     if (toasts_.empty() || x < 0.0f || y < 0.0f) {
         return false;
@@ -913,6 +1172,25 @@ bool ToastManager::OnMouseDown(float x, float y, float clientW, float clientH) n
         }
         const D2D1_RECT_F r = ComputeEntryRect(*it, clientW, clientH);
         if (draw::PointInRect(x, y, r)) {
+            if (!it->actions.empty()) {
+                const auto btnRects = ComputeActionButtonRects(*it, r);
+                for (size_t bi = 0; bi < btnRects.size() && bi < it->actions.size(); ++bi) {
+                    if (draw::PointInRect(x, y, btnRects[bi])) {
+                        // Copy callback before invoking so it may safely mutate ToastManager (e.g. DismissByReqId).
+                        std::function<void()> cb = it->actions[bi].onClick;
+                        try {
+                            if (cb) {
+                                cb();
+                            }
+                        } catch (...) {
+                        }
+                        return true;
+                    }
+                }
+            }
+            if (it->sticky) {
+                return true;
+            }
             it->state          = State::Exiting;
             it->exitElapsed    = 0.0f;
             it->holdExpireTick = 0;
@@ -1038,24 +1316,33 @@ void ToastManager::Render(const UiResources& ui, float clientW, float clientH) {
         const D2D1_RECT_F s1Rect = D2D1::RectF(card.left, card.top + 2.0f, card.right, card.bottom + 2.0f);
         draw::FillRoundRect(toastUi, s1Rect, kCardRadius, Theme::TOAST31_SHADOW_1);
 
-        // 2. Clean Ice-White card surface (#FFFFFF @ 0.98) + 1px border (#D2E1F0)
+        // 2. Clean Ice-White card surface (#FFFFFF @ 0.98) + 1px border
         //    ZERO left accent bar, ZERO bottom progress line!
+        const D2D1_COLOR_F cardBorder = (entry.sticky && entry.kind == ToastKind::Warn)
+            ? Theme::SD33_WARN_BORDER
+            : Theme::TOAST31_BORDER;
         draw::FillRoundRect(toastUi, card, kCardRadius, Theme::TOAST31_BG);
-        draw::DrawRoundRect(toastUi, card, kCardRadius, Theme::TOAST31_BORDER, 1.0f);
+        draw::DrawRoundRect(toastUi, card, kCardRadius, cardBorder, 1.0f);
 
-        // 3. Crisp 15x15px icon centered vertically at card.left + 18 + 7.5 = card.left + 25.5
-        const float cy = (card.top + card.bottom) * 0.5f;
+        // 3. Crisp 15x15px icon aligned cleanly with text block
+        const bool hasSub     = !entry.subtitle.empty();
+        const bool hasActions = !entry.actions.empty();
+        const float titleH    = (entry.cachedTitleH > 0.0f) ? entry.cachedTitleH : 18.0f;
+        const float subH      = hasSub ? ((entry.cachedSubH > 0.0f) ? entry.cachedSubH : 15.0f) : 0.0f;
+        const float contentH  = hasSub ? (titleH + kTitleSubGap + subH) : titleH;
+        const float titleY    = hasActions
+            ? std::floor(card.top + 10.0f)
+            : std::floor(card.top + (boxH - contentH) * 0.5f);
+        const float subY      = titleY + titleH + kTitleSubGap;
+
+        const float cy = hasActions
+            ? (titleY + contentH * 0.5f)
+            : ((card.top + card.bottom) * 0.5f);
         const float iconCx = card.left + kPadX + (kIconSize * 0.5f);
         DrawMinimalIcon(ui, entry, iconCx, cy, alpha);
 
-        // 4. Crisp cached 1-2 line typography centered vertically inside card
+        // 4. Crisp cached 1-2 line typography
         const float textL = card.left + kPadX + kIconSize + kIconTextGap;
-        const bool hasSub = !entry.subtitle.empty();
-        const float titleH = (entry.cachedTitleH > 0.0f) ? entry.cachedTitleH : 18.0f;
-        const float subH   = hasSub ? ((entry.cachedSubH > 0.0f) ? entry.cachedSubH : 15.0f) : 0.0f;
-        const float contentH = hasSub ? (titleH + kTitleSubGap + subH) : titleH;
-        const float titleY = std::floor(card.top + (boxH - contentH) * 0.5f);
-        const float subY   = titleY + titleH + kTitleSubGap;
 
         const D2D1_COLOR_F effTitle = Theme::WithAlpha(Theme::TOAST31_TITLE, Theme::TOAST31_TITLE.a * alpha);
         if (entry.titleLayout && effTitle.a > 0.001f) {
@@ -1101,6 +1388,45 @@ void ToastManager::Render(const UiResources& ui, float clientW, float clientH) {
                     DWRITE_TEXT_ALIGNMENT_LEADING,
                     DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
                     true
+                );
+            }
+        }
+
+        // 5. Interactive Action Buttons (e.g., 60s Pre-Shutdown "Hoãn +10 phút" / "Hủy hẹn giờ")
+        if (hasActions) {
+            const auto btnRects = ComputeActionButtonRects(entry, card);
+            IDWriteTextFormat* btnFmt = cachedActionFmt_ ? cachedActionFmt_ : ui.fontBadge;
+            for (size_t bi = 0; bi < btnRects.size() && bi < entry.actions.size(); ++bi) {
+                const ToastActionButton& act = entry.actions[bi];
+                const D2D1_RECT_F& br = btnRects[bi];
+                const bool isHov = (entry.reqId != 0 &&
+                                    entry.reqId == hoverReqId_ &&
+                                    static_cast<int>(bi) == hoverActionIdx_);
+
+                D2D1_COLOR_F bg = Theme::HEADER_PILL_BG;
+                D2D1_COLOR_F bd = Theme::HEADER_PILL_BORDER;
+                D2D1_COLOR_F fg = Theme::HEADER_PILL_TEXT;
+                if (act.isDanger) {
+                    bg = isHov ? Theme::DANGER_BTN_BG : Theme::SD33_DANGER_SOFT_BG;
+                    bd = isHov ? Theme::DANGER_BTN_BORDER : Theme::SD33_DANGER_SOFT_BORDER;
+                    fg = isHov ? Theme::DANGER_BTN_TEXT : Theme::SD33_DANGER_SOFT_TEXT;
+                } else if (isHov) {
+                    bg = Theme::ACCENT_PRIMARY;
+                    bd = Theme::ACCENT_PRIMARY;
+                    fg = Theme::TEXT_ON_ACCENT;
+                }
+
+                draw::FillRoundRect(toastUi, br, 7.0f, bg);
+                draw::DrawRoundRect(toastUi, br, 7.0f, bd, 1.0f);
+                draw::DrawTextClipped(
+                    toastUi,
+                    act.label,
+                    btnFmt,
+                    D2D1::RectF(br.left + 6.0f, br.top, br.right - 6.0f, br.bottom),
+                    fg,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                    false
                 );
             }
         }

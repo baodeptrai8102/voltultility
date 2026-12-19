@@ -1266,23 +1266,23 @@ std::string BuildOAuthHtmlPage(bool success, std::string_view detailUtf8 = {}) {
     if (success) {
         return
             "<!DOCTYPE html><html lang=\"vi\"><head><meta charset=\"utf-8\">"
-            "<title>VOLT Engine</title>"
+            "<title>Sora Utility</title>"
             "<style>body{font-family:'Segoe UI',sans-serif;background:#F3F8FF;color:#0F172A;"
             "display:flex;align-items:center;justify-content:center;height:100vh;margin:0;}"
             ".card{background:#FFFFFF;border:1px solid #BFD5EE;border-radius:16px;padding:32px 36px;"
             "box-shadow:0 8px 24px rgba(15,23,42,0.08);text-align:center;max-width:440px;}"
             "h2{margin:0 0 10px;color:#2563EB;font-size:20px;}p{margin:0;color:#475569;font-size:14px;}"
             "</style></head><body><div class=\"card\">"
-            "<h2>Đăng nhập VOLT Engine thành công! Bạn có thể đóng tab này.</h2>"
-            "<p>Phiên xác thực đã được đồng bộ an toàn về ứng dụng VOLT Engine.</p>"
+            "<h2>Đăng nhập Sora Utility thành công! Bạn có thể đóng tab này.</h2>"
+            "<p>Phiên xác thực đã được đồng bộ an toàn về ứng dụng Sora Utility.</p>"
             "</div></body></html>";
     }
     const std::string sub = detailUtf8.empty()
-                                ? std::string("Bạn có thể đóng tab này và thử lại trong VOLT Engine.")
+                                ? std::string("Bạn có thể đóng tab này và thử lại trong Sora Utility.")
                                 : HtmlEscapeUtf8(detailUtf8);
     return
         "<!DOCTYPE html><html lang=\"vi\"><head><meta charset=\"utf-8\">"
-        "<title>VOLT Engine</title>"
+        "<title>Sora Utility</title>"
         "<style>body{font-family:'Segoe UI',sans-serif;background:#F3F8FF;color:#0F172A;"
         "display:flex;align-items:center;justify-content:center;height:100vh;margin:0;}"
         ".card{background:#FFFFFF;border:1px solid #FECACA;border-radius:16px;padding:32px 36px;"
@@ -1536,7 +1536,7 @@ int AuthManager::ComputePasswordStrength(const std::wstring& password) noexcept 
 std::wstring AuthManager::ProviderDisplayName(AuthProvider p) {
     switch (p) {
     case AuthProvider::Local:
-        return L"Tài khoản VOLT";
+        return L"Tài khoản Sora";
     case AuthProvider::Discord:
         return L"Discord";
     case AuthProvider::Google:

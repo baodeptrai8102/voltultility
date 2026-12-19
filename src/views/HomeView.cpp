@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <ctime>
 #include <utility>
 
@@ -541,6 +542,26 @@ void HomeView::SetBusyAction(const std::wstring& busyLabel) {
     busyActionLabel_ = busyLabel;
 }
 
+void HomeView::SetShutdownBadge(bool active, const std::wstring& shortLabel) {
+    shutdownActive_ = active;
+    if (!shortLabel.empty()) {
+        shutdownShortLabel_ = shortLabel;
+    } else {
+        shutdownShortLabel_ = active ? L"Đang hẹn" : L"Chưa hẹn";
+    }
+}
+
+void HomeView::SetPerfDiagnosis(const PerfDiagnosisReport& report, bool auditing) {
+    perfAuditing_ = auditing;
+    if (auditing) {
+        perfPanelOpen_ = true;
+    } else if (!report.primaryCauseVi.empty()) {
+        perfReport_ = report;
+        hasPerfReport_ = true;
+        perfPanelOpen_ = true;
+    }
+}
+
 void HomeView::RebuildHeaderStrings() {
     std::wstring cpu = snap_.cpuName.empty() ? L"Đang nhận diện CPU" : snap_.cpuName;
     std::wstring gpu = snap_.gpuName.empty() ? L"Đồ họa hệ thống" : snap_.gpuName;
@@ -803,12 +824,47 @@ HomeView::LayoutMetrics HomeView::ComputeLayout(const D2D1_RECT_F& bounds) const
             m.metricTabRects[static_cast<size_t>(i)] = D2D1::RectF(l, topBarY, l + segW, topBarY + pillH);
         }
 
+        // "Chẩn đoán độ giật" pill right-aligned on the readout strip
+        const float auditW = 136.0f;
+        const float auditH = 24.0f;
+        m.perfAuditBtn = D2D1::RectF(
+            m.l1Card.right - padX - auditW,
+            m.l1Card.top + 45.0f,
+            m.l1Card.right - padX,
+            m.l1Card.top + 45.0f + auditH);
+
         // Chart plotting canvas (room for readout above, X-labels + stats below)
         m.chartPlotRect = D2D1::RectF(
             m.l1Card.left + padX + 34.0f,
             m.l1Card.top + 78.0f,
             m.l1Card.right - padX - 6.0f,
             (std::max)(m.l1Card.top + 124.0f, m.l1Card.bottom - 38.0f));
+
+        // Inline diagnosis overlay card inside L1 chart zone (zero vertical bloat)
+        m.perfOverlayRect = D2D1::RectF(
+            m.l1Card.left + padX,
+            m.l1Card.top + 74.0f,
+            m.l1Card.right - padX,
+            (std::max)(m.l1Card.top + 168.0f, m.l1Card.bottom - 10.0f));
+        m.perfCloseBtn = D2D1::RectF(
+            m.perfOverlayRect.right - 28.0f,
+            m.perfOverlayRect.top + 7.0f,
+            m.perfOverlayRect.right - 8.0f,
+            m.perfOverlayRect.top + 27.0f);
+        const float ovBtnH = 26.0f;
+        const float ovBtnY = m.perfOverlayRect.bottom - 9.0f - ovBtnH;
+        m.perfRerunBtn = D2D1::RectF(
+            m.perfOverlayRect.right - 10.0f - 68.0f,
+            ovBtnY,
+            m.perfOverlayRect.right - 10.0f,
+            ovBtnY + ovBtnH);
+        const float maxActW = (std::max)(96.0f, (m.perfRerunBtn.left - 8.0f) - (m.perfOverlayRect.left + 10.0f));
+        const float actW = (std::min)(192.0f, maxActW);
+        m.perfActionBtn = D2D1::RectF(
+            m.perfOverlayRect.left + 10.0f,
+            ovBtnY,
+            m.perfOverlayRect.left + 10.0f + actW,
+            ovBtnY + ovBtnH);
     }
 
     // L2 2x2 Quick Actions (dynamic button height fills L2 cleanly at any height)
@@ -892,15 +948,16 @@ HomeView::LayoutMetrics HomeView::ComputeLayout(const D2D1_RECT_F& bounds) const
         m.diskPartitionsBtn = D2D1::RectF(m.diskInfoCleanBox.right + gap, stripTop, m.r1Card.right - padX, stripTop + stripH);
     }
 
-    // R2 OS & Status chips (scales cleanly with row2H)
+    // R2 OS & Status 3 clickable chips (Tối ưu | Khôi phục | Hẹn giờ)
     {
         const float padX = 16.0f;
-        const float gap = 10.0f;
+        const float gap = 8.0f;
         const float chipH = (std::clamp)(std::floor(row2H - 80.0f), 36.0f, 48.0f);
         const float chipTop = m.r2Card.bottom - 13.0f - chipH;
-        const float chipW = (m.r2Card.right - m.r2Card.left - padX * 2.0f - gap) * 0.5f;
+        const float chipW = (m.r2Card.right - m.r2Card.left - padX * 2.0f - gap * 2.0f) / 3.0f;
         m.statusTweaksChip = D2D1::RectF(m.r2Card.left + padX, chipTop, m.r2Card.left + padX + chipW, chipTop + chipH);
-        m.statusRestoreChip = D2D1::RectF(m.statusTweaksChip.right + gap, chipTop, m.r2Card.right - padX, chipTop + chipH);
+        m.statusRestoreChip = D2D1::RectF(m.statusTweaksChip.right + gap, chipTop, m.statusTweaksChip.right + gap + chipW, chipTop + chipH);
+        m.statusShutdownChip = D2D1::RectF(m.statusRestoreChip.right + gap, chipTop, m.r2Card.right - padX, chipTop + chipH);
     }
 
     // R3 Updates & Community buttons (scales cleanly with row3H)
@@ -936,6 +993,25 @@ HomeView::HitResult HomeView::HitTest(float x, float y, const LayoutMetrics& m) 
     if (draw::PointInRect(x, y, m.liveToggleRect)) {
         return {HitKind::LiveTogglePill, 0};
     }
+    if (draw::PointInRect(x, y, m.perfAuditBtn)) {
+        return {HitKind::PerfAuditBtn, 0};
+    }
+    if (perfPanelOpen_) {
+        if (draw::PointInRect(x, y, m.perfCloseBtn)) {
+            return {HitKind::PerfCloseBtn, 0};
+        }
+        if (!perfAuditing_) {
+            if (draw::PointInRect(x, y, m.perfRerunBtn)) {
+                return {HitKind::PerfRerunBtn, 0};
+            }
+            if (hasPerfReport_ &&
+                !perfReport_.recommendedActionId.empty() &&
+                perfReport_.recommendedActionId != "ok" &&
+                draw::PointInRect(x, y, m.perfActionBtn)) {
+                return {HitKind::PerfActionBtn, 0};
+            }
+        }
+    }
     if (busyActionLabel_.empty()) {
         for (int i = 0; i < 4; ++i) {
             if (draw::PointInRect(x, y, m.quickActionRects[static_cast<size_t>(i)])) {
@@ -964,6 +1040,9 @@ HomeView::HitResult HomeView::HitTest(float x, float y, const LayoutMetrics& m) 
     }
     if (draw::PointInRect(x, y, m.statusRestoreChip)) {
         return {HitKind::StatusRestoreChip, 0};
+    }
+    if (draw::PointInRect(x, y, m.statusShutdownChip)) {
+        return {HitKind::StatusShutdownChip, 0};
     }
     if (draw::PointInRect(x, y, m.openLegalBtn)) {
         return {HitKind::OpenLegalBtn, 0};
@@ -1152,8 +1231,142 @@ void HomeView::RenderL1Performance(const UiResources& ui, const LayoutMetrics& m
         Theme::TITLE_GENZ, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     draw::DrawTextEllipsis(
         ui, subNote, ui.fontSmall,
-        D2D1::RectF(c.left + padX + 108.0f, c.top + 47.0f, c.right - padX, c.top + 70.0f),
+        D2D1::RectF(c.left + padX + 108.0f, c.top + 47.0f, m.perfAuditBtn.left - 10.0f, c.top + 70.0f),
         Theme::TEXT_SECONDARY, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+    // "Chẩn đoán độ giật" pill button
+    {
+        const D2D1_RECT_F& ab = m.perfAuditBtn;
+        const bool hov = (hover_.kind == HitKind::PerfAuditBtn);
+        const bool prs = (pressed_.kind == HitKind::PerfAuditBtn);
+        const bool active = perfPanelOpen_ || perfAuditing_;
+        const D2D1_COLOR_F bg = prs
+            ? Theme::ACCENT_SOFT_BG
+            : (active ? Theme::HEADER_PILL_BG : (hov ? Theme::BTN_SEC_HOVER_BG : Theme::BTN_SEC_BG));
+        const D2D1_COLOR_F bd = (active || hov || prs) ? Theme::BORDER_ACTIVE : Theme::BTN_SEC_BORDER;
+        const D2D1_COLOR_F fg = perfAuditing_ ? Theme::TEXT_SECONDARY : Theme::BTN_SEC_TEXT;
+        draw::FillRoundRect(ui, ab, 12.0f, bg);
+        draw::DrawRoundRect(ui, ab, 12.0f, bd, 1.0f);
+        draw::DrawTextEllipsis(
+            ui,
+            perfAuditing_ ? L"Đang đo..." : L"Chẩn đoán độ giật",
+            ui.fontBadge,
+            D2D1::RectF(ab.left + 8.0f, ab.top, ab.right - 8.0f, ab.bottom),
+            fg,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    }
+
+    if (perfPanelOpen_) {
+        const D2D1_RECT_F& ov = m.perfOverlayRect;
+        draw::FillRoundRect(ui, ov, 11.0f, Theme::W54_REPORT_CARD_BG);
+        draw::DrawRoundRect(ui, ov, 11.0f, Theme::W54_REPORT_CARD_BORDER, 1.0f);
+
+        // Close "×" button
+        {
+            const bool chov = (hover_.kind == HitKind::PerfCloseBtn);
+            if (chov) {
+                draw::FillRoundRect(ui, m.perfCloseBtn, 6.0f, Theme::ROW_HOVER);
+            }
+            const float cx = (m.perfCloseBtn.left + m.perfCloseBtn.right) * 0.5f;
+            const float cy = (m.perfCloseBtn.top + m.perfCloseBtn.bottom) * 0.5f;
+            const D2D1_COLOR_F xCol = chov ? Theme::TEXT_PRIMARY : Theme::TEXT_SECONDARY;
+            draw::DrawLine(ui, cx - 4.0f, cy - 4.0f, cx + 4.0f, cy + 4.0f, xCol, 1.5f);
+            draw::DrawLine(ui, cx + 4.0f, cy - 4.0f, cx - 4.0f, cy + 4.0f, xCol, 1.5f);
+        }
+
+        const float oxL = ov.left + 12.0f;
+        const float oxR = ov.right - 12.0f;
+        IDWriteTextFormat* microFmt = fontMicro105_ ? fontMicro105_ : ui.fontBadge;
+
+        if (perfAuditing_) {
+            draw::DrawTextEllipsis(
+                ui, L"Đang chẩn đoán nguyên nhân giật lag...",
+                fontBtn12Semi_ ? fontBtn12Semi_ : ui.fontCardTitle,
+                D2D1::RectF(oxL, ov.top + 12.0f, m.perfCloseBtn.left - 8.0f, ov.top + 32.0f),
+                Theme::ACCENT_TEXT, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            draw::DrawTextEllipsis(
+                ui, L"Đang lấy mẫu DPC/Interrupt, RAM Commit, Page Reads, xung nhịp CPU, bộ nhớ GPU dùng chung và hàng đợi ổ đĩa (~2 giây).",
+                ui.fontSmall,
+                D2D1::RectF(oxL, ov.top + 36.0f, oxR, ov.bottom - 14.0f),
+                Theme::TEXT_SECONDARY, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true);
+        } else if (hasPerfReport_) {
+            const bool isOk = (perfReport_.recommendedActionId.empty() || perfReport_.recommendedActionId == "ok");
+            const D2D1_COLOR_F dotCol = isOk
+                ? Theme::STATUS_OK
+                : (perfReport_.thermalOrPowerThrottled ? Theme::SD33_DANGER_SOFT_TEXT : Theme::SD33_WARN_TEXT);
+
+            const float headCy = ov.top + 18.0f;
+            draw::FillCircle(ui, oxL + 4.0f, headCy, 4.0f, dotCol);
+            draw::DrawTextEllipsis(
+                ui, perfReport_.primaryCauseVi,
+                fontBtn12Semi_ ? fontBtn12Semi_ : ui.fontCardTitle,
+                D2D1::RectF(oxL + 14.0f, ov.top + 8.0f, m.perfCloseBtn.left - 8.0f, ov.top + 28.0f),
+                Theme::TITLE_GENZ, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+            // Evidence metrics strip
+            wchar_t metricBuf[160]{};
+            std::swprintf(metricBuf, 160,
+                L"DPC %.1f%%  •  RAM Commit %.0f%%  •  Disk Q %.2f  •  CPU %u MHz",
+                perfReport_.dpcTimePct,
+                perfReport_.committedPct,
+                perfReport_.diskQueueLength,
+                static_cast<unsigned int>(perfReport_.cpuCurrentMHz));
+            draw::DrawTextEllipsis(
+                ui, metricBuf, microFmt,
+                D2D1::RectF(oxL, ov.top + 29.0f, oxR, ov.top + 45.0f),
+                Theme::ACCENT_TEXT, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+            // Plain-Vietnamese detail
+            draw::DrawTextEllipsis(
+                ui, perfReport_.detailVi, ui.fontSmall,
+                D2D1::RectF(oxL, ov.top + 46.0f, oxR, m.perfActionBtn.top - 6.0f),
+                Theme::TEXT_SECONDARY, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true);
+
+            // 1-click recommended action or OK badge
+            if (!isOk) {
+                const bool aHov = (hover_.kind == HitKind::PerfActionBtn);
+                const bool aPrs = (pressed_.kind == HitKind::PerfActionBtn);
+                DrawTactileIceBtn(ui, brIceBtn_, brIceBtnHover_, m.perfActionBtn, 8.0f, aHov, aPrs, false);
+                const std::wstring actLabel = perfReport_.recommendedActionLabelVi.empty()
+                    ? L"Khắc phục ngay"
+                    : perfReport_.recommendedActionLabelVi;
+                draw::DrawTextEllipsis(
+                    ui, actLabel, fontBtn12Semi_ ? fontBtn12Semi_ : ui.fontBadge,
+                    D2D1::RectF(m.perfActionBtn.left + 8.0f, m.perfActionBtn.top, m.perfActionBtn.right - 8.0f, m.perfActionBtn.bottom),
+                    (aHov || aPrs) ? Theme::TURBO_PURGE_ICE_HOVER_TEXT : Theme::TURBO_PURGE_ICE_TEXT,
+                    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            } else {
+                draw::DrawPastelBadge(
+                    ui,
+                    D2D1::RectF(m.perfActionBtn.left, m.perfActionBtn.top + 1.0f, m.perfActionBtn.left + 122.0f, m.perfActionBtn.bottom - 1.0f),
+                    L"Hệ thống ổn định",
+                    Theme::STATUS_OK_BG, Theme::BTN_OK_BORDER, Theme::STATUS_OK, 8.0f);
+            }
+
+            // Re-run audit button
+            draw::DrawSecondaryButton(
+                ui, m.perfRerunBtn, L"Đo lại",
+                hover_.kind == HitKind::PerfRerunBtn,
+                pressed_.kind == HitKind::PerfRerunBtn, 8.0f);
+        } else {
+            draw::DrawTextEllipsis(
+                ui, L"Chưa có kết quả chẩn đoán",
+                fontBtn12Semi_ ? fontBtn12Semi_ : ui.fontCardTitle,
+                D2D1::RectF(oxL, ov.top + 12.0f, m.perfCloseBtn.left - 8.0f, ov.top + 32.0f),
+                Theme::TITLE_GENZ, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            draw::DrawTextEllipsis(
+                ui, L"Nhấn \"Đo lại\" để quét DPC, RAM Commit, CPU Clock, GPU Shared và hàng đợi ổ đĩa.",
+                ui.fontSmall,
+                D2D1::RectF(oxL, ov.top + 36.0f, oxR, m.perfRerunBtn.top - 8.0f),
+                Theme::TEXT_SECONDARY, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true);
+            draw::DrawSecondaryButton(
+                ui, m.perfRerunBtn, L"Đo lại",
+                hover_.kind == HitKind::PerfRerunBtn,
+                pressed_.kind == HitKind::PerfRerunBtn, 8.0f);
+        }
+        return;
+    }
 
     // 60-Second Spline Area Chart
     const D2D1_RECT_F& pr = m.chartPlotRect;
@@ -1528,24 +1741,40 @@ void HomeView::RenderR2OsStatus(const UiResources& ui, const LayoutMetrics& m) c
         D2D1::RectF(buildPill.left + 6.0f, buildPill.top, buildPill.right - 6.0f, buildPill.bottom),
         Theme::PILL_HW_TEXT, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
-    // 2 Clickable Status Chips
+    // 3 Clickable Status Chips (Tối ưu | Khôi phục | Hẹn giờ)
     IDWriteTextFormat* microFmt = fontMicro105_ ? fontMicro105_ : ui.fontBadge;
     IDWriteTextFormat* valFmt = fontBtn12Semi_ ? fontBtn12Semi_ : ui.fontCardTitle;
-    auto drawChip = [&](const D2D1_RECT_F& r, bool hov, std::wstring_view lbl, std::wstring_view val, const D2D1_COLOR_F& valCol) {
-        draw::FillRoundRect(ui, r, 10.0f, hov ? Theme::TURBO_FEAT_HOVER_BG : Theme::TURBO_TELEM_BG);
-        draw::DrawRoundRect(ui, r, 10.0f, hov ? Theme::TURBO_CARD20_HOVER_BORDER : Theme::TURBO_FEAT_BORDER, 1.0f);
+    auto drawChip = [&](const D2D1_RECT_F& r, bool hov, bool activeTint, std::wstring_view lbl, std::wstring_view val, const D2D1_COLOR_F& valCol) {
+        const D2D1_COLOR_F bg = activeTint
+            ? Theme::CARD_ON_TOP
+            : (hov ? Theme::TURBO_FEAT_HOVER_BG : Theme::TURBO_TELEM_BG);
+        const D2D1_COLOR_F bd = activeTint
+            ? Theme::CARD_ON_BORDER
+            : (hov ? Theme::TURBO_CARD20_HOVER_BORDER : Theme::TURBO_FEAT_BORDER);
+        draw::FillRoundRect(ui, r, 10.0f, bg);
+        draw::DrawRoundRect(ui, r, 10.0f, bd, 1.0f);
         const float cCy = (r.top + r.bottom) * 0.5f;
-        draw::DrawTextClipped(ui, lbl, microFmt, D2D1::RectF(r.left + 11.0f, cCy - 16.0f, r.right - 10.0f, cCy - 1.0f),
+        const float padL = 9.0f;
+        const float padR = 8.0f;
+        if (activeTint) {
+            draw::FillCircle(ui, r.right - 10.0f, cCy - 8.5f, 3.0f, Theme::SD33_ACTIVE_BAR);
+        }
+        draw::DrawTextEllipsis(ui, lbl, microFmt, D2D1::RectF(r.left + padL, cCy - 16.0f, r.right - (activeTint ? 16.0f : padR), cCy - 1.0f),
             Theme::TURBO_TELEM_LABEL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        draw::DrawTextClipped(ui, val, valFmt, D2D1::RectF(r.left + 11.0f, cCy - 1.0f, r.right - 10.0f, cCy + 16.0f),
+        draw::DrawTextEllipsis(ui, val, valFmt, D2D1::RectF(r.left + padL, cCy - 1.0f, r.right - padR, cCy + 16.0f),
             valCol, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     };
 
-    const std::wstring tweaksVal = std::to_wstring(enabledTweaks_) + L" / " + std::to_wstring(totalTweaks_) + L" mục";
+    const std::wstring tweaksVal = std::to_wstring(enabledTweaks_) + L"/" + std::to_wstring(totalTweaks_) + L" mục";
     const std::wstring restoreVal = std::to_wstring(restorePointCount_) + L" điểm";
-    drawChip(m.statusTweaksChip, hover_.kind == HitKind::StatusTweaksChip, L"Tối ưu đã bật", tweaksVal, Theme::ACCENT_TEXT);
-    drawChip(m.statusRestoreChip, hover_.kind == HitKind::StatusRestoreChip, L"Điểm khôi phục", restoreVal,
+    const std::wstring shutdownVal = shutdownShortLabel_.empty()
+        ? (shutdownActive_ ? L"Đang hẹn" : L"Chưa hẹn")
+        : shutdownShortLabel_;
+    drawChip(m.statusTweaksChip, hover_.kind == HitKind::StatusTweaksChip, false, L"Tối ưu", tweaksVal, Theme::ACCENT_TEXT);
+    drawChip(m.statusRestoreChip, hover_.kind == HitKind::StatusRestoreChip, false, L"Khôi phục", restoreVal,
         restorePointCount_ > 0 ? Theme::RISK_SAFE_TEXT : Theme::TITLE_GENZ);
+    drawChip(m.statusShutdownChip, hover_.kind == HitKind::StatusShutdownChip, shutdownActive_, L"Hẹn giờ", shutdownVal,
+        shutdownActive_ ? Theme::ACCENT_TEXT : Theme::TEXT_SECONDARY);
 }
 
 void HomeView::RenderR3Updates(const UiResources& ui, const LayoutMetrics& m) const {
@@ -1701,6 +1930,28 @@ bool HomeView::OnMouseUp(float x, float y, const D2D1_RECT_F& bounds) {
             liveEnabled_ = !liveEnabled_;
             if (cbs_.onToggleLive) cbs_.onToggleLive(liveEnabled_);
             break;
+        case HitKind::PerfAuditBtn:
+            if (!perfAuditing_) {
+                perfPanelOpen_ = true;
+                if (cbs_.onRunPerfAudit) cbs_.onRunPerfAudit();
+            }
+            break;
+        case HitKind::PerfRerunBtn:
+            if (!perfAuditing_ && cbs_.onRunPerfAudit) {
+                cbs_.onRunPerfAudit();
+            }
+            break;
+        case HitKind::PerfActionBtn:
+            if (!perfAuditing_ && hasPerfReport_ &&
+                !perfReport_.recommendedActionId.empty() &&
+                perfReport_.recommendedActionId != "ok" &&
+                cbs_.onPerfRecommendedAction) {
+                cbs_.onPerfRecommendedAction(perfReport_.recommendedActionId);
+            }
+            break;
+        case HitKind::PerfCloseBtn:
+            perfPanelOpen_ = false;
+            break;
         case HitKind::QuickAction:
             if (busyActionLabel_.empty()) {
                 if (wasPressed.index == 0 && cbs_.onCleanJunk) cbs_.onCleanJunk();
@@ -1735,6 +1986,9 @@ bool HomeView::OnMouseUp(float x, float y, const D2D1_RECT_F& bounds) {
             break;
         case HitKind::StatusRestoreChip:
             if (cbs_.onOpenSettings) cbs_.onOpenSettings();
+            break;
+        case HitKind::StatusShutdownChip:
+            if (cbs_.onOpenShutdown) cbs_.onOpenShutdown();
             break;
         case HitKind::CheckUpdatesBtn:
             if (cbs_.onCheckUpdates) cbs_.onCheckUpdates();

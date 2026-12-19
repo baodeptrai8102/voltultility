@@ -1683,7 +1683,9 @@ bool BackupManager::SaveAppSettingsAtomic(const AppSettingsRecord& s) const {
 
 bool BackupManager::ApplyStartWithWindowsRegistry(bool enable, bool startMinimized) const {
     static constexpr const wchar_t* kRunSubKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-    static constexpr const wchar_t* kValueName = L"VOLT";
+    static constexpr const wchar_t* kValueName = L"SoraUtility";
+    static constexpr const wchar_t* kLegacyValueName1 = L"VOLT";
+    static constexpr const wchar_t* kLegacyValueName2 = L"VOLT_Optimizer";
 
     ScopedRegKey hKey;
     const LSTATUS openSt = RegCreateKeyExW(
@@ -1752,10 +1754,16 @@ bool BackupManager::ApplyStartWithWindowsRegistry(bool enable, bool startMinimiz
                         ok = (verifyBuf == cmdValue);
                     }
                 }
+                if (ok) {
+                    (void)RegDeleteValueW(hKey.Get(), kLegacyValueName1);
+                    (void)RegDeleteValueW(hKey.Get(), kLegacyValueName2);
+                }
             }
         }
     } else {
         const LSTATUS delSt = RegDeleteValueW(hKey.Get(), kValueName);
+        (void)RegDeleteValueW(hKey.Get(), kLegacyValueName1);
+        (void)RegDeleteValueW(hKey.Get(), kLegacyValueName2);
         ok = (delSt == ERROR_SUCCESS || delSt == ERROR_FILE_NOT_FOUND);
     }
 

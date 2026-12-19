@@ -4,12 +4,12 @@
 
 namespace volt {
 
-inline constexpr wchar_t kAppBrandName[]       = L"VOLT Engine";
-inline constexpr wchar_t kAppBrandShort[]      = L"VOLT";
-inline constexpr wchar_t kAppBrandAccentWord[] = L"Engine";
-inline constexpr wchar_t kAppVersion[]         = L"v3.2";
-inline constexpr wchar_t kAppFullTitle[]        = L"VOLT Engine v3.2";
-inline constexpr wchar_t kAppCleanerTitle[]     = L"VOLT CLEAN";
+inline constexpr wchar_t kAppBrandName[]       = L"Sora Utility";
+inline constexpr wchar_t kAppBrandShort[]      = L"Sora";
+inline constexpr wchar_t kAppBrandAccentWord[] = L"Utility";
+inline constexpr wchar_t kAppVersion[]         = L"v3.3";
+inline constexpr wchar_t kAppFullTitle[]       = L"Sora Utility v3.3";
+inline constexpr wchar_t kAppCleanerTitle[]    = L"SORA CLEAN";
 
 inline constexpr wchar_t kSingleInstanceMutex[] = L"Local\\VOLT_Engine_v3_SingleInstance_Mutex";
 inline constexpr wchar_t kMainWindowClass[]     = L"VOLT_Engine_v3_MainWindowClass";

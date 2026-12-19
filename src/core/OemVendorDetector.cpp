@@ -812,7 +812,7 @@ bool MatchesVendorTaskPath(OemVendor vendor, std::wstring_view taskPath) noexcep
 // ============================================================================
 
 bool IsExcludedUserAppProcess(std::wstring_view exeName) noexcept {
-    static constexpr std::array<std::wstring_view, 36> kUserApps = {
+    static constexpr std::array<std::wstring_view, 37> kUserApps = {
         L"chrome.exe",
         L"msedge.exe",
         L"msedgewebview2.exe",
@@ -831,6 +831,7 @@ bool IsExcludedUserAppProcess(std::wstring_view exeName) noexcept {
         L"cmd.exe",
         L"powershell.exe",
         L"pwsh.exe",
+        L"SoraUtility.exe",
         L"VOLT.exe",
         L"steam.exe",
         L"steamwebhelper.exe",

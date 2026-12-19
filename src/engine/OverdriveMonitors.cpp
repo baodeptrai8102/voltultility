@@ -140,6 +140,7 @@ bool IsSystemOrShellExcludedExe(std::wstring_view exeName) noexcept {
     if (IsProtectedProcess(lo)) return true;
 
     static constexpr const wchar_t* kExtraExcluded[] = {
+        L"sorautility.exe",
         L"volt.exe",
         L"explorer.exe",
         L"dwm.exe",

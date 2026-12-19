@@ -1948,7 +1948,7 @@ void ToolBootstrapEngine::StartWorkerAsync(
         };
 
         publishProgress(
-            L"Đang kiểm tra công cụ hệ thống VOLT Engine...",
+            L"Đang kiểm tra công cụ hệ thống Sora Utility...",
             L"",
             0.0f,
             0ULL,

@@ -34,12 +34,12 @@ const std::array<LegalSectionDef, 6>& GetTermsSections() {
         {
             L"03",
             L"Cơ chế khóa bảo vệ Wi-Fi & Driver tự động theo phần cứng",
-            L"VOLT Engine tự động nhận diện thiết bị là Laptop hay PC Desktop (qua ACPI, SMBIOS và trạng thái card mạng thực). Trên Laptop hoặc máy chỉ dùng Wi-Fi, các tinh chỉnh can thiệp sâu vào driver card mạng, NIC MSI Mode và nguồn điện Wi-Fi sẽ tự động bị khóa an toàn để chống mất mạng. Các dịch vụ lõi (WlanSvc, RmSvc, NlaSvc, Dhcp, Dnscache, Ndu, VSS, swprv) luôn được bảo vệ tuyệt đối; mọi thay đổi DNS đều được kiểm chứng sống trong 2 giây và tự hoàn tác về DHCP nếu nhà mạng chặn."
+            L"Sora Utility tự động nhận diện thiết bị là Laptop hay PC Desktop (qua ACPI, SMBIOS và trạng thái card mạng thực). Trên Laptop hoặc máy chỉ dùng Wi-Fi, các tinh chỉnh can thiệp sâu vào driver card mạng, NIC MSI Mode và nguồn điện Wi-Fi sẽ tự động bị khóa an toàn để chống mất mạng. Các dịch vụ lõi (WlanSvc, RmSvc, NlaSvc, Dhcp, Dnscache, Ndu, VSS, swprv) luôn được bảo vệ tuyệt đối; mọi thay đổi DNS đều được kiểm chứng sống trong 2 giây và tự hoàn tác về DHCP nếu nhà mạng chặn."
         },
         {
             L"04",
             L"Minh bạch việc tự tải & thực thi công cụ trong thư mục tools/",
-            L"Để cung cấp đầy đủ tính năng nâng cao mà vẫn giữ lõi ứng dụng gọn nhẹ, VOLT Engine quản lý danh mục công cụ chính chủ trong tệp config/tools_manifest.json gồm: adb.exe (Google Android Platform-Tools), RAMMap64.exe, sync64.exe và autorunsc64.exe (Microsoft Sysinternals). Ứng dụng chỉ kiểm tra chữ ký đầu tệp thực thi PE (MZ), hàm băm SHA-256 (nếu khai báo), lưu tập trung trong thư mục tools/ và chỉ chạy ẩn hoàn toàn khi bạn sử dụng tính năng tương ứng."
+            L"Để cung cấp đầy đủ tính năng nâng cao mà vẫn giữ lõi ứng dụng gọn nhẹ, Sora Utility quản lý danh mục công cụ chính chủ trong tệp config/tools_manifest.json gồm: adb.exe (Google Android Platform-Tools), RAMMap64.exe, sync64.exe và autorunsc64.exe (Microsoft Sysinternals). Ứng dụng chỉ kiểm tra chữ ký đầu tệp thực thi PE (MZ), hàm băm SHA-256 (nếu khai báo), lưu tập trung trong thư mục tools/ và chỉ chạy ẩn hoàn toàn khi bạn sử dụng tính năng tương ứng."
         },
         {
             L"05",
@@ -49,7 +49,7 @@ const std::array<LegalSectionDef, 6>& GetTermsSections() {
         {
             L"06",
             L"Bản quyền phần mềm & hỗ trợ cộng đồng Discord",
-            std::wstring(kAppFullTitle) + L" được phát hành miễn phí cho mục đích tối ưu máy tính cá nhân. Người dùng không được phép đóng gói lại, can thiệp mã nhị phân hoặc phân phối dưới tên thương hiệu sai lệch. Nếu gặp lỗi hệ thống, cần tư vấn cấu hình hoặc báo cáo sự cố, hãy tham gia máy chủ Discord chính thức của cộng đồng VOLT Engine để được hỗ trợ nhanh chóng."
+            std::wstring(kAppFullTitle) + L" được phát hành miễn phí cho mục đích tối ưu máy tính cá nhân. Người dùng không được phép đóng gói lại, can thiệp mã nhị phân hoặc phân phối dưới tên thương hiệu sai lệch. Nếu gặp lỗi hệ thống, cần tư vấn cấu hình hoặc báo cáo sự cố, hãy tham gia máy chủ Discord chính thức của cộng đồng Sora Utility để được hỗ trợ nhanh chóng."
         }
     }};
     return kSections;
@@ -65,7 +65,7 @@ const std::array<LegalSectionDef, 5>& GetPrivacySections() {
         {
             L"02",
             L"Không thu thập tệp cá nhân, lịch sử trình duyệt hay telemetry ẩn",
-            L"VOLT Engine cam kết không đọc, không thu thập và không gửi ra ngoài bất kỳ tài liệu cá nhân, hình ảnh, lịch sử duyệt web, mật khẩu, nội dung clipboard hay dữ liệu theo dõi hành vi ngầm nào. Mọi quá trình quét rác hoặc tối ưu bộ nhớ chỉ xử lý siêu dữ liệu tạm của hệ điều hành ngay tại máy."
+            L"Sora Utility cam kết không đọc, không thu thập và không gửi ra ngoài bất kỳ tài liệu cá nhân, hình ảnh, lịch sử duyệt web, mật khẩu, nội dung clipboard hay dữ liệu theo dõi hành vi ngầm nào. Mọi quá trình quét rác hoặc tối ưu bộ nhớ chỉ xử lý siêu dữ liệu tạm của hệ điều hành ngay tại máy."
         },
         {
             L"03",

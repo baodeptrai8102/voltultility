@@ -1000,7 +1000,27 @@ void StartupSubView::DrawStartupRow(
     size_t filteredPos,
     const CachedRow& row,
     const StartupItemEntry& item) const {
-    const RowButtonRects r = ComputeRowRects(lm, filteredPos);
+    RowButtonRects r = ComputeRowRects(lm, filteredPos);
+    const float dy = scroll_.CurrentY() - scroll_.SnappedY(ui.dpiScale);
+    if (std::fabs(dy) > 0.0001f) {
+        auto shiftY = [dy](D2D1_RECT_F& rect) noexcept {
+            rect.top += dy;
+            rect.bottom += dy;
+        };
+        shiftY(r.cardRect);
+        shiftY(r.iconBoxRect);
+        shiftY(r.toggleRect);
+        shiftY(r.openLocRect);
+        shiftY(r.deleteRect);
+    }
+    const D2D1_DRAW_TEXT_OPTIONS textOpts = ui.isScrolling
+        ? D2D1_DRAW_TEXT_OPTIONS_CLIP
+        : (D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_NO_SNAP);
+    auto snapPt = [&](float x, float y) noexcept -> D2D1_POINT_2F {
+        return ui.isScrolling
+            ? D2D1::Point2F(draw::SnapDip(ui, x), draw::SnapDip(ui, y))
+            : D2D1::Point2F(x, y);
+    };
     const bool rowHovered = (!deleteModalOpen_ && hoveredFilteredRow_ == static_cast<int>(filteredPos));
     const float toggleT = GetToggleProgress(item);
 
@@ -1053,10 +1073,10 @@ void StartupSubView::DrawStartupRow(
         if (row.nameLayout) {
             ui.brush->SetColor(draw::ApplyContentAlpha(ui, item.enabled ? Theme::TEXT_PRIMARY : Theme::TEXT_SECONDARY));
             ui.rt->DrawTextLayout(
-                D2D1::Point2F(textLeft, topRowTop),
+                snapPt(textLeft, topRowTop),
                 row.nameLayout,
                 ui.brush,
-                D2D1_DRAW_TEXT_OPTIONS_CLIP
+                textOpts
             );
         }
 
@@ -1076,7 +1096,7 @@ void StartupSubView::DrawStartupRow(
             }
             if (srcLayout) {
                 ui.brush->SetColor(draw::ApplyContentAlpha(ui, Theme::BADGE_SYS_TEXT));
-                ui.rt->DrawTextLayout(D2D1::Point2F(srcRect.left, srcRect.top), srcLayout, ui.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                ui.rt->DrawTextLayout(snapPt(srcRect.left, srcRect.top), srcLayout, ui.brush, textOpts);
             }
             px = srcRect.right + 6.0f;
 
@@ -1131,7 +1151,7 @@ void StartupSubView::DrawStartupRow(
                 );
                 if (shieldTextLayout_) {
                     ui.brush->SetColor(draw::ApplyContentAlpha(ui, Theme::HEADER_PILL_TEXT));
-                    ui.rt->DrawTextLayout(D2D1::Point2F(shRect.left + 18.0f, shRect.top), shieldTextLayout_, ui.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    ui.rt->DrawTextLayout(snapPt(shRect.left + 18.0f, shRect.top), shieldTextLayout_, ui.brush, textOpts);
                 }
             }
         }
@@ -1139,10 +1159,10 @@ void StartupSubView::DrawStartupRow(
         if (row.pathLayout) {
             ui.brush->SetColor(draw::ApplyContentAlpha(ui, Theme::TEXT_SECONDARY));
             ui.rt->DrawTextLayout(
-                D2D1::Point2F(textLeft, r.cardRect.top + 33.0f),
+                snapPt(textLeft, r.cardRect.top + 33.0f),
                 row.pathLayout,
                 ui.brush,
-                D2D1_DRAW_TEXT_OPTIONS_CLIP
+                textOpts
             );
         }
     }
@@ -1307,78 +1327,86 @@ void StartupSubView::Render(const UiResources& ui, const D2D1_RECT_F& contentBou
 
     DrawHeader(ui, lm);
 
-    // Scrollable card list clipped cleanly above BottomDock (ALIASED clip, ZERO PushLayer!)
+    // Scrollable card list clipped cleanly above BottomDock (ALIASED clip + ScopedScrollTextMode, ZERO PushLayer!)
+    const float scrollY = scroll_.SnappedY(ui.dpiScale);
     ui.rt->PushAxisAlignedClip(lm.viewportRect, D2D1_ANTIALIAS_MODE_ALIASED);
+    {
+        draw::ScopedScrollTextMode scrollMode(ui, scroll_.IsAnimating());
+        const UiResources scrollUi = scrollMode.MakeUi(ui);
 
-    if (busy_ && items_.empty()) {
-        const D2D1_RECT_F card = D2D1::RectF(
-            lm.cardLeft,
-            lm.viewportRect.top + 8.0f,
-            lm.cardRight,
-            lm.viewportRect.top + 96.0f
-        );
-        draw::FillCardSurface(ui, card, 12.0f);
-        draw::DrawTextClipped(
-            ui,
-            L"Đang quét các nguồn ứng dụng khởi động Windows...",
-            ui.fontBody,
-            card,
-            Theme::TEXT_SECONDARY,
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-        );
-    } else if (filteredRows_.empty()) {
-        const D2D1_RECT_F card = D2D1::RectF(
-            lm.cardLeft,
-            lm.viewportRect.top + 8.0f,
-            lm.cardRight,
-            lm.viewportRect.top + 96.0f
-        );
-        draw::FillCardSurface(ui, card, 12.0f);
-        draw::DrawTextClipped(
-            ui,
-            searchQuery_.empty()
-                ? L"Không phát hiện ứng dụng khởi động nào trên máy."
-                : L"Không tìm thấy mục khởi động phù hợp với từ khóa.",
-            ui.fontBody,
-            card,
-            Theme::TEXT_SECONDARY,
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-        );
-    } else {
-        // Strict viewport culling: only render visible rows (ZERO allocations per frame!)
-        const float viewH = (std::max)(1.0f, lm.viewportRect.bottom - lm.viewportRect.top);
-        const float pitch = kRowHeight + kRowGap;
-        const float scrollY = scroll_.CurrentY();
-        const int firstVis = (std::max)(0, static_cast<int>(std::floor((scrollY - kListTopPad) / pitch)));
-        const int lastVis = (std::min)(
-            static_cast<int>(filteredRows_.size()) - 1,
-            static_cast<int>(std::ceil((scrollY + viewH - kListTopPad) / pitch))
-        );
-
-        for (int pos = firstVis; pos <= lastVis; ++pos) {
-            const CachedRow& row = filteredRows_[static_cast<size_t>(pos)];
-            const StartupItemEntry& item = items_[row.itemIndex];
-            DrawStartupRow(ui, lm, static_cast<size_t>(pos), row, item);
-        }
-
-        // Slim scrollbar (5px idle -> 7px hover/drag)
-        if (lm.hasScrollbar) {
-            const bool sbActive = draggingScrollbar_ || (hoverKind_ == HoverKind::ScrollThumb);
-            const float halfW = sbActive ? 3.5f : 2.5f;
-            const float cx = lm.viewportRect.right - 5.5f;
-            const D2D1_RECT_F thumb = D2D1::RectF(
-                cx - halfW,
-                lm.scrollThumbRect.top,
-                cx + halfW,
-                lm.scrollThumbRect.bottom
+        if (busy_ && items_.empty()) {
+            const D2D1_RECT_F card = D2D1::RectF(
+                lm.cardLeft,
+                lm.viewportRect.top + 8.0f,
+                lm.cardRight,
+                lm.viewportRect.top + 96.0f
             );
-            const D2D1_COLOR_F thumbCol = draggingScrollbar_
-                ? Theme::SCROLL_THUMB_DRAG
-                : (sbActive ? Theme::SCROLL_THUMB_HOVER : Theme::SCROLL_THUMB);
-            draw::FillRoundRect(ui, thumb, halfW, thumbCol);
+            draw::FillCardSurface(scrollUi, card, 12.0f);
+            draw::DrawTextEllipsis(
+                scrollUi,
+                L"Đang quét các nguồn ứng dụng khởi động Windows...",
+                scrollUi.fontBody,
+                D2D1::RectF(card.left + 16.0f, card.top, card.right - 16.0f, card.bottom),
+                Theme::TEXT_SECONDARY,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+            );
+        } else if (filteredRows_.empty()) {
+            const D2D1_RECT_F card = D2D1::RectF(
+                lm.cardLeft,
+                lm.viewportRect.top + 8.0f,
+                lm.cardRight,
+                lm.viewportRect.top + 96.0f
+            );
+            draw::FillCardSurface(scrollUi, card, 12.0f);
+            draw::DrawTextEllipsis(
+                scrollUi,
+                searchQuery_.empty()
+                    ? L"Không phát hiện ứng dụng khởi động nào trên máy."
+                    : L"Không tìm thấy mục khởi động phù hợp với từ khóa.",
+                scrollUi.fontBody,
+                D2D1::RectF(card.left + 16.0f, card.top, card.right - 16.0f, card.bottom),
+                Theme::TEXT_SECONDARY,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+            );
+        } else {
+            // Strict viewport culling: only render visible rows (ZERO allocations per frame!)
+            const float viewH = (std::max)(1.0f, lm.viewportRect.bottom - lm.viewportRect.top);
+            const float pitch = kRowHeight + kRowGap;
+            const int firstVis = (std::max)(0, static_cast<int>(std::floor((scrollY - kListTopPad) / pitch)));
+            const int lastVis = (std::min)(
+                static_cast<int>(filteredRows_.size()) - 1,
+                static_cast<int>(std::ceil((scrollY + viewH - kListTopPad) / pitch))
+            );
+
+            for (int pos = firstVis; pos <= lastVis; ++pos) {
+                const CachedRow& row = filteredRows_[static_cast<size_t>(pos)];
+                const StartupItemEntry& item = items_[row.itemIndex];
+                DrawStartupRow(scrollUi, lm, static_cast<size_t>(pos), row, item);
+            }
         }
+    }
+
+    // Slim scrollbar (5px idle -> 7px hover/drag, aligned to snapped scroll offset)
+    if (!filteredRows_.empty() && lm.hasScrollbar) {
+        const float trackH = (std::max)(1.0f, lm.scrollTrackRect.bottom - lm.scrollTrackRect.top);
+        const float thumbH = (std::max)(24.0f, lm.scrollThumbRect.bottom - lm.scrollThumbRect.top);
+        const float ratio = (lm.maxScroll > 0.5f) ? (std::clamp)(scrollY / lm.maxScroll, 0.0f, 1.0f) : 0.0f;
+        const float thumbTop = lm.scrollTrackRect.top + (trackH - thumbH) * ratio;
+        const bool sbActive = draggingScrollbar_ || (hoverKind_ == HoverKind::ScrollThumb);
+        const float halfW = sbActive ? 3.5f : 2.5f;
+        const float cx = lm.viewportRect.right - 5.5f;
+        const D2D1_RECT_F thumb = D2D1::RectF(
+            cx - halfW,
+            thumbTop,
+            cx + halfW,
+            thumbTop + thumbH
+        );
+        const D2D1_COLOR_F thumbCol = draggingScrollbar_
+            ? Theme::SCROLL_THUMB_DRAG
+            : (sbActive ? Theme::SCROLL_THUMB_HOVER : Theme::SCROLL_THUMB);
+        draw::FillRoundRect(ui, thumb, halfW, thumbCol);
     }
 
     ui.rt->PopAxisAlignedClip();
@@ -1630,11 +1658,18 @@ bool StartupSubView::OnMouseWheel(float delta, const D2D1_RECT_F& contentBounds)
     const LayoutMetrics lm = ComputeLayout(contentBounds);
     scroll_.SetMaxScroll(lm.maxScroll);
     if (!lm.hasScrollbar) {
+        if (scroll_.CurrentY() > 0.0f || scroll_.IsAnimating()) {
+            scroll_.ResetToTop();
+            return true;
+        }
         return false;
     }
-    const float notches = (std::fabs(delta) > 20.0f) ? (delta / 120.0f) : delta;
-    scroll_.OnWheelNotches(notches);
-    return true;
+    const float prevTarget = scroll_.TargetY();
+    const float prevCur = scroll_.CurrentY();
+    scroll_.OnWheelDelta(delta);
+    return scroll_.IsAnimating() ||
+           (std::fabs(scroll_.TargetY() - prevTarget) >= 0.05f) ||
+           (std::fabs(scroll_.CurrentY() - prevCur) >= 0.05f);
 }
 
 void StartupSubView::PasteFromClipboard() {

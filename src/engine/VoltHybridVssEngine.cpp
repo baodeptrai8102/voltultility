@@ -3639,12 +3639,12 @@ HybridOpResult VoltHybridVssEngine::EnsureFactoryBaselineSync(HybridProgressCall
                 ok.createdKind = pt.protection;
                 ok.snapshotId = pt.id;
                 ok.winVssSeqNum = pt.winVssSeqNum;
-                ok.message = L"Mốc Gốc Ban Đầu (VOLT Baseline) đã sẵn sàng.";
+                ok.message = L"Mốc Gốc Ban Đầu (Sora Baseline) đã sẵn sàng.";
                 return ok;
             }
         }
     }
-    return CreateBackupSync(L"Mốc Gốc Ban Đầu (VOLT Baseline)", true, std::move(onProgress));
+    return CreateBackupSync(L"Mốc Gốc Ban Đầu (Sora Baseline)", true, std::move(onProgress));
 }
 
 HybridOpResult VoltHybridVssEngine::CreateBackupSync(const std::wstring& customName,
@@ -3668,7 +3668,7 @@ HybridOpResult VoltHybridVssEngine::CreateBackupSync(const std::wstring& customN
     std::filesystem::create_directories(std::filesystem::path(tmpDir), ec);
     if (ec) {
         res.success = false;
-        res.message = L"Không thể khởi tạo kho sao lưu VOLT Vault.";
+        res.message = L"Không thể khởi tạo kho sao lưu Sora Vault.";
         res.detail = Utf8ToWide(ec.message());
         return res;
     }
@@ -3724,7 +3724,7 @@ HybridOpResult VoltHybridVssEngine::CreateBackupSync(const std::wstring& customN
     }
     if (IsCancelRequested()) return abortTmp(L"Đã hủy tạo bản sao lưu.");
 
-    EmitProgress(onProgress, 72, 8, 8, L"8/8 Đang sao lưu NTFS, Hibernation & trạng thái VOLT...");
+    EmitProgress(onProgress, 72, 8, 8, L"8/8 Đang sao lưu NTFS, Hibernation & trạng thái Sora...");
     if (!CaptureSubsystem8KernelMisc(tmpDir + L"\\08_kernel_misc.json")) {
         return abortTmp(L"Lỗi sao lưu nhân hệ thống (08_kernel_misc.json).");
     }
@@ -3753,7 +3753,7 @@ HybridOpResult VoltHybridVssEngine::CreateBackupSync(const std::wstring& customN
     if (!::MoveFileExW(tmpDir.c_str(), finalDir.c_str(), MOVEFILE_WRITE_THROUGH)) {
         const DWORD err = ::GetLastError();
         BackupManager::Instance().LogError("VoltHybridVss", "MoveFileExW(commit)", err, snapId);
-        return abortTmp(L"Không thể hoàn tất lưu bản sao lưu vào VOLT Vault.");
+        return abortTmp(L"Không thể hoàn tất lưu bản sao lưu vào Sora Vault.");
     }
 
     // Protect committed snapshot files as read-only to prevent external/in-place mutation
@@ -3790,8 +3790,8 @@ HybridOpResult VoltHybridVssEngine::CreateBackupSync(const std::wstring& customN
     res.message = !postVerifyOk
                       ? L"Cảnh báo: xác minh sau khi tạo bản sao lưu chưa đạt toàn vẹn."
                       : (vssOk
-                             ? L"Đã tạo điểm khôi phục kép VOLT + VSS thành công (SHA-256 hợp lệ)!"
-                             : L"Đã tạo bản sao lưu VOLT App đầy đủ 8 phân hệ (SHA-256 hợp lệ)!");
+                             ? L"Đã tạo điểm khôi phục kép Sora + VSS thành công (SHA-256 hợp lệ)!"
+                             : L"Đã tạo bản sao lưu Sora App đầy đủ 8 phân hệ (SHA-256 hợp lệ)!");
 
     BackupManager::Instance().RecordChange(
         "hybrid_vss_create",
@@ -3933,7 +3933,7 @@ HybridOpResult VoltHybridVssEngine::DeleteSelectedBackupsSync(const std::vector<
             res.message += L" (Đã giữ lại Mốc gốc bảo vệ)";
         }
     } else if (skippedBaseline > 0) {
-        res.message = L"Không thể xóa Mốc Gốc Ban Đầu (VOLT Baseline) vì đây là mốc bảo vệ bất biến.";
+        res.message = L"Không thể xóa Mốc Gốc Ban Đầu (Sora Baseline) vì đây là mốc bảo vệ bất biến.";
     } else {
         res.message = L"Không thể xóa điểm khôi phục đã chọn.";
     }
@@ -4050,7 +4050,7 @@ HybridOpResult VoltHybridVssEngine::RestoreBackupSync(const HybridRestorePoint& 
             res.detail = bannerDetail;
         }
     } else if (res.success) {
-        res.message = L"Khôi phục nhanh VOLT thành công 100% (" +
+        res.message = L"Khôi phục nhanh Sora thành công 100% (" +
                       std::to_wstring(verified) + L" mục đã xác minh, 0 lỗi)!";
     } else {
         res.message = L"Khôi phục hoàn tất nhưng phát hiện " +

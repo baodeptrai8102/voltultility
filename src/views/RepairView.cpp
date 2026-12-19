@@ -146,7 +146,7 @@ struct RadioCardMeta {
 constexpr std::array<RadioCardMeta, 3> kRestoreRadioCards = {{
     {
         HybridRestoreMode::QuickVolt,
-        L"Khôi phục nhanh VOLT",
+        L"Khôi phục nhanh Sora",
         L"Phục hồi Registry, Dịch vụ, tệp Hosts và sơ đồ nguồn ngay lập tức.",
         L"Nhanh",
         true,
@@ -183,10 +183,10 @@ std::wstring_view CategoryLabel(RepairCategory cat) noexcept {
 
 std::wstring_view ProtectionLabel(HybridProtectionKind kind) noexcept {
     switch (kind) {
-    case HybridProtectionKind::VoltPlusVss: return L"VOLT + VSS";
-    case HybridProtectionKind::VoltAppOnly: return L"VOLT App";
+    case HybridProtectionKind::VoltPlusVss: return L"Sora + VSS";
+    case HybridProtectionKind::VoltAppOnly: return L"Sora App";
     case HybridProtectionKind::WindowsVss:  return L"Windows VSS";
-    default:                                return L"VOLT App";
+    default:                                return L"Sora App";
     }
 }
 
@@ -1744,7 +1744,7 @@ void RepairView::Render(const UiResources& ui, const D2D1_RECT_F& bounds) {
             const float visibleRatio = (std::clamp)(
                 bodyH / (std::max)(1.0f, m.tableContentHeight), 0.14f, 1.0f);
             const float thumbH = (std::max)(34.0f, trackH * visibleRatio);
-            const float scrollRatio = (std::clamp)(tableScroll_.CurrentY() / m.tableMaxScroll, 0.0f, 1.0f);
+            const float scrollRatio = (std::clamp)(tableScroll_.SnappedY(ui.dpiScale) / m.tableMaxScroll, 0.0f, 1.0f);
             const float thumbTop = m.tableScrollTrackRect.top + (trackH - thumbH) * scrollRatio;
             m.tableScrollThumbRect = D2D1::RectF(
                 m.tableScrollTrackRect.left, thumbTop, m.tableScrollTrackRect.right, thumbTop + thumbH);
@@ -1766,7 +1766,7 @@ void RepairView::Render(const UiResources& ui, const D2D1_RECT_F& bounds) {
             const float visibleRatio = (std::clamp)(
                 viewportH / (std::max)(1.0f, m.contentHeight), 0.14f, 1.0f);
             const float thumbH = (std::max)(34.0f, trackH * visibleRatio);
-            const float scrollRatio = (std::clamp)(scroll_.CurrentY() / m.maxScroll, 0.0f, 1.0f);
+            const float scrollRatio = (std::clamp)(scroll_.SnappedY(ui.dpiScale) / m.maxScroll, 0.0f, 1.0f);
             const float thumbTop = m.scrollTrackRect.top + (trackH - thumbH) * scrollRatio;
             m.scrollThumbRect = D2D1::RectF(
                 m.scrollTrackRect.left, thumbTop, m.scrollTrackRect.right, thumbTop + thumbH);
@@ -1832,9 +1832,9 @@ void RepairView::RenderHeaderAndSwitcher(const UiResources& ui, const LayoutMetr
             DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER
         );
-        draw::DrawTextClipped(
+        draw::DrawTextEllipsis(
             ui,
-            L"Tạo và quản lý điểm khôi phục hệ thống VOLT + Windows VSS",
+            L"Tạo và quản lý điểm khôi phục hệ thống Sora + Windows VSS",
             ui.fontSmall,
             subR,
             Theme::TEXT_SECONDARY,
@@ -1854,7 +1854,7 @@ void RepairView::RenderHeaderAndSwitcher(const UiResources& ui, const LayoutMetr
         const std::wstring headerSub =
             L"Khắc phục nhanh " + std::to_wstring(SystemRepairer::GetCatalog().size()) +
             L" sự cố mạng, giao diện, dịch vụ và thiết bị trên Windows.";
-        draw::DrawTextClipped(
+        draw::DrawTextEllipsis(
             ui,
             headerSub,
             ui.fontSmall,
@@ -1918,7 +1918,7 @@ void RepairView::RenderRebootBanner(const UiResources& ui, const LayoutMetrics& 
     );
     const std::wstring rebootMsg =
         std::wstring(L"Đang chuẩn bị khởi động lại theo lệnh ") + kAppFullTitle + L"...";
-    draw::DrawTextClipped(
+    draw::DrawTextEllipsis(
         ui,
         rebootMsg,
         fmtBtn125_ ? fmtBtn125_ : ui.fontBody,
@@ -1994,7 +1994,7 @@ void RepairView::RenderRestoreToolbar(const UiResources& ui, const LayoutMetrics
             draw::DrawLine(ui, textLeft + 1.0f, cy - 7.5f, textLeft + 1.0f, cy + 7.5f, Theme::ACCENT_PRIMARY, 1.4f);
         }
     } else {
-        draw::DrawTextClipped(
+        draw::DrawTextEllipsis(
             ui,
             tableSearchQuery_,
             ui.fontSmall,
@@ -2269,254 +2269,262 @@ void RepairView::RenderBackupTable(const UiResources& ui, const LayoutMetrics& m
         DWRITE_PARAGRAPH_ALIGNMENT_CENTER
     );
 
-    // Clipped Scrollable Table Body
+    // Clipped Scrollable Table Body (ALIASED + ScopedScrollTextMode + integer pixel-snapped scroll)
+    const float snappedTableY = tableScroll_.SnappedY(ui.dpiScale);
+    const float tableDy = tableScroll_.CurrentY() - snappedTableY;
     ui.rt->PushAxisAlignedClip(m.tableBodyViewport, D2D1_ANTIALIAS_MODE_ALIASED);
+    {
+        draw::ScopedScrollTextMode scrollMode(ui, tableScroll_.IsAnimating());
+        const UiResources scrollUi = scrollMode.MakeUi(ui);
 
-    // Inline live progress strip when creating/deleting/refreshing outside modals
-    if (restoreBusy_ && activeModal_ == ActiveModal::None) {
-        const D2D1_RECT_F busyR = D2D1::RectF(
-            m.tableBodyViewport.left + 14.0f,
-            m.tableBodyViewport.top + 8.0f - tableScroll_.CurrentY(),
-            m.tableBodyViewport.right - 14.0f,
-            m.tableBodyViewport.top + 8.0f + kTableBusyBannerH - 6.0f - tableScroll_.CurrentY()
-        );
-        draw::FillRoundRect(ui, busyR, 10.0f, Theme::VSS45_RADIO_SEL_BG);
-        draw::DrawRoundRect(ui, busyR, 10.0f, Theme::HEADER_PILL_BORDER, 1.0f);
+        // Inline live progress strip when creating/deleting/refreshing outside modals (viewport-culled)
+        if (restoreBusy_ && activeModal_ == ActiveModal::None) {
+            const D2D1_RECT_F busyR = D2D1::RectF(
+                m.tableBodyViewport.left + 14.0f,
+                m.tableBodyViewport.top + 8.0f - snappedTableY,
+                m.tableBodyViewport.right - 14.0f,
+                m.tableBodyViewport.top + 8.0f + kTableBusyBannerH - 6.0f - snappedTableY
+            );
+            if (busyR.bottom >= m.tableBodyViewport.top - 2.0f && busyR.top <= m.tableBodyViewport.bottom + 2.0f) {
+                draw::FillRoundRect(scrollUi, busyR, 10.0f, Theme::VSS45_RADIO_SEL_BG);
+                draw::DrawRoundRect(scrollUi, busyR, 10.0f, Theme::HEADER_PILL_BORDER, 1.0f);
 
-        const int pct = (std::clamp)(restoreProgress_.percent, 0, 100);
-        const std::wstring_view label = restoreProgress_.stepLabel.empty()
-            ? std::wstring_view(L"Đang xử lý điểm khôi phục VOLT + Windows VSS...")
-            : std::wstring_view(restoreProgress_.stepLabel);
-        const std::wstring pctStr = std::to_wstring(pct) + L"%";
+                const int pct = (std::clamp)(restoreProgress_.percent, 0, 100);
+                const std::wstring_view label = restoreProgress_.stepLabel.empty()
+                    ? std::wstring_view(L"Đang xử lý điểm khôi phục Sora + Windows VSS...")
+                    : std::wstring_view(restoreProgress_.stepLabel);
+                const std::wstring pctStr = std::to_wstring(pct) + L"%";
 
-        draw::DrawTextClipped(
-            ui,
-            label,
-            fmtBtn125_ ? fmtBtn125_ : ui.fontSmall,
-            D2D1::RectF(busyR.left + 14.0f, busyR.top + 6.0f, busyR.right - 68.0f, busyR.top + 24.0f),
-            Theme::VSS45_REBOOT_BAR_TXT,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-        );
-        draw::DrawTextClipped(
-            ui,
-            pctStr,
-            fmtBtn125_ ? fmtBtn125_ : ui.fontSmall,
-            D2D1::RectF(busyR.right - 64.0f, busyR.top + 6.0f, busyR.right - 14.0f, busyR.top + 24.0f),
-            Theme::VSS45_PILL_VOLT_APP_BG,
-            DWRITE_TEXT_ALIGNMENT_TRAILING,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-        );
+                draw::DrawTextEllipsis(
+                    scrollUi,
+                    label,
+                    fmtBtn125_ ? fmtBtn125_ : scrollUi.fontSmall,
+                    D2D1::RectF(busyR.left + 14.0f, busyR.top + 6.0f, busyR.right - 68.0f, busyR.top + 24.0f),
+                    Theme::VSS45_REBOOT_BAR_TXT,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+                );
+                draw::DrawTextClipped(
+                    scrollUi,
+                    pctStr,
+                    fmtBtn125_ ? fmtBtn125_ : scrollUi.fontSmall,
+                    D2D1::RectF(busyR.right - 64.0f, busyR.top + 6.0f, busyR.right - 14.0f, busyR.top + 24.0f),
+                    Theme::VSS45_PILL_VOLT_APP_BG,
+                    DWRITE_TEXT_ALIGNMENT_TRAILING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+                );
 
-        const D2D1_RECT_F trackR = D2D1::RectF(
-            busyR.left + 14.0f, busyR.bottom - 13.0f, busyR.right - 14.0f, busyR.bottom - 6.0f);
-        draw::FillRoundRect(ui, trackR, 3.5f, Theme::ST32_PROG_TRACK);
-        const float fillW = (trackR.right - trackR.left) * (static_cast<float>(pct) / 100.0f);
-        if (fillW > 2.0f) {
-            const D2D1_RECT_F fillR = D2D1::RectF(
-                trackR.left, trackR.top, (std::min)(trackR.right, trackR.left + fillW), trackR.bottom);
-            FillRoundRectVertCached(ui, brPrimary45_, fillR, 3.5f, Theme::VSS45_BTN_PRIMARY_TOP);
-        }
-    }
-
-    if (filteredHybridIndices_.empty()) {
-        if (!restoreBusy_) {
-            const float bodyCy = (m.tableBodyViewport.top + m.tableBodyViewport.bottom) * 0.5f;
-            const float bodyCx = (m.tableBodyViewport.left + m.tableBodyViewport.right) * 0.5f;
-            const D2D1_RECT_F iconR = D2D1::RectF(bodyCx - 16.0f, bodyCy - 46.0f, bodyCx + 16.0f, bodyCy - 14.0f);
-            if (hybridPoints_.empty()) {
-                icons::DrawShieldCheckMini(ui, iconR, Theme::ACCENT_PRIMARY);
-            } else {
-                icons::DrawSearchGlass(ui, iconR, Theme::TEXT_MUTED);
+                const D2D1_RECT_F trackR = D2D1::RectF(
+                    busyR.left + 14.0f, busyR.bottom - 13.0f, busyR.right - 14.0f, busyR.bottom - 6.0f);
+                draw::FillRoundRect(scrollUi, trackR, 3.5f, Theme::ST32_PROG_TRACK);
+                const float fillW = (trackR.right - trackR.left) * (static_cast<float>(pct) / 100.0f);
+                if (fillW > 2.0f) {
+                    const D2D1_RECT_F fillR = D2D1::RectF(
+                        trackR.left, trackR.top, (std::min)(trackR.right, trackR.left + fillW), trackR.bottom);
+                    FillRoundRectVertCached(scrollUi, brPrimary45_, fillR, 3.5f, Theme::VSS45_BTN_PRIMARY_TOP);
+                }
             }
-
-            const std::wstring_view emptyTitle = hybridPoints_.empty()
-                ? L"Chưa có điểm khôi phục nào được lưu"
-                : L"Không tìm thấy điểm khôi phục phù hợp";
-            const std::wstring_view emptySub = hybridPoints_.empty()
-                ? L"Nhấn \"+ Tạo khôi phục\" để tạo bản sao lưu VOLT + Windows VSS bảo vệ 8 phân hệ."
-                : L"Thử xóa từ khóa tìm kiếm để xem toàn bộ danh sách điểm khôi phục.";
-
-            draw::DrawTextClipped(
-                ui,
-                emptyTitle,
-                ui.fontCardTitle,
-                D2D1::RectF(m.tableBodyViewport.left + 24.0f, bodyCy - 6.0f,
-                            m.tableBodyViewport.right - 24.0f, bodyCy + 18.0f),
-                Theme::TEXT_PRIMARY,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-            );
-            draw::DrawTextClipped(
-                ui,
-                emptySub,
-                ui.fontSmall,
-                D2D1::RectF(m.tableBodyViewport.left + 24.0f, bodyCy + 20.0f,
-                            m.tableBodyViewport.right - 24.0f, bodyCy + 42.0f),
-                Theme::TEXT_SECONDARY,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-            );
-        }
-        ui.rt->PopAxisAlignedClip();
-        return;
-    }
-
-    // Render Visible Backup Rows
-    for (size_t i = 0; i < filteredHybridIndices_.size(); ++i) {
-        const D2D1_RECT_F rowR = ComputeTableRowRect(m, i);
-        if (rowR.bottom < m.tableBodyViewport.top - 2.0f || rowR.top > m.tableBodyViewport.bottom + 2.0f) {
-            continue;
         }
 
-        const size_t ptIdx = filteredHybridIndices_[i];
-        if (ptIdx >= hybridPoints_.size()) {
-            continue;
-        }
-        const HybridRestorePoint& pt = hybridPoints_[ptIdx];
-        const bool isBaseline = pt.isFactoryBaseline;
-        const bool isChecked = !isBaseline &&
-            (selectedPointKeys_.find(PointSelectionKey(pt)) != selectedPointKeys_.end());
-        const bool isRowBtnHover =
-            (!modalOpen && !restoreBusy_ && hover_.kind == HitKind::TableRowRestoreBtn &&
-             hover_.index == static_cast<int>(i));
-        const bool isRowBtnPress =
-            (!modalOpen && !restoreBusy_ && pressed_.kind == HitKind::TableRowRestoreBtn &&
-             pressed_.index == static_cast<int>(i));
-        const bool isRowChkHover =
-            (!modalOpen && !restoreBusy_ && !isBaseline && hover_.kind == HitKind::TableRowCheck &&
-             hover_.index == static_cast<int>(i));
-        const bool isRowHovered = isRowBtnHover || isRowChkHover;
+        if (filteredHybridIndices_.empty()) {
+            if (!restoreBusy_) {
+                const float bodyCy = (m.tableBodyViewport.top + m.tableBodyViewport.bottom) * 0.5f;
+                const float bodyCx = (m.tableBodyViewport.left + m.tableBodyViewport.right) * 0.5f;
+                const D2D1_RECT_F iconR = D2D1::RectF(bodyCx - 16.0f, bodyCy - 46.0f, bodyCx + 16.0f, bodyCy - 14.0f);
+                if (hybridPoints_.empty()) {
+                    icons::DrawShieldCheckMini(scrollUi, iconR, Theme::ACCENT_PRIMARY);
+                } else {
+                    icons::DrawSearchGlass(scrollUi, iconR, Theme::TEXT_MUTED);
+                }
 
-        if (isChecked) {
-            draw::FillRoundRect(ui, rowR, 0.0f, Theme::VSS45_RADIO_SEL_BG);
-        } else if (isRowHovered) {
-            draw::FillRoundRect(ui, rowR, 0.0f, Theme::ROW_HOVER);
-        }
+                const std::wstring_view emptyTitle = hybridPoints_.empty()
+                    ? L"Chưa có điểm khôi phục nào được lưu"
+                    : L"Không tìm thấy điểm khôi phục phù hợp";
+                const std::wstring_view emptySub = hybridPoints_.empty()
+                    ? L"Nhấn \"+ Tạo khôi phục\" để tạo bản sao lưu Sora + Windows VSS bảo vệ 8 phân hệ."
+                    : L"Thử xóa từ khóa tìm kiếm để xem toàn bộ danh sách điểm khôi phục.";
 
-        // Row separator line
-        if (i + 1u < filteredHybridIndices_.size()) {
-            draw::DrawLine(
-                ui,
-                rowR.left + 12.0f,
-                rowR.bottom - 0.5f,
-                rowR.right - 12.0f,
-                rowR.bottom - 0.5f,
-                Theme::ROW_DIVIDER,
-                1.0f
-            );
-        }
-
-        const float rowCy = (rowR.top + rowR.bottom) * 0.5f;
-
-        // Col 1: Checkbox (or lock icon for immutable Factory Baseline)
-        const D2D1_RECT_F chkR = ComputeTableRowCheckRect(m, rowR);
-        if (isBaseline) {
-            const D2D1_RECT_F lockR = D2D1::RectF(
-                chkR.left + 1.0f, chkR.top + 1.0f, chkR.right - 1.0f, chkR.bottom - 1.0f);
-            icons::DrawLockMini(ui, lockR, Theme::TEXT_MUTED);
+                draw::DrawTextEllipsis(
+                    scrollUi,
+                    emptyTitle,
+                    scrollUi.fontCardTitle,
+                    D2D1::RectF(m.tableBodyViewport.left + 24.0f, bodyCy - 6.0f,
+                                m.tableBodyViewport.right - 24.0f, bodyCy + 18.0f),
+                    Theme::TEXT_PRIMARY,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+                );
+                draw::DrawTextEllipsis(
+                    scrollUi,
+                    emptySub,
+                    scrollUi.fontSmall,
+                    D2D1::RectF(m.tableBodyViewport.left + 24.0f, bodyCy + 20.0f,
+                                m.tableBodyViewport.right - 24.0f, bodyCy + 42.0f),
+                    Theme::TEXT_SECONDARY,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+                );
+            }
         } else {
-            DrawCheckboxControl(ui, chkR, isChecked ? 1 : 0, isRowChkHover, !restoreBusy_, strokeRound_);
+            // Render Visible Backup Rows (viewport-culled)
+            for (size_t i = 0; i < filteredHybridIndices_.size(); ++i) {
+                D2D1_RECT_F rowR = ComputeTableRowRect(m, i);
+                rowR.top += tableDy;
+                rowR.bottom += tableDy;
+                if (rowR.bottom < m.tableBodyViewport.top - 2.0f || rowR.top > m.tableBodyViewport.bottom + 2.0f) {
+                    continue;
+                }
+
+                const size_t ptIdx = filteredHybridIndices_[i];
+                if (ptIdx >= hybridPoints_.size()) {
+                    continue;
+                }
+                const HybridRestorePoint& pt = hybridPoints_[ptIdx];
+                const bool isBaseline = pt.isFactoryBaseline;
+                const bool isChecked = !isBaseline &&
+                    (selectedPointKeys_.find(PointSelectionKey(pt)) != selectedPointKeys_.end());
+                const bool isRowBtnHover =
+                    (!modalOpen && !restoreBusy_ && hover_.kind == HitKind::TableRowRestoreBtn &&
+                     hover_.index == static_cast<int>(i));
+                const bool isRowBtnPress =
+                    (!modalOpen && !restoreBusy_ && pressed_.kind == HitKind::TableRowRestoreBtn &&
+                     pressed_.index == static_cast<int>(i));
+                const bool isRowChkHover =
+                    (!modalOpen && !restoreBusy_ && !isBaseline && hover_.kind == HitKind::TableRowCheck &&
+                     hover_.index == static_cast<int>(i));
+                const bool isRowHovered = isRowBtnHover || isRowChkHover;
+
+                if (isChecked) {
+                    draw::FillRoundRect(scrollUi, rowR, 0.0f, Theme::VSS45_RADIO_SEL_BG);
+                } else if (isRowHovered) {
+                    draw::FillRoundRect(scrollUi, rowR, 0.0f, Theme::ROW_HOVER);
+                }
+
+                // Row separator line
+                if (i + 1u < filteredHybridIndices_.size()) {
+                    draw::DrawLine(
+                        scrollUi,
+                        rowR.left + 12.0f,
+                        rowR.bottom - 0.5f,
+                        rowR.right - 12.0f,
+                        rowR.bottom - 0.5f,
+                        Theme::ROW_DIVIDER,
+                        1.0f
+                    );
+                }
+
+                const float rowCy = (rowR.top + rowR.bottom) * 0.5f;
+
+                // Col 1: Checkbox (or lock icon for immutable Factory Baseline)
+                const D2D1_RECT_F chkR = ComputeTableRowCheckRect(m, rowR);
+                if (isBaseline) {
+                    const D2D1_RECT_F lockR = D2D1::RectF(
+                        chkR.left + 1.0f, chkR.top + 1.0f, chkR.right - 1.0f, chkR.bottom - 1.0f);
+                    icons::DrawLockMini(scrollUi, lockR, Theme::TEXT_MUTED);
+                } else {
+                    DrawCheckboxControl(scrollUi, chkR, isChecked ? 1 : 0, isRowChkHover, !restoreBusy_, strokeRound_);
+                }
+
+                // Col 2: Tên bản sao lưu + optional "Mốc gốc" badge
+                float nameRight = m.colNameRight - 10.0f;
+                if (isBaseline && (m.colNameRight - m.colCheckRight) > 150.0f) {
+                    constexpr float kBaseBadgeW = 62.0f;
+                    constexpr float kBaseBadgeH = 20.0f;
+                    const D2D1_RECT_F baseR = D2D1::RectF(
+                        m.colNameRight - 10.0f - kBaseBadgeW,
+                        rowCy - kBaseBadgeH * 0.5f,
+                        m.colNameRight - 10.0f,
+                        rowCy + kBaseBadgeH * 0.5f
+                    );
+                    draw::FillRoundRect(scrollUi, baseR, 6.0f, Theme::VSS45_BADGE_BASELINE_BG);
+                    draw::DrawTextClipped(
+                        scrollUi,
+                        L"Mốc gốc",
+                        fmtPill11Bold_ ? fmtPill11Bold_ : scrollUi.fontBadge,
+                        baseR,
+                        Theme::VSS45_BADGE_BASELINE_TXT,
+                        DWRITE_TEXT_ALIGNMENT_CENTER,
+                        DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+                    );
+                    nameRight = baseR.left - 8.0f;
+                }
+                const D2D1_RECT_F nameR = D2D1::RectF(m.colCheckRight + 6.0f, rowR.top, nameRight, rowR.bottom);
+                const std::wstring_view rowNameView = pt.name.empty()
+                    ? std::wstring_view(L"Điểm khôi phục hệ thống")
+                    : std::wstring_view(pt.name);
+                draw::DrawTextClipped(
+                    scrollUi,
+                    rowNameView,
+                    fmtCardTitle135_ ? fmtCardTitle135_ : scrollUi.fontCardTitle,
+                    nameR,
+                    Theme::TEXT_PRIMARY,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+                );
+
+                // Col 3: Thời gian tạo (dd/MM/yyyy HH:mm)
+                const D2D1_RECT_F dateR = D2D1::RectF(m.colNameRight + 6.0f, rowR.top, m.colDateRight - 8.0f, rowR.bottom);
+                const std::wstring_view dateView = pt.createdFormatted.empty()
+                    ? std::wstring_view(L"—")
+                    : std::wstring_view(pt.createdFormatted);
+                draw::DrawTextEllipsis(
+                    scrollUi,
+                    dateView,
+                    scrollUi.fontSmall,
+                    dateR,
+                    Theme::TEXT_SECONDARY,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+                );
+
+                // Col 4: Loại bảo vệ (centered crisp pill r=8, bold white text)
+                const float kindCx = (m.colDateRight + m.colKindRight) * 0.5f;
+                const D2D1_RECT_F pillR = D2D1::RectF(
+                    kindCx - kKindPillW * 0.5f,
+                    rowCy - kKindPillH * 0.5f,
+                    kindCx + kKindPillW * 0.5f,
+                    rowCy + kKindPillH * 0.5f
+                );
+                draw::FillRoundRect(scrollUi, pillR, kKindPillRadius, ProtectionPillBg(pt.protection));
+                draw::DrawTextClipped(
+                    scrollUi,
+                    ProtectionLabel(pt.protection),
+                    fmtPill11Bold_ ? fmtPill11Bold_ : scrollUi.fontBadge,
+                    pillR,
+                    Theme::VSS45_PILL_TEXT,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+                );
+
+                // Col 5: Thao tác ("Khôi phục" button r=8)
+                const D2D1_RECT_F btnR = ComputeTableRowRestoreBtnRect(m, rowR);
+                D2D1_COLOR_F btnBg = Theme::VSS45_BTN_RESTORE_BG;
+                D2D1_COLOR_F btnBd = Theme::VSS45_BTN_RESTORE_BORDER;
+                D2D1_COLOR_F btnFg = Theme::VSS45_BTN_RESTORE_TXT;
+
+                if (restoreBusy_) {
+                    btnBg = Theme::BG_SURFACE_SUBTLE;
+                    btnBd = Theme::BORDER_DEFAULT;
+                    btnFg = Theme::TEXT_MUTED;
+                } else if (isRowBtnHover || isRowBtnPress) {
+                    btnBg = Theme::VSS45_BTN_RESTORE_HOV_BG;
+                    btnBd = Theme::VSS45_BTN_RESTORE_HOV_BG;
+                    btnFg = Theme::VSS45_PILL_TEXT;
+                }
+
+                draw::FillRoundRect(scrollUi, btnR, kRowRestoreBtnRadius, btnBg);
+                draw::DrawRoundRect(scrollUi, btnR, kRowRestoreBtnRadius, btnBd, 1.0f);
+                draw::DrawTextClipped(
+                    scrollUi,
+                    L"Khôi phục",
+                    fmtBtn125_ ? fmtBtn125_ : scrollUi.fontSmall,
+                    btnR,
+                    btnFg,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+                );
+            }
         }
-
-        // Col 2: Tên bản sao lưu + optional "Mốc gốc" badge
-        float nameRight = m.colNameRight - 10.0f;
-        if (isBaseline && (m.colNameRight - m.colCheckRight) > 150.0f) {
-            constexpr float kBaseBadgeW = 62.0f;
-            constexpr float kBaseBadgeH = 20.0f;
-            const D2D1_RECT_F baseR = D2D1::RectF(
-                m.colNameRight - 10.0f - kBaseBadgeW,
-                rowCy - kBaseBadgeH * 0.5f,
-                m.colNameRight - 10.0f,
-                rowCy + kBaseBadgeH * 0.5f
-            );
-            draw::FillRoundRect(ui, baseR, 6.0f, Theme::VSS45_BADGE_BASELINE_BG);
-            draw::DrawTextClipped(
-                ui,
-                L"Mốc gốc",
-                fmtPill11Bold_ ? fmtPill11Bold_ : ui.fontBadge,
-                baseR,
-                Theme::VSS45_BADGE_BASELINE_TXT,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-            );
-            nameRight = baseR.left - 8.0f;
-        }
-        const D2D1_RECT_F nameR = D2D1::RectF(m.colCheckRight + 6.0f, rowR.top, nameRight, rowR.bottom);
-        const std::wstring_view rowNameView = pt.name.empty()
-            ? std::wstring_view(L"Điểm khôi phục hệ thống")
-            : std::wstring_view(pt.name);
-        draw::DrawTextClipped(
-            ui,
-            rowNameView,
-            fmtCardTitle135_ ? fmtCardTitle135_ : ui.fontCardTitle,
-            nameR,
-            Theme::TEXT_PRIMARY,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-        );
-
-        // Col 3: Thời gian tạo (dd/MM/yyyy HH:mm)
-        const D2D1_RECT_F dateR = D2D1::RectF(m.colNameRight + 6.0f, rowR.top, m.colDateRight - 8.0f, rowR.bottom);
-        const std::wstring_view dateView = pt.createdFormatted.empty()
-            ? std::wstring_view(L"—")
-            : std::wstring_view(pt.createdFormatted);
-        draw::DrawTextClipped(
-            ui,
-            dateView,
-            ui.fontSmall,
-            dateR,
-            Theme::TEXT_SECONDARY,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-        );
-
-        // Col 4: Loại bảo vệ (centered crisp pill r=8, bold white text)
-        const float kindCx = (m.colDateRight + m.colKindRight) * 0.5f;
-        const D2D1_RECT_F pillR = D2D1::RectF(
-            kindCx - kKindPillW * 0.5f,
-            rowCy - kKindPillH * 0.5f,
-            kindCx + kKindPillW * 0.5f,
-            rowCy + kKindPillH * 0.5f
-        );
-        draw::FillRoundRect(ui, pillR, kKindPillRadius, ProtectionPillBg(pt.protection));
-        draw::DrawTextClipped(
-            ui,
-            ProtectionLabel(pt.protection),
-            fmtPill11Bold_ ? fmtPill11Bold_ : ui.fontBadge,
-            pillR,
-            Theme::VSS45_PILL_TEXT,
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-        );
-
-        // Col 5: Thao tác ("Khôi phục" button r=8)
-        const D2D1_RECT_F btnR = ComputeTableRowRestoreBtnRect(m, rowR);
-        D2D1_COLOR_F btnBg = Theme::VSS45_BTN_RESTORE_BG;
-        D2D1_COLOR_F btnBd = Theme::VSS45_BTN_RESTORE_BORDER;
-        D2D1_COLOR_F btnFg = Theme::VSS45_BTN_RESTORE_TXT;
-
-        if (restoreBusy_) {
-            btnBg = Theme::BG_SURFACE_SUBTLE;
-            btnBd = Theme::BORDER_DEFAULT;
-            btnFg = Theme::TEXT_MUTED;
-        } else if (isRowBtnHover || isRowBtnPress) {
-            btnBg = Theme::VSS45_BTN_RESTORE_HOV_BG;
-            btnBd = Theme::VSS45_BTN_RESTORE_HOV_BG;
-            btnFg = Theme::VSS45_PILL_TEXT;
-        }
-
-        draw::FillRoundRect(ui, btnR, kRowRestoreBtnRadius, btnBg);
-        draw::DrawRoundRect(ui, btnR, kRowRestoreBtnRadius, btnBd, 1.0f);
-        draw::DrawTextClipped(
-            ui,
-            L"Khôi phục",
-            fmtBtn125_ ? fmtBtn125_ : ui.fontSmall,
-            btnR,
-            btnFg,
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-        );
     }
 
     ui.rt->PopAxisAlignedClip();
@@ -2526,7 +2534,7 @@ void RepairView::RenderTableBottomFade(const UiResources& ui, const LayoutMetric
     if (!ui.rt || !brBottomFade_ || m.tableMaxScroll <= 0.5f) {
         return;
     }
-    const float remaining = m.tableMaxScroll - tableScroll_.CurrentY();
+    const float remaining = m.tableMaxScroll - tableScroll_.SnappedY(ui.dpiScale);
     if (remaining <= 1.0f) {
         return;
     }
@@ -2638,7 +2646,7 @@ void RepairView::RenderFilterPillsAndSearch(const UiResources& ui, const LayoutM
             draw::DrawLine(ui, textLeft + 1.0f, cy - 7.5f, textLeft + 1.0f, cy + 7.5f, Theme::ACCENT_PRIMARY, 1.4f);
         }
     } else {
-        draw::DrawTextClipped(
+        draw::DrawTextEllipsis(
             ui,
             searchQuery_,
             ui.fontSmall,
@@ -2701,250 +2709,255 @@ void RepairView::RenderCardIcon(const UiResources& ui,
 void RepairView::RenderCards(const UiResources& ui, const LayoutMetrics& m) const {
     const auto& catalog = SystemRepairer::GetCatalog();
     const bool modalOpen = (activeModal_ != ActiveModal::None);
+    const float snappedY = scroll_.SnappedY(ui.dpiScale);
+    const float dy = scroll_.CurrentY() - snappedY;
 
     ui.rt->PushAxisAlignedClip(m.gridViewport, D2D1_ANTIALIAS_MODE_ALIASED);
+    {
+        draw::ScopedScrollTextMode scrollMode(ui, scroll_.IsAnimating());
+        const UiResources scrollUi = scrollMode.MakeUi(ui);
 
-    if (m.cards.empty()) {
-        const D2D1_RECT_F emptyR = D2D1::RectF(
-            m.gridViewport.left,
-            m.gridViewport.top + 12.0f,
-            m.gridViewport.right,
-            m.gridViewport.top + 108.0f
-        );
-        DrawCardElevationShadow(ui, emptyR, kCardRadius);
-        FillRoundRectVertCached(ui, brCardBg_, emptyR, kCardRadius, Theme::BG_CARD);
-        draw::DrawRoundRect(ui, emptyR, kCardRadius, Theme::TURBO_CARD20_BORDER, 1.0f);
+        if (m.cards.empty()) {
+            const D2D1_RECT_F emptyR = D2D1::RectF(
+                m.gridViewport.left,
+                m.gridViewport.top + 12.0f,
+                m.gridViewport.right,
+                m.gridViewport.top + 108.0f
+            );
+            DrawCardElevationShadow(scrollUi, emptyR, kCardRadius);
+            FillRoundRectVertCached(scrollUi, brCardBg_, emptyR, kCardRadius, Theme::BG_CARD);
+            draw::DrawRoundRect(scrollUi, emptyR, kCardRadius, Theme::TURBO_CARD20_BORDER, 1.0f);
 
-        draw::DrawTextClipped(
-            ui,
-            L"Không tìm thấy mục sửa lỗi phù hợp với từ khóa hiện tại.",
-            ui.fontCardTitle,
-            D2D1::RectF(emptyR.left + 20.0f, emptyR.top + 22.0f, emptyR.right - 20.0f, emptyR.top + 48.0f),
-            Theme::TITLE_GENZ,
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-        );
-        const std::wstring emptySub =
-            L"Thử xóa từ khóa tìm kiếm hoặc chọn lại danh mục \"Tất cả\" để xem đủ " +
-            std::to_wstring(catalog.size()) + L" công cụ sửa lỗi.";
-        draw::DrawTextClipped(
-            ui,
-            emptySub,
-            ui.fontSmall,
-            D2D1::RectF(emptyR.left + 20.0f, emptyR.top + 50.0f, emptyR.right - 20.0f, emptyR.top + 76.0f),
-            Theme::TEXT_SECONDARY,
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-        );
-
-        ui.rt->PopAxisAlignedClip();
-        return;
-    }
-
-    // 1. Group Headings (when viewing All with empty search)
-    for (const auto& sec : m.sectionHeaders) {
-        const float top = m.gridViewport.top + sec.contentY - scroll_.CurrentY();
-        const float bottom = top + kSectionHeaderH;
-        if (bottom < m.gridViewport.top || top > m.gridViewport.bottom) {
-            continue;
-        }
-        const D2D1_RECT_F secR = D2D1::RectF(m.gridViewport.left + 2.0f, top, m.gridViewport.right, bottom);
-        draw::DrawTextClipped(
-            ui,
-            CategoryLabel(sec.category),
-            fmtGroup14_ ? fmtGroup14_ : ui.fontHeading,
-            secR,
-            Theme::TITLE_GENZ,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-        );
-    }
-
-    // 2. Repair Cards (all 16+ SystemRepairer tools intact)
-    const bool anyBusy = !busyRepairId_.empty();
-    for (size_t i = 0; i < m.cards.size(); ++i) {
-        const CardSlot& slot = m.cards[i];
-        const D2D1_RECT_F cardR = ComputeCardScreenRect(m, slot);
-        if (cardR.bottom < m.gridViewport.top - 4.0f || cardR.top > m.gridViewport.bottom + 4.0f) {
-            continue;
-        }
-
-        const RepairItemDef& item = catalog[slot.catalogIndex];
-        const bool isFeaturedWifi = (item.id == "net_wifi_full_restore");
-        const bool isThisBusy = (anyBusy && busyRepairId_ == item.id);
-        const bool isOtherBusy = (anyBusy && !isThisBusy);
-        const bool isBtnHover =
-            (!modalOpen && !anyBusy && hover_.kind == HitKind::CardFixBtn &&
-             hover_.index == static_cast<int>(i));
-        const bool isBtnPress =
-            (!modalOpen && !anyBusy && pressed_.kind == HitKind::CardFixBtn &&
-             pressed_.index == static_cast<int>(i));
-        const bool isCardHover =
-            !modalOpen &&
-            (hover_.kind == HitKind::CardBody || hover_.kind == HitKind::CardFixBtn) &&
-            hover_.index == static_cast<int>(i);
-
-        DrawCardElevationShadow(ui, cardR, kCardRadius);
-        if (isCardHover || isThisBusy) {
-            draw::FillRoundRect(ui, cardR, kCardRadius, Theme::TURBO_FEAT_HOVER_BG);
-        } else if (isFeaturedWifi) {
-            draw::FillRoundRect(ui, cardR, kCardRadius, Theme::HEADER_PILL_BG);
+            draw::DrawTextEllipsis(
+                scrollUi,
+                L"Không tìm thấy mục sửa lỗi phù hợp với từ khóa hiện tại.",
+                scrollUi.fontCardTitle,
+                D2D1::RectF(emptyR.left + 20.0f, emptyR.top + 22.0f, emptyR.right - 20.0f, emptyR.top + 48.0f),
+                Theme::TITLE_GENZ,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+            );
+            const std::wstring emptySub =
+                L"Thử xóa từ khóa tìm kiếm hoặc chọn lại danh mục \"Tất cả\" để xem đủ " +
+                std::to_wstring(catalog.size()) + L" công cụ sửa lỗi.";
+            draw::DrawTextEllipsis(
+                scrollUi,
+                emptySub,
+                scrollUi.fontSmall,
+                D2D1::RectF(emptyR.left + 20.0f, emptyR.top + 50.0f, emptyR.right - 20.0f, emptyR.top + 76.0f),
+                Theme::TEXT_SECONDARY,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+            );
         } else {
-            FillRoundRectVertCached(ui, brCardBg_, cardR, kCardRadius, Theme::BG_CARD);
+            // 1. Group Headings (when viewing All with empty search)
+            for (const auto& sec : m.sectionHeaders) {
+                const float top = m.gridViewport.top + sec.contentY - snappedY;
+                const float bottom = top + kSectionHeaderH;
+                if (bottom < m.gridViewport.top || top > m.gridViewport.bottom) {
+                    continue;
+                }
+                const D2D1_RECT_F secR = D2D1::RectF(m.gridViewport.left + 2.0f, top, m.gridViewport.right, bottom);
+                draw::DrawTextClipped(
+                    scrollUi,
+                    CategoryLabel(sec.category),
+                    fmtGroup14_ ? fmtGroup14_ : scrollUi.fontHeading,
+                    secR,
+                    Theme::TITLE_GENZ,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+                );
+            }
+
+            // 2. Repair Cards (all 16+ SystemRepairer tools intact, viewport-culled)
+            const bool anyBusy = !busyRepairId_.empty();
+            for (size_t i = 0; i < m.cards.size(); ++i) {
+                const CardSlot& slot = m.cards[i];
+                D2D1_RECT_F cardR = ComputeCardScreenRect(m, slot);
+                cardR.top += dy;
+                cardR.bottom += dy;
+                if (cardR.bottom < m.gridViewport.top - 4.0f || cardR.top > m.gridViewport.bottom + 4.0f) {
+                    continue;
+                }
+
+                const RepairItemDef& item = catalog[slot.catalogIndex];
+                const bool isFeaturedWifi = (item.id == "net_wifi_full_restore");
+                const bool isThisBusy = (anyBusy && busyRepairId_ == item.id);
+                const bool isOtherBusy = (anyBusy && !isThisBusy);
+                const bool isBtnHover =
+                    (!modalOpen && !anyBusy && hover_.kind == HitKind::CardFixBtn &&
+                     hover_.index == static_cast<int>(i));
+                const bool isBtnPress =
+                    (!modalOpen && !anyBusy && pressed_.kind == HitKind::CardFixBtn &&
+                     pressed_.index == static_cast<int>(i));
+                const bool isCardHover =
+                    !modalOpen &&
+                    (hover_.kind == HitKind::CardBody || hover_.kind == HitKind::CardFixBtn) &&
+                    hover_.index == static_cast<int>(i);
+
+                DrawCardElevationShadow(scrollUi, cardR, kCardRadius);
+                if (isCardHover || isThisBusy) {
+                    draw::FillRoundRect(scrollUi, cardR, kCardRadius, Theme::TURBO_FEAT_HOVER_BG);
+                } else if (isFeaturedWifi) {
+                    draw::FillRoundRect(scrollUi, cardR, kCardRadius, Theme::HEADER_PILL_BG);
+                } else {
+                    FillRoundRectVertCached(scrollUi, brCardBg_, cardR, kCardRadius, Theme::BG_CARD);
+                }
+                const D2D1_COLOR_F cardBorder = (isCardHover || isThisBusy)
+                    ? Theme::TURBO_CARD20_HOVER_BORDER
+                    : (isFeaturedWifi ? Theme::HEADER_PILL_BORDER : Theme::TURBO_CARD20_BORDER);
+                draw::DrawRoundRect(scrollUi, cardR, kCardRadius, cardBorder, isFeaturedWifi ? 1.25f : 1.0f);
+                draw::DrawLine(
+                    scrollUi,
+                    cardR.left + kCardRadius,
+                    cardR.top + 1.0f,
+                    cardR.right - kCardRadius,
+                    cardR.top + 1.0f,
+                    Theme::TURBO_CARD_TOP_HIGHLIGHT,
+                    1.0f
+                );
+
+                const float cy = (cardR.top + cardR.bottom) * 0.5f;
+                const D2D1_RECT_F iconBoxR = D2D1::RectF(
+                    cardR.left + 14.0f,
+                    cy - kIconBoxSize * 0.5f,
+                    cardR.left + 14.0f + kIconBoxSize,
+                    cy + kIconBoxSize * 0.5f
+                );
+                draw::FillRoundRect(
+                    scrollUi,
+                    iconBoxR,
+                    kIconBoxRadius,
+                    isFeaturedWifi ? Theme::ACCENT_SOFT_BG : Theme::TURBO_FEAT_ICON_BG);
+                draw::DrawRoundRect(
+                    scrollUi,
+                    iconBoxR,
+                    kIconBoxRadius,
+                    isFeaturedWifi ? Theme::HEADER_PILL_BORDER : Theme::BORDER_DEFAULT,
+                    1.0f);
+
+                const D2D1_RECT_F iconInnerR = D2D1::RectF(
+                    iconBoxR.left + 9.0f,
+                    iconBoxR.top + 9.0f,
+                    iconBoxR.right - 9.0f,
+                    iconBoxR.bottom - 9.0f
+                );
+                const D2D1_COLOR_F iconCol = (isCardHover || isThisBusy || isFeaturedWifi)
+                    ? Theme::TURBO_PURGE_ICE_ICON
+                    : Theme::ICON_STROKE;
+                RenderCardIcon(scrollUi, item, iconInnerR, iconCol);
+
+                const D2D1_RECT_F btnR = ComputeFixBtnRect(cardR);
+                D2D1_COLOR_F btnTextCol = Theme::TURBO_PURGE_ICE_TEXT;
+                std::wstring_view btnLabel = L"Khắc phục";
+
+                if (isThisBusy) {
+                    btnLabel = L"Đang sửa...";
+                    FillRoundRectVertCached(scrollUi, brBtnIce_, btnR, kFixBtnRadius, Theme::TURBO_PURGE_ICE_TOP);
+                    draw::DrawRoundRect(scrollUi, btnR, kFixBtnRadius, Theme::TURBO_PURGE_ICE_BORDER, 1.2f);
+                    draw::DrawLine(
+                        scrollUi,
+                        btnR.left + kFixBtnRadius,
+                        btnR.top + 1.0f,
+                        btnR.right - kFixBtnRadius,
+                        btnR.top + 1.0f,
+                        Theme::TURBO_PURGE_ICE_SHEEN,
+                        1.0f
+                    );
+                    btnTextCol = Theme::WithAlpha(Theme::TURBO_PURGE_ICE_TEXT, 0.70f);
+                } else if (isOtherBusy) {
+                    draw::FillRoundRect(scrollUi, btnR, kFixBtnRadius, Theme::BG_SURFACE_SUBTLE);
+                    draw::DrawRoundRect(scrollUi, btnR, kFixBtnRadius, Theme::BORDER_DEFAULT, 1.0f);
+                    btnTextCol = Theme::TEXT_MUTED;
+                } else if (isFeaturedWifi) {
+                    const D2D1_COLOR_F primaryBg = isBtnPress
+                        ? Theme::ACCENT_PRESSED
+                        : (isBtnHover ? Theme::ACCENT_HOVER : Theme::ACCENT_PRIMARY);
+                    draw::FillRoundRect(scrollUi, btnR, kFixBtnRadius, primaryBg);
+                    btnTextCol = Theme::TEXT_ON_ACCENT;
+                } else if (isBtnPress) {
+                    draw::FillRoundRect(scrollUi, btnR, kFixBtnRadius, Theme::TURBO_PURGE_ICE_PRESSED_BG);
+                    draw::DrawRoundRect(scrollUi, btnR, kFixBtnRadius, Theme::TURBO_PURGE_ICE_PRESSED_BORDER, 1.2f);
+                    btnTextCol = Theme::TURBO_PURGE_ICE_HOVER_TEXT;
+                } else if (isBtnHover) {
+                    FillRoundRectVertCached(scrollUi, brBtnIceHover_, btnR, kFixBtnRadius, Theme::TURBO_PURGE_ICE_HOVER_TOP);
+                    draw::DrawRoundRect(scrollUi, btnR, kFixBtnRadius, Theme::TURBO_PURGE_ICE_HOVER_BORDER, 1.2f);
+                    draw::DrawLine(
+                        scrollUi,
+                        btnR.left + kFixBtnRadius,
+                        btnR.top + 1.0f,
+                        btnR.right - kFixBtnRadius,
+                        btnR.top + 1.0f,
+                        Theme::TURBO_PURGE_ICE_SHEEN,
+                        1.0f
+                    );
+                    btnTextCol = Theme::TURBO_PURGE_ICE_HOVER_TEXT;
+                } else {
+                    FillRoundRectVertCached(scrollUi, brBtnIce_, btnR, kFixBtnRadius, Theme::TURBO_PURGE_ICE_TOP);
+                    draw::DrawRoundRect(scrollUi, btnR, kFixBtnRadius, Theme::TURBO_PURGE_ICE_BORDER, 1.2f);
+                    draw::DrawLine(
+                        scrollUi,
+                        btnR.left + kFixBtnRadius,
+                        btnR.top + 1.0f,
+                        btnR.right - kFixBtnRadius,
+                        btnR.top + 1.0f,
+                        Theme::TURBO_PURGE_ICE_SHEEN,
+                        1.0f
+                    );
+                }
+
+                draw::DrawTextClipped(
+                    scrollUi,
+                    btnLabel,
+                    fmtBtn125_ ? fmtBtn125_ : scrollUi.fontSmall,
+                    btnR,
+                    btnTextCol,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+                );
+
+                const float textLeft = iconBoxR.right + 12.0f;
+                const float textRight = (std::max)(textLeft + 40.0f, btnR.left - 12.0f);
+
+                float titleRight = textRight;
+                if (isFeaturedWifi && textRight - textLeft > 140.0f) {
+                    constexpr float kTagW = 58.0f;
+                    const D2D1_RECT_F tagR = D2D1::RectF(textRight - kTagW, cardR.top + 16.0f, textRight, cardR.top + 35.0f);
+                    draw::DrawPastelBadge(
+                        scrollUi,
+                        tagR,
+                        L"1-CLICK",
+                        Theme::ACCENT_SOFT_BG,
+                        Theme::HEADER_PILL_BORDER,
+                        Theme::HEADER_PILL_TEXT,
+                        6.0f
+                    );
+                    titleRight = tagR.left - 8.0f;
+                }
+
+                const D2D1_RECT_F titleR = D2D1::RectF(textLeft, cardR.top + 15.0f, titleRight, cardR.top + 36.0f);
+                draw::DrawTextClipped(
+                    scrollUi,
+                    item.title,
+                    fmtCardTitle135_ ? fmtCardTitle135_ : scrollUi.fontCardTitle,
+                    titleR,
+                    Theme::CARD_BENTO_TITLE,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+                );
+
+                const D2D1_RECT_F descR = D2D1::RectF(textLeft, cardR.top + 38.0f, textRight, cardR.top + 58.0f);
+                draw::DrawTextClipped(
+                    scrollUi,
+                    item.description,
+                    fmtCardDesc115_ ? fmtCardDesc115_ : scrollUi.fontSmall,
+                    descR,
+                    Theme::CARD_BENTO_DESC,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+                );
+            }
         }
-        const D2D1_COLOR_F cardBorder = (isCardHover || isThisBusy)
-            ? Theme::TURBO_CARD20_HOVER_BORDER
-            : (isFeaturedWifi ? Theme::HEADER_PILL_BORDER : Theme::TURBO_CARD20_BORDER);
-        draw::DrawRoundRect(ui, cardR, kCardRadius, cardBorder, isFeaturedWifi ? 1.25f : 1.0f);
-        draw::DrawLine(
-            ui,
-            cardR.left + kCardRadius,
-            cardR.top + 1.0f,
-            cardR.right - kCardRadius,
-            cardR.top + 1.0f,
-            Theme::TURBO_CARD_TOP_HIGHLIGHT,
-            1.0f
-        );
-
-        const float cy = (cardR.top + cardR.bottom) * 0.5f;
-        const D2D1_RECT_F iconBoxR = D2D1::RectF(
-            cardR.left + 14.0f,
-            cy - kIconBoxSize * 0.5f,
-            cardR.left + 14.0f + kIconBoxSize,
-            cy + kIconBoxSize * 0.5f
-        );
-        draw::FillRoundRect(
-            ui,
-            iconBoxR,
-            kIconBoxRadius,
-            isFeaturedWifi ? Theme::ACCENT_SOFT_BG : Theme::TURBO_FEAT_ICON_BG);
-        draw::DrawRoundRect(
-            ui,
-            iconBoxR,
-            kIconBoxRadius,
-            isFeaturedWifi ? Theme::HEADER_PILL_BORDER : Theme::BORDER_DEFAULT,
-            1.0f);
-
-        const D2D1_RECT_F iconInnerR = D2D1::RectF(
-            iconBoxR.left + 9.0f,
-            iconBoxR.top + 9.0f,
-            iconBoxR.right - 9.0f,
-            iconBoxR.bottom - 9.0f
-        );
-        const D2D1_COLOR_F iconCol = (isCardHover || isThisBusy || isFeaturedWifi)
-            ? Theme::TURBO_PURGE_ICE_ICON
-            : Theme::ICON_STROKE;
-        RenderCardIcon(ui, item, iconInnerR, iconCol);
-
-        const D2D1_RECT_F btnR = ComputeFixBtnRect(cardR);
-        D2D1_COLOR_F btnTextCol = Theme::TURBO_PURGE_ICE_TEXT;
-        std::wstring_view btnLabel = L"Khắc phục";
-
-        if (isThisBusy) {
-            btnLabel = L"Đang sửa...";
-            FillRoundRectVertCached(ui, brBtnIce_, btnR, kFixBtnRadius, Theme::TURBO_PURGE_ICE_TOP);
-            draw::DrawRoundRect(ui, btnR, kFixBtnRadius, Theme::TURBO_PURGE_ICE_BORDER, 1.2f);
-            draw::DrawLine(
-                ui,
-                btnR.left + kFixBtnRadius,
-                btnR.top + 1.0f,
-                btnR.right - kFixBtnRadius,
-                btnR.top + 1.0f,
-                Theme::TURBO_PURGE_ICE_SHEEN,
-                1.0f
-            );
-            btnTextCol = Theme::WithAlpha(Theme::TURBO_PURGE_ICE_TEXT, 0.70f);
-        } else if (isOtherBusy) {
-            draw::FillRoundRect(ui, btnR, kFixBtnRadius, Theme::BG_SURFACE_SUBTLE);
-            draw::DrawRoundRect(ui, btnR, kFixBtnRadius, Theme::BORDER_DEFAULT, 1.0f);
-            btnTextCol = Theme::TEXT_MUTED;
-        } else if (isFeaturedWifi) {
-            const D2D1_COLOR_F primaryBg = isBtnPress
-                ? Theme::ACCENT_PRESSED
-                : (isBtnHover ? Theme::ACCENT_HOVER : Theme::ACCENT_PRIMARY);
-            draw::FillRoundRect(ui, btnR, kFixBtnRadius, primaryBg);
-            btnTextCol = Theme::TEXT_ON_ACCENT;
-        } else if (isBtnPress) {
-            draw::FillRoundRect(ui, btnR, kFixBtnRadius, Theme::TURBO_PURGE_ICE_PRESSED_BG);
-            draw::DrawRoundRect(ui, btnR, kFixBtnRadius, Theme::TURBO_PURGE_ICE_PRESSED_BORDER, 1.2f);
-            btnTextCol = Theme::TURBO_PURGE_ICE_HOVER_TEXT;
-        } else if (isBtnHover) {
-            FillRoundRectVertCached(ui, brBtnIceHover_, btnR, kFixBtnRadius, Theme::TURBO_PURGE_ICE_HOVER_TOP);
-            draw::DrawRoundRect(ui, btnR, kFixBtnRadius, Theme::TURBO_PURGE_ICE_HOVER_BORDER, 1.2f);
-            draw::DrawLine(
-                ui,
-                btnR.left + kFixBtnRadius,
-                btnR.top + 1.0f,
-                btnR.right - kFixBtnRadius,
-                btnR.top + 1.0f,
-                Theme::TURBO_PURGE_ICE_SHEEN,
-                1.0f
-            );
-            btnTextCol = Theme::TURBO_PURGE_ICE_HOVER_TEXT;
-        } else {
-            FillRoundRectVertCached(ui, brBtnIce_, btnR, kFixBtnRadius, Theme::TURBO_PURGE_ICE_TOP);
-            draw::DrawRoundRect(ui, btnR, kFixBtnRadius, Theme::TURBO_PURGE_ICE_BORDER, 1.2f);
-            draw::DrawLine(
-                ui,
-                btnR.left + kFixBtnRadius,
-                btnR.top + 1.0f,
-                btnR.right - kFixBtnRadius,
-                btnR.top + 1.0f,
-                Theme::TURBO_PURGE_ICE_SHEEN,
-                1.0f
-            );
-        }
-
-        draw::DrawTextClipped(
-            ui,
-            btnLabel,
-            fmtBtn125_ ? fmtBtn125_ : ui.fontSmall,
-            btnR,
-            btnTextCol,
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-        );
-
-        const float textLeft = iconBoxR.right + 12.0f;
-        const float textRight = (std::max)(textLeft + 40.0f, btnR.left - 12.0f);
-
-        float titleRight = textRight;
-        if (isFeaturedWifi && textRight - textLeft > 140.0f) {
-            constexpr float kTagW = 58.0f;
-            const D2D1_RECT_F tagR = D2D1::RectF(textRight - kTagW, cardR.top + 16.0f, textRight, cardR.top + 35.0f);
-            draw::DrawPastelBadge(
-                ui,
-                tagR,
-                L"1-CLICK",
-                Theme::ACCENT_SOFT_BG,
-                Theme::HEADER_PILL_BORDER,
-                Theme::HEADER_PILL_TEXT,
-                6.0f
-            );
-            titleRight = tagR.left - 8.0f;
-        }
-
-        const D2D1_RECT_F titleR = D2D1::RectF(textLeft, cardR.top + 15.0f, titleRight, cardR.top + 36.0f);
-        draw::DrawTextClipped(
-            ui,
-            item.title,
-            fmtCardTitle135_ ? fmtCardTitle135_ : ui.fontCardTitle,
-            titleR,
-            Theme::CARD_BENTO_TITLE,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-        );
-
-        const D2D1_RECT_F descR = D2D1::RectF(textLeft, cardR.top + 38.0f, textRight, cardR.top + 58.0f);
-        draw::DrawTextClipped(
-            ui,
-            item.description,
-            fmtCardDesc115_ ? fmtCardDesc115_ : ui.fontSmall,
-            descR,
-            Theme::CARD_BENTO_DESC,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-        );
     }
 
     ui.rt->PopAxisAlignedClip();
@@ -2954,7 +2967,7 @@ void RepairView::RenderBottomFade(const UiResources& ui, const LayoutMetrics& m)
     if (!ui.rt || !brBottomFade_ || m.maxScroll <= 0.5f) {
         return;
     }
-    const float remaining = m.maxScroll - scroll_.CurrentY();
+    const float remaining = m.maxScroll - scroll_.SnappedY(ui.dpiScale);
     if (remaining <= 1.0f) {
         return;
     }
@@ -3213,7 +3226,7 @@ void RepairView::RenderRestoreMethodModal(const UiResources& ui, const ModalMetr
             const D2D1_RECT_F helperR = D2D1::RectF(textL, r.top + 50.0f, r.right - 14.0f, r.bottom - 6.0f);
             draw::DrawTextClipped(
                 ui,
-                L"Chỉ khả dụng với bản sao lưu VOLT + VSS / VOLT App",
+                L"Chỉ khả dụng với bản sao lưu Sora + VSS / Sora App",
                 ui.fontBadge,
                 helperR,
                 Theme::STATUS_WARN,
@@ -3362,7 +3375,7 @@ void RepairView::RenderCreateBackupModal(const UiResources& ui, const ModalMetri
     const D2D1_RECT_F subR = D2D1::RectF(contentL, titleR.bottom + 6.0f, contentR, titleR.bottom + 26.0f);
     draw::DrawTextClipped(
         ui,
-        L"Sao lưu đồng thời 8 phân hệ VOLT (SHA-256) và Windows VSS.",
+        L"Sao lưu đồng thời 8 phân hệ Sora (SHA-256) và Windows VSS.",
         ui.fontSmall,
         subR,
         Theme::TEXT_SECONDARY,
@@ -3860,7 +3873,6 @@ bool RepairView::OnMouseWheel(float delta, const D2D1_RECT_F& bounds) {
     }
 
     const LayoutMetrics m = ComputeLayout(bounds);
-    const float notches = (std::fabs(delta) > 20.0f) ? (delta / 120.0f) : delta;
 
     if (activeMode_ == 0) {
         tableScroll_.SetMaxScroll(m.tableMaxScroll);
@@ -3872,8 +3884,11 @@ bool RepairView::OnMouseWheel(float delta, const D2D1_RECT_F& bounds) {
             return false;
         }
         const float prevTarget = tableScroll_.TargetY();
-        tableScroll_.OnWheelNotches(notches);
-        return tableScroll_.IsAnimating() || (std::fabs(tableScroll_.TargetY() - prevTarget) >= 0.25f);
+        const float prevCur = tableScroll_.CurrentY();
+        tableScroll_.OnWheelDelta(delta);
+        return tableScroll_.IsAnimating() ||
+               (std::fabs(tableScroll_.TargetY() - prevTarget) >= 0.05f) ||
+               (std::fabs(tableScroll_.CurrentY() - prevCur) >= 0.05f);
     }
 
     scroll_.SetMaxScroll(m.maxScroll);
@@ -3886,8 +3901,11 @@ bool RepairView::OnMouseWheel(float delta, const D2D1_RECT_F& bounds) {
     }
 
     const float prevTarget = scroll_.TargetY();
-    scroll_.OnWheelNotches(notches);
-    return scroll_.IsAnimating() || (std::fabs(scroll_.TargetY() - prevTarget) >= 0.25f);
+    const float prevCur = scroll_.CurrentY();
+    scroll_.OnWheelDelta(delta);
+    return scroll_.IsAnimating() ||
+           (std::fabs(scroll_.TargetY() - prevTarget) >= 0.05f) ||
+           (std::fabs(scroll_.CurrentY() - prevCur) >= 0.05f);
 }
 
 bool RepairView::OnChar(wchar_t ch) {

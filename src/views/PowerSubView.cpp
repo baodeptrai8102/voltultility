@@ -43,7 +43,7 @@ struct PresetMeta {
 constexpr std::array<PresetMeta, 4> kPresets = {{
     {
         PowerPlanPreset::UltimatePerformance,
-        L"VOLT Hiệu năng tối đa",
+        L"Sora Hiệu năng tối đa",
         L"Mở khóa toàn bộ hiệu năng CPU/GPU & giảm trễ tối đa."
     },
     {
@@ -206,14 +206,19 @@ void DrawTextTrimmed(const UiResources& ui,
     const DWRITE_PARAGRAPH_ALIGNMENT prevV = format->GetParagraphAlignment();
     format->SetTextAlignment(hAlign);
     format->SetParagraphAlignment(vAlign);
+    const D2D1_RECT_F drawRect = ui.isScrolling ? draw::SnapRect(ui, rect) : rect;
+    const D2D1_DRAW_TEXT_OPTIONS opts = ui.isScrolling
+        ? D2D1_DRAW_TEXT_OPTIONS_CLIP
+        : (D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_NO_SNAP);
     ui.brush->SetColor(effective);
     ui.rt->DrawText(
         text.data(),
         static_cast<UINT32>(text.size()),
         format,
-        rect,
+        drawRect,
         ui.brush,
-        D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        opts,
+        DWRITE_MEASURING_MODE_NATURAL);
     format->SetTextAlignment(prevH);
     format->SetParagraphAlignment(prevV);
 }
@@ -905,33 +910,90 @@ void PowerSubView::Render(const UiResources& ui, const D2D1_RECT_F& contentBound
     EnsureCachedResources(ui);
     icons::EnsureResources(ui.factory);
 
-    const LayoutMetrics m = ComputeLayout(contentBounds);
+    const float preClampY = scroll_.CurrentY();
+    LayoutMetrics m = ComputeLayout(contentBounds);
     scroll_.SetMaxScroll(m.maxScroll);
+
+    const float snappedY = scroll_.SnappedY(ui.dpiScale);
+    const float dy = preClampY - snappedY;
+    if (std::fabs(dy) > 0.0001f) {
+        auto shiftY = [dy](D2D1_RECT_F& r) noexcept {
+            if (r.bottom > r.top) {
+                r.top += dy;
+                r.bottom += dy;
+            }
+        };
+        shiftY(m.block01Rect);
+        for (auto& r : m.presetCards) {
+            shiftY(r);
+        }
+        shiftY(m.block02Rect);
+        shiftY(m.block02LeftHeader);
+        shiftY(m.block02RightHeader);
+        for (auto& r : m.dropdownLabels) {
+            shiftY(r);
+        }
+        for (auto& r : m.dropdownRects) {
+            shiftY(r);
+        }
+        shiftY(m.block03Rect);
+        for (auto& r : m.boostCards) {
+            shiftY(r);
+        }
+        if (IsPopupOpen()) {
+            shiftY(m.popupRect);
+            for (auto& r : m.popupItemRects) {
+                shiftY(r);
+            }
+        }
+    }
+    if (m.maxScroll > 0.5f) {
+        const float trackH = (std::max)(20.0f, m.scrollTrack.bottom - m.scrollTrack.top);
+        const float vpH = (std::max)(1.0f, m.scrollViewport.bottom - m.scrollViewport.top);
+        const float visRatio = (std::clamp)(vpH / (std::max)(vpH, m.contentHeight), 0.16f, 1.0f);
+        const float thumbH = (std::max)(30.0f, trackH * visRatio);
+        const float ratio = (std::clamp)(snappedY / m.maxScroll, 0.0f, 1.0f);
+        const float thumbTop = m.scrollTrack.top + (trackH - thumbH) * ratio;
+        m.scrollThumb = D2D1::RectF(m.scrollTrack.left, thumbTop, m.scrollTrack.right, thumbTop + thumbH);
+    }
 
     RenderHeader(ui, m);
 
-    // Clipped scrollable blocks (ALIASED mode — ZERO PushLayer!)
+    // Clipped scrollable blocks (ALIASED mode + ScopedScrollTextMode — ZERO PushLayer!)
     ui.rt->PushAxisAlignedClip(m.scrollViewport, D2D1_ANTIALIAS_MODE_ALIASED);
+    {
+        draw::ScopedScrollTextMode scrollMode(ui, scroll_.IsAnimating());
+        const UiResources scrollUi = scrollMode.MakeUi(ui);
+        auto inVp = [&](const D2D1_RECT_F& r) noexcept {
+            return r.bottom >= m.scrollViewport.top - 4.0f && r.top <= m.scrollViewport.bottom + 4.0f;
+        };
 
-    RenderBlock01Presets(ui, m);
-    RenderBlock02Timeouts(ui, m);
-    RenderBlock03BoostModes(ui, m);
+        if (inVp(m.block01Rect)) {
+            RenderBlock01Presets(scrollUi, m);
+        }
+        if (inVp(m.block02Rect)) {
+            RenderBlock02Timeouts(scrollUi, m);
+        }
+        if (inVp(m.block03Rect)) {
+            RenderBlock03BoostModes(scrollUi, m);
+        }
 
-    if (brBottomFade_ && m.maxScroll > 0.5f) {
-        const float rem = m.maxScroll - scroll_.CurrentY();
-        if (rem > 1.0f) {
-            const float strength = (std::clamp)(rem / kBottomFadeH, 0.0f, 1.0f) *
-                                   (std::clamp)(ui.contentAlpha, 0.0f, 1.0f);
-            if (strength > 0.005f) {
-                const D2D1_RECT_F fadeR = D2D1::RectF(
-                    m.scrollViewport.left,
-                    (std::max)(m.scrollViewport.top, m.scrollViewport.bottom - kBottomFadeH),
-                    m.scrollViewport.right,
-                    m.scrollViewport.bottom);
-                brBottomFade_->SetStartPoint(D2D1::Point2F(fadeR.left, fadeR.top));
-                brBottomFade_->SetEndPoint(D2D1::Point2F(fadeR.left, fadeR.bottom));
-                brBottomFade_->SetOpacity(strength);
-                ui.rt->FillRectangle(fadeR, brBottomFade_);
+        if (brBottomFade_ && m.maxScroll > 0.5f) {
+            const float rem = m.maxScroll - snappedY;
+            if (rem > 1.0f) {
+                const float strength = (std::clamp)(rem / kBottomFadeH, 0.0f, 1.0f) *
+                                       (std::clamp)(scrollUi.contentAlpha, 0.0f, 1.0f);
+                if (strength > 0.005f) {
+                    const D2D1_RECT_F fadeR = D2D1::RectF(
+                        m.scrollViewport.left,
+                        (std::max)(m.scrollViewport.top, m.scrollViewport.bottom - kBottomFadeH),
+                        m.scrollViewport.right,
+                        m.scrollViewport.bottom);
+                    brBottomFade_->SetStartPoint(D2D1::Point2F(fadeR.left, fadeR.top));
+                    brBottomFade_->SetEndPoint(D2D1::Point2F(fadeR.left, fadeR.bottom));
+                    brBottomFade_->SetOpacity(strength);
+                    scrollUi.rt->FillRectangle(fadeR, brBottomFade_);
+                }
             }
         }
     }
@@ -1557,10 +1619,12 @@ bool PowerSubView::OnMouseWheel(float delta, const D2D1_RECT_F& contentBounds) {
         return false;
     }
 
-    const float notches = (std::fabs(delta) > 20.0f) ? (delta / 120.0f) : delta;
     const float prevTarget = scroll_.TargetY();
-    scroll_.OnWheelNotches(notches);
-    return scroll_.IsAnimating() || (std::fabs(scroll_.TargetY() - prevTarget) >= 0.25f);
+    const float prevCur = scroll_.CurrentY();
+    scroll_.OnWheelDelta(delta);
+    return scroll_.IsAnimating() ||
+           (std::fabs(scroll_.TargetY() - prevTarget) >= 0.05f) ||
+           (std::fabs(scroll_.CurrentY() - prevCur) >= 0.05f);
 }
 
 bool PowerSubView::OnKeyDown(WPARAM vk) {

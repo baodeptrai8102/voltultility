@@ -857,7 +857,7 @@ bool IsTurboCoreProtectedProcess(const std::wstring& exeName) noexcept {
         return false;
     }
 
-    static constexpr std::array<std::wstring_view, 20> kTurboCoreProcesses = {
+    static constexpr std::array<std::wstring_view, 21> kTurboCoreProcesses = {
         L"System",
         L"Registry",
         L"wininit",
@@ -867,6 +867,7 @@ bool IsTurboCoreProtectedProcess(const std::wstring& exeName) noexcept {
         L"explorer",
         L"Memory Compression",
         L"ctfmon",
+        L"SoraUtility",
         L"VOLT",
         L"vgtray",
         L"vgc",

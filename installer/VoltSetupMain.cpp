@@ -380,7 +380,7 @@ std::wstring GetDefaultInstallDir() {
         pf = L"C:\\Program Files";
     }
     pf = TrimTrailingSlashes(pf);
-    return pf + L"\\VOLT Engine";
+    return pf + L"\\Sora Utility";
 }
 
 bool IsUnsafeProtectedDir(const std::wstring& rawDir) {
@@ -433,7 +433,11 @@ bool IsSafeUninstallTargetDir(const std::wstring& dir) {
     const std::wstring low = ToLowerCopy(TrimTrailingSlashes(dir));
     const std::filesystem::path p(low);
     const std::wstring leaf = p.filename().wstring();
-    if (leaf.find(L"volt") != std::wstring::npos) {
+    if (leaf.find(L"sora") != std::wstring::npos || leaf.find(L"volt") != std::wstring::npos) {
+        return true;
+    }
+    const std::wstring soraExe = TrimTrailingSlashes(dir) + L"\\SoraUtility.exe";
+    if (::GetFileAttributesW(soraExe.c_str()) != INVALID_FILE_ATTRIBUTES) {
         return true;
     }
     const std::wstring voltExe = TrimTrailingSlashes(dir) + L"\\VOLT.exe";
@@ -597,7 +601,11 @@ BOOL CALLBACK EnumClosePidWindowsProc(HWND hwnd, LPARAM lParam) {
 
 void CloseRunningVoltProcesses(const std::wstring& targetInstallDir) {
     const DWORD selfPid = ::GetCurrentProcessId();
-    const std::wstring targetExeLow =
+    const std::wstring targetSoraLow =
+        targetInstallDir.empty()
+            ? std::wstring{}
+            : ToLowerCopy(TrimTrailingSlashes(targetInstallDir) + L"\\sorautility.exe");
+    const std::wstring targetVoltLow =
         targetInstallDir.empty()
             ? std::wstring{}
             : ToLowerCopy(TrimTrailingSlashes(targetInstallDir) + L"\\volt.exe");
@@ -616,18 +624,19 @@ void CloseRunningVoltProcesses(const std::wstring& targetInstallDir) {
                 continue;
             }
             const std::wstring exeLow = ToLowerCopy(pe.szExeFile);
-            if (exeLow == L"volt.exe") {
+            if (exeLow == L"sorautility.exe" || exeLow == L"volt.exe") {
                 pidsToClose.push_back(pe.th32ProcessID);
                 continue;
             }
-            if (!targetExeLow.empty()) {
+            if (!targetSoraLow.empty()) {
                 ScopedHandle hProbe(::OpenProcess(
                     PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID));
                 if (hProbe) {
                     wchar_t imgPath[MAX_PATH * 2] = {};
                     DWORD imgLen = static_cast<DWORD>(std::size(imgPath));
                     if (::QueryFullProcessImageNameW(hProbe.Get(), 0, imgPath, &imgLen)) {
-                        if (ToLowerCopy(imgPath) == targetExeLow) {
+                        const std::wstring imgLow = ToLowerCopy(imgPath);
+                        if (imgLow == targetSoraLow || imgLow == targetVoltLow) {
                             pidsToClose.push_back(pe.th32ProcessID);
                         }
                     }
@@ -657,7 +666,11 @@ void CloseRunningVoltProcesses(const std::wstring& targetInstallDir) {
 
 bool HasRunningVoltProcesses(const std::wstring& targetInstallDir) {
     const DWORD selfPid = ::GetCurrentProcessId();
-    const std::wstring targetExeLow =
+    const std::wstring targetSoraLow =
+        targetInstallDir.empty()
+            ? std::wstring{}
+            : ToLowerCopy(TrimTrailingSlashes(targetInstallDir) + L"\\sorautility.exe");
+    const std::wstring targetVoltLow =
         targetInstallDir.empty()
             ? std::wstring{}
             : ToLowerCopy(TrimTrailingSlashes(targetInstallDir) + L"\\volt.exe");
@@ -674,17 +687,19 @@ bool HasRunningVoltProcesses(const std::wstring& targetInstallDir) {
             if (pe.th32ProcessID == selfPid || pe.th32ProcessID == 0) {
                 continue;
             }
-            if (ToLowerCopy(pe.szExeFile) == L"volt.exe") {
+            const std::wstring exeLow = ToLowerCopy(pe.szExeFile);
+            if (exeLow == L"sorautility.exe" || exeLow == L"volt.exe") {
                 return true;
             }
-            if (!targetExeLow.empty()) {
+            if (!targetSoraLow.empty()) {
                 ScopedHandle hProbe(::OpenProcess(
                     PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID));
                 if (hProbe) {
                     wchar_t imgPath[MAX_PATH * 2] = {};
                     DWORD imgLen = static_cast<DWORD>(std::size(imgPath));
                     if (::QueryFullProcessImageNameW(hProbe.Get(), 0, imgPath, &imgLen)) {
-                        if (ToLowerCopy(imgPath) == targetExeLow) {
+                        const std::wstring imgLow = ToLowerCopy(imgPath);
+                        if (imgLow == targetSoraLow || imgLow == targetVoltLow) {
                             return true;
                         }
                     }
@@ -796,13 +811,13 @@ bool RegisterUninstallEntry(const std::wstring& installDir, DWORD estimatedKb) n
     }
 
     const std::wstring dir = TrimTrailingSlashes(installDir);
-    const std::wstring exePath = dir + L"\\VOLT.exe";
+    const std::wstring exePath = dir + L"\\SoraUtility.exe";
     const std::wstring uninstallCmd = L"\"" + dir + L"\\Uninstall.exe\" --uninstall";
 
     bool ok = true;
     ok = RegSetStringValue(hKey.Get(), L"DisplayName", volt::kAppFullTitle) && ok;
     ok = RegSetStringValue(hKey.Get(), L"DisplayVersion", volt::kVoltVersionFull) && ok;
-    ok = RegSetStringValue(hKey.Get(), L"Publisher", L"VOLT Engine") && ok;
+    ok = RegSetStringValue(hKey.Get(), L"Publisher", volt::kAppBrandName) && ok;
     ok = RegSetStringValue(hKey.Get(), L"InstallLocation", dir) && ok;
     ok = RegSetStringValue(hKey.Get(), L"DisplayIcon", exePath) && ok;
     ok = RegSetStringValue(hKey.Get(), L"UninstallString", uninstallCmd) && ok;
@@ -834,6 +849,71 @@ std::wstring ReadInstalledLocationFromReg() {
     return {};
 }
 
+void MigrateStartupRegistryIfPresent(const std::wstring& newExePath) noexcept {
+    if (newExePath.empty()) {
+        return;
+    }
+    ScopedRegKey hKey;
+    if (::RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+            0,
+            KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_WOW64_64KEY,
+            hKey.Put()) != ERROR_SUCCESS ||
+        !hKey) {
+        return;
+    }
+
+    static constexpr const wchar_t* kCandidateValues[3] = {
+        L"SoraUtility",
+        L"VOLT",
+        L"VOLT_Optimizer",
+    };
+
+    bool foundExisting = false;
+    bool keepMinimized = false;
+    for (const wchar_t* valName : kCandidateValues) {
+        wchar_t buf[MAX_PATH * 4] = {};
+        DWORD type = 0;
+        DWORD cb = sizeof(buf);
+        if (::RegQueryValueExW(
+                hKey.Get(), valName, nullptr, &type, reinterpret_cast<BYTE*>(buf), &cb) == ERROR_SUCCESS &&
+            (type == REG_SZ || type == REG_EXPAND_SZ)) {
+            foundExisting = true;
+            if (ToLowerCopy(buf).find(L"--minimized") != std::wstring::npos) {
+                keepMinimized = true;
+            }
+            break;
+        }
+    }
+
+    if (foundExisting) {
+        const std::wstring newCmd = keepMinimized
+            ? (L"\"" + newExePath + L"\" --minimized")
+            : (L"\"" + newExePath + L"\"");
+        if (RegSetStringValue(hKey.Get(), L"SoraUtility", newCmd)) {
+            ::RegDeleteValueW(hKey.Get(), L"VOLT");
+            ::RegDeleteValueW(hKey.Get(), L"VOLT_Optimizer");
+        }
+    }
+}
+
+void RemoveStartupRegistryEntries() noexcept {
+    ScopedRegKey hKey;
+    if (::RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+            0,
+            KEY_SET_VALUE | KEY_WOW64_64KEY,
+            hKey.Put()) != ERROR_SUCCESS ||
+        !hKey) {
+        return;
+    }
+    ::RegDeleteValueW(hKey.Get(), L"SoraUtility");
+    ::RegDeleteValueW(hKey.Get(), L"VOLT");
+    ::RegDeleteValueW(hKey.Get(), L"VOLT_Optimizer");
+}
+
 // ============================================================================
 // Shared 5-Step Real Install Pipeline (Used by BOTH GUI Stage 3 & --selftest)
 // ============================================================================
@@ -852,6 +932,7 @@ struct InstallStepSnapshot {
     std::wstring statusText;
     bool completed = false;
     bool succeeded = false;
+    bool upgradedFromLegacyVolt = false;
     std::wstring errorText;
     std::wstring cleanupDetail;
 };
@@ -889,8 +970,28 @@ bool RunInstallPipeline(const InstallPipelineOptions& opts,
         return fail(L"Thư mục cài đặt không hợp lệ hoặc nằm trong vùng hệ thống được bảo vệ.");
     }
 
+    // If GUI-installing over a legacy "...\VOLT Engine" install, migrate config/ and clean up old folder
+    std::wstring legacyGuiSourceDir;
+    bool hadLegacyVoltBinary =
+        (::GetFileAttributesW((cleanDir + L"\\VOLT.exe").c_str()) != INVALID_FILE_ATTRIBUTES);
+    if (!opts.isSelfTest && !opts.isSilentUpgrade) {
+        const std::wstring prevRegDir = TrimTrailingSlashes(TrimWhitespace(ReadInstalledLocationFromReg()));
+        if (!prevRegDir.empty()) {
+            if (::GetFileAttributesW((prevRegDir + L"\\VOLT.exe").c_str()) != INVALID_FILE_ATTRIBUTES) {
+                hadLegacyVoltBinary = true;
+            }
+            if (ToLowerCopy(prevRegDir) != ToLowerCopy(cleanDir)) {
+                const std::wstring prevLeaf = ToLowerCopy(std::filesystem::path(prevRegDir).filename().wstring());
+                if ((prevLeaf == L"volt engine" || prevLeaf == L"volt") && IsSafeUninstallTargetDir(prevRegDir)) {
+                    legacyGuiSourceDir = prevRegDir;
+                }
+            }
+        }
+    }
+    snap.upgradedFromLegacyVolt = !legacyGuiSourceDir.empty() || hadLegacyVoltBinary;
+
     // Step 1: Create directory & close running VOLT.exe
-    emit(0, 0.08f, L"Đang tạo thư mục cài đặt và đóng tiến trình VOLT cũ (nếu có)...");
+    emit(0, 0.08f, L"Đang tạo thư mục cài đặt và đóng tiến trình cũ (nếu có)...");
     {
         std::error_code ec;
         std::filesystem::create_directories(cleanDir, ec);
@@ -898,22 +999,35 @@ bool RunInstallPipeline(const InstallPipelineOptions& opts,
             return fail(L"Không thể tạo thư mục đích: " + cleanDir);
         }
         CloseRunningVoltProcesses(cleanDir);
+        if (!legacyGuiSourceDir.empty()) {
+            CloseRunningVoltProcesses(legacyGuiSourceDir);
+            const std::filesystem::path oldCfg = std::filesystem::path(legacyGuiSourceDir) / L"config";
+            const std::filesystem::path newCfg = std::filesystem::path(cleanDir) / L"config";
+            if (std::filesystem::exists(oldCfg, ec) && std::filesystem::is_directory(oldCfg, ec)) {
+                std::filesystem::copy(
+                    oldCfg,
+                    newCfg,
+                    std::filesystem::copy_options::recursive |
+                        std::filesystem::copy_options::skip_existing,
+                    ec);
+            }
+        }
     }
     emit(0, 0.18f, L"Thư mục cài đặt đã sẵn sàng.");
 
-    // Step 2: Atomically extract VOLT.exe & default auth_config.json
+    // Step 2: Atomically extract SoraUtility.exe & default configs
     emit(1, 0.25f, std::wstring(L"Đang giải nén ") + volt::kAppFullTitle + L" (Ghi nguyên tử an toàn)...");
     const void* voltPtr = nullptr;
     size_t voltSize = 0;
     if (!LoadEmbeddedResource(IDR_VOLT_EXE_PAYLOAD, voltPtr, voltSize) || voltSize < 65536u) {
-        return fail(L"Không tìm thấy gói dữ liệu VOLT.exe hợp lệ bên trong bộ cài.");
+        return fail(L"Không tìm thấy gói dữ liệu SoraUtility.exe hợp lệ bên trong bộ cài.");
     }
     const auto* mz = static_cast<const uint8_t*>(voltPtr);
     if (mz[0] != 'M' || mz[1] != 'Z') {
-        return fail(L"Dữ liệu VOLT.exe nhúng không đúng định dạng tệp thực thi PE.");
+        return fail(L"Dữ liệu SoraUtility.exe nhúng không đúng định dạng tệp thực thi PE.");
     }
 
-    const std::wstring destExePath = cleanDir + L"\\VOLT.exe";
+    const std::wstring destExePath = cleanDir + L"\\SoraUtility.exe";
     std::wstring writeErr;
     bool wroteExe = false;
     const int maxWriteTries = opts.isSilentUpgrade ? 6 : 1;
@@ -927,8 +1041,11 @@ bool RunInstallPipeline(const InstallPipelineOptions& opts,
         }
     }
     if (!wroteExe) {
-        return fail(L"Không thể giải nén VOLT.exe: " + writeErr);
+        return fail(L"Không thể giải nén SoraUtility.exe: " + writeErr);
     }
+    // Remove legacy VOLT.exe binary inside target dir if upgrading in place
+    ::DeleteFileW((cleanDir + L"\\VOLT.exe").c_str());
+    ::DeleteFileW((cleanDir + L"\\VOLT.exe.bak").c_str());
     emit(1, 0.44f, L"Đang khởi tạo cấu hình mặc định...");
 
     const std::wstring destAuthCfgPath = cleanDir + L"\\config\\auth_config.json";
@@ -956,26 +1073,31 @@ bool RunInstallPipeline(const InstallPipelineOptions& opts,
     emit(2, 0.60f, L"Đang tạo lối tắt truy cập nhanh...");
     const std::wstring shortcutDesc = std::wstring(volt::kAppFullTitle) + L" — Windows Performance & Hybrid VSS";
     if (opts.isSelfTest) {
-        const std::wstring testLnk = cleanDir + L"\\VOLT Engine.lnk";
+        const std::wstring testLnk = cleanDir + L"\\Sora Utility.lnk";
         if (!CreateShellShortcutLnk(
                 destExePath,
                 cleanDir,
                 testLnk,
                 shortcutDesc,
                 destExePath)) {
-            return fail(L"Không thể tạo lối tắt kiểm thử VOLT Engine.lnk.");
+            return fail(L"Không thể tạo lối tắt kiểm thử Sora Utility.lnk.");
         }
     } else {
         if (opts.createDesktopShortcut) {
-            std::wstring desktop = GetKnownFolderPathStr(FOLDERID_Desktop);
-            if (desktop.empty()) {
-                desktop = GetKnownFolderPathStr(FOLDERID_PublicDesktop);
+            const std::wstring userDesktop = GetKnownFolderPathStr(FOLDERID_Desktop);
+            const std::wstring publicDesktop = GetKnownFolderPathStr(FOLDERID_PublicDesktop);
+            if (!userDesktop.empty()) {
+                ::DeleteFileW((TrimTrailingSlashes(userDesktop) + L"\\VOLT Engine.lnk").c_str());
             }
+            if (!publicDesktop.empty()) {
+                ::DeleteFileW((TrimTrailingSlashes(publicDesktop) + L"\\VOLT Engine.lnk").c_str());
+            }
+            const std::wstring desktop = !userDesktop.empty() ? userDesktop : publicDesktop;
             if (!desktop.empty()) {
                 CreateShellShortcutLnk(
                     destExePath,
                     cleanDir,
-                    TrimTrailingSlashes(desktop) + L"\\VOLT Engine.lnk",
+                    TrimTrailingSlashes(desktop) + L"\\Sora Utility.lnk",
                     shortcutDesc,
                     destExePath);
             }
@@ -983,8 +1105,11 @@ bool RunInstallPipeline(const InstallPipelineOptions& opts,
         if (opts.createStartMenuShortcut) {
             const std::wstring commonPrograms = GetKnownFolderPathStr(FOLDERID_CommonPrograms);
             if (!commonPrograms.empty()) {
+                std::error_code legacyEc;
+                std::filesystem::remove_all(
+                    TrimTrailingSlashes(commonPrograms) + L"\\VOLT Engine", legacyEc);
                 const std::wstring startLnk =
-                    TrimTrailingSlashes(commonPrograms) + L"\\VOLT Engine\\VOLT Engine.lnk";
+                    TrimTrailingSlashes(commonPrograms) + L"\\Sora Utility\\Sora Utility.lnk";
                 CreateShellShortcutLnk(
                     destExePath,
                     cleanDir,
@@ -993,11 +1118,14 @@ bool RunInstallPipeline(const InstallPipelineOptions& opts,
                     destExePath);
             }
         }
+        if (opts.createDesktopShortcut || opts.createStartMenuShortcut) {
+            ::SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+        }
     }
     emit(2, 0.72f, L"Đã hoàn tất tạo lối tắt.");
 
     // Step 4: Copy Uninstall.exe & register Uninstall\VOLTEngine_v3
-    emit(3, 0.78f, L"Đang đăng ký VOLT Engine với Windows Apps & Features...");
+    emit(3, 0.78f, L"Đang đăng ký Sora Utility với Windows Apps & Features...");
     const std::wstring runningExe = GetRunningExePath();
     const std::wstring uninstallExePath = cleanDir + L"\\Uninstall.exe";
     if (!runningExe.empty() && ToLowerCopy(runningExe) != ToLowerCopy(uninstallExePath)) {
@@ -1015,6 +1143,18 @@ bool RunInstallPipeline(const InstallPipelineOptions& opts,
 
     if (!RegisterUninstallEntry(cleanDir, estimatedKb)) {
         return fail(L"Không thể ghi khóa đăng ký gỡ cài đặt trong HKLM (cần quyền Administrator).");
+    }
+    if (!opts.isSelfTest) {
+        MigrateStartupRegistryIfPresent(destExePath);
+    }
+    if (!legacyGuiSourceDir.empty()) {
+        std::error_code ec;
+        ::DeleteFileW((legacyGuiSourceDir + L"\\VOLT.exe").c_str());
+        ::DeleteFileW((legacyGuiSourceDir + L"\\VOLT.exe.bak").c_str());
+        ::DeleteFileW((legacyGuiSourceDir + L"\\Uninstall.exe").c_str());
+        std::filesystem::remove_all(std::filesystem::path(legacyGuiSourceDir) / L"config", ec);
+        std::filesystem::remove_all(std::filesystem::path(legacyGuiSourceDir) / L"tools", ec);
+        ::RemoveDirectoryW(legacyGuiSourceDir.c_str());
     }
     emit(3, 0.88f, L"Đã đăng ký ứng dụng với hệ thống Windows.");
 
@@ -1072,31 +1212,39 @@ int RunUninstallMode() {
 
     CloseRunningVoltProcesses(installDir);
 
-    // Remove Desktop shortcuts (user + public)
+    // Remove Desktop shortcuts (user + public, both current and legacy)
     const std::wstring userDesktop = GetKnownFolderPathStr(FOLDERID_Desktop);
     if (!userDesktop.empty()) {
+        ::DeleteFileW((TrimTrailingSlashes(userDesktop) + L"\\Sora Utility.lnk").c_str());
         ::DeleteFileW((TrimTrailingSlashes(userDesktop) + L"\\VOLT Engine.lnk").c_str());
     }
     const std::wstring publicDesktop = GetKnownFolderPathStr(FOLDERID_PublicDesktop);
     if (!publicDesktop.empty()) {
+        ::DeleteFileW((TrimTrailingSlashes(publicDesktop) + L"\\Sora Utility.lnk").c_str());
         ::DeleteFileW((TrimTrailingSlashes(publicDesktop) + L"\\VOLT Engine.lnk").c_str());
     }
 
-    // Remove Start Menu shortcut folder
+    // Remove Start Menu shortcut folders (both current and legacy)
     const std::wstring commonPrograms = GetKnownFolderPathStr(FOLDERID_CommonPrograms);
     if (!commonPrograms.empty()) {
         std::error_code ec;
         std::filesystem::remove_all(
+            TrimTrailingSlashes(commonPrograms) + L"\\Sora Utility", ec);
+        std::filesystem::remove_all(
             TrimTrailingSlashes(commonPrograms) + L"\\VOLT Engine", ec);
     }
 
-    // Remove Uninstall registry entry
+    // Remove Uninstall & Startup registry entries
     ::RegDeleteTreeW(HKEY_LOCAL_MACHINE, kUninstallRegSubKey);
+    RemoveStartupRegistryEntries();
 
-    // Remove VOLT.exe (NEVER touch %ProgramData%\VOLT_Engine\vss_vault)
+    // Remove SoraUtility.exe & legacy VOLT.exe (NEVER touch %ProgramData%\VOLT_Engine\vss_vault)
     if (IsSafeUninstallTargetDir(installDir)) {
+        ::DeleteFileW((installDir + L"\\SoraUtility.exe").c_str());
         ::DeleteFileW((installDir + L"\\VOLT.exe").c_str());
+        ::DeleteFileW((installDir + L"\\VOLT.exe.bak").c_str());
     }
+    ::SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
 
     const std::wstring doneMsg =
         std::wstring(L"Đã gỡ cài đặt ") + volt::kAppFullTitle + L" thành công!\n\n"
@@ -1204,8 +1352,8 @@ int RunSelfTestMode(const std::wstring& requestedDir) {
     appendLog(std::string("Stage3_InstallPipeline: ") + (pipelinePass ? "PASS" : "FAIL") +
               (finalSnap.errorText.empty() ? "" : (" (" + WideToUtf8(finalSnap.errorText) + ")")));
 
-    // 3. Verify extracted VOLT.exe (> 1 MB, valid 'M','Z' PE)
-    const std::wstring extractedExe = testDir + L"\\VOLT.exe";
+    // 3. Verify extracted SoraUtility.exe (> 1 MB, valid 'M','Z' PE)
+    const std::wstring extractedExe = testDir + L"\\SoraUtility.exe";
     bool exeValidPass = false;
     uint64_t exeBytes = 0;
     {
@@ -1259,7 +1407,7 @@ int RunSelfTestMode(const std::wstring& requestedDir) {
     appendLog(std::string("Verify_UpdateConfigJson: ") + (updateConfigPass ? "PASS" : "FAIL"));
 
     // 5. Verify .lnk shortcut created
-    const std::wstring lnkPath = testDir + L"\\VOLT Engine.lnk";
+    const std::wstring lnkPath = testDir + L"\\Sora Utility.lnk";
     bool lnkPass = false;
     {
         std::error_code ec;
@@ -1347,26 +1495,87 @@ int RunSelfTestMode(const std::wstring& requestedDir) {
 int RunSilentUpgradeMode(const std::wstring& requestedDir) {
     ScopedComInit comInit;
 
-    std::wstring targetDir = TrimTrailingSlashes(TrimWhitespace(requestedDir));
-    if (targetDir.empty()) {
-        targetDir = TrimTrailingSlashes(TrimWhitespace(ReadInstalledLocationFromReg()));
+    std::wstring sourceDir = TrimTrailingSlashes(TrimWhitespace(requestedDir));
+    if (sourceDir.empty()) {
+        sourceDir = TrimTrailingSlashes(TrimWhitespace(ReadInstalledLocationFromReg()));
     }
-    if (targetDir.empty()) {
-        targetDir = GetDefaultInstallDir();
+    if (sourceDir.empty()) {
+        sourceDir = GetDefaultInstallDir();
     }
-    if (IsUnsafeProtectedDir(targetDir)) {
+    if (IsUnsafeProtectedDir(sourceDir)) {
         return 1;
     }
 
-    // 1. Wait briefly for old VOLT.exe to exit cleanly, then close any lingering tray instance
-    WaitForRunningVoltToExit(targetDir, 4500u);
+    // Automatically migrate legacy "...\VOLT Engine" / "...\VOLT" folder -> "...\Sora Utility"
+    std::wstring targetDir = sourceDir;
+    bool migratingLegacyDir = false;
+    {
+        const std::filesystem::path srcPath(sourceDir);
+        const std::wstring leafLow = ToLowerCopy(srcPath.filename().wstring());
+        if (leafLow == L"volt engine" || leafLow == L"volt") {
+            const std::wstring parentDir = TrimTrailingSlashes(srcPath.parent_path().wstring());
+            if (!parentDir.empty()) {
+                const std::wstring candidate = parentDir + L"\\Sora Utility";
+                if (!IsUnsafeProtectedDir(candidate) &&
+                    ToLowerCopy(candidate) != ToLowerCopy(sourceDir)) {
+                    targetDir = candidate;
+                    migratingLegacyDir = true;
+                }
+            }
+        }
+    }
 
-    // 2. Atomically extract VOLT.exe, preserve config/* & %ProgramData%\VOLT_Engine\vss_vault\,
-    //    update Uninstall.exe & HKLM Uninstall\VOLTEngine_v3\DisplayVersion -> kVoltVersionFull
+    // 1. Wait cleanly for old VOLT.exe / SoraUtility.exe to exit and release its single-instance mutex
+    const bool hadLegacyVoltBinary =
+        (::GetFileAttributesW((sourceDir + L"\\VOLT.exe").c_str()) != INVALID_FILE_ATTRIBUTES);
+    WaitForRunningVoltToExit(sourceDir, 8000u);
+    if (migratingLegacyDir) {
+        WaitForRunningVoltToExit(targetDir, 2000u);
+    }
+
+    // 2. Preserve user config/ & tools/ into the new "Sora Utility" folder before extracting
+    if (migratingLegacyDir) {
+        std::error_code ec;
+        std::filesystem::create_directories(targetDir, ec);
+        const std::filesystem::path oldCfg = std::filesystem::path(sourceDir) / L"config";
+        const std::filesystem::path newCfg = std::filesystem::path(targetDir) / L"config";
+        if (std::filesystem::exists(oldCfg, ec) && std::filesystem::is_directory(oldCfg, ec)) {
+            std::filesystem::copy(
+                oldCfg,
+                newCfg,
+                std::filesystem::copy_options::recursive |
+                    std::filesystem::copy_options::overwrite_existing,
+                ec);
+        }
+        const std::filesystem::path oldTools = std::filesystem::path(sourceDir) / L"tools";
+        const std::filesystem::path newTools = std::filesystem::path(targetDir) / L"tools";
+        if (std::filesystem::exists(oldTools, ec) && std::filesystem::is_directory(oldTools, ec)) {
+            std::filesystem::copy(
+                oldTools,
+                newTools,
+                std::filesystem::copy_options::recursive |
+                    std::filesystem::copy_options::skip_existing,
+                ec);
+        }
+    }
+
+    auto pathExists = [](const std::wstring& p) noexcept -> bool {
+        return !p.empty() && ::GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES;
+    };
+    const std::wstring userDesk = TrimTrailingSlashes(GetKnownFolderPathStr(FOLDERID_Desktop));
+    const std::wstring pubDesk = TrimTrailingSlashes(GetKnownFolderPathStr(FOLDERID_PublicDesktop));
+
+    const bool hadDesktopLnk =
+        (!userDesk.empty() && (pathExists(userDesk + L"\\VOLT Engine.lnk") ||
+                               pathExists(userDesk + L"\\Sora Utility.lnk"))) ||
+        (!pubDesk.empty() && (pathExists(pubDesk + L"\\VOLT Engine.lnk") ||
+                              pathExists(pubDesk + L"\\Sora Utility.lnk")));
+
+    // 3. Atomically extract SoraUtility.exe, refresh shortcuts/icon, update Uninstall & Startup Registry
     InstallPipelineOptions opts{};
     opts.installDir = targetDir;
-    opts.createDesktopShortcut = false;
-    opts.createStartMenuShortcut = false;
+    opts.createDesktopShortcut = hadDesktopLnk || migratingLegacyDir || hadLegacyVoltBinary;
+    opts.createStartMenuShortcut = true;
     opts.isSelfTest = false;
     opts.isSilentUpgrade = true;
     opts.forceDeleteDepsEvenInDev = false;
@@ -1376,22 +1585,59 @@ int RunSilentUpgradeMode(const std::wstring& requestedDir) {
         return 1;
     }
 
-    // 3. Launch updated VOLT.exe with --updated-to <kVoltVersionWide>
-    const std::wstring destExe = targetDir + L"\\VOLT.exe";
+    // 4. Release CWD from sourceDir and safely clean up legacy "...\VOLT Engine" folder
+    const std::wstring destExe = targetDir + L"\\SoraUtility.exe";
+    ::SetCurrentDirectoryW(targetDir.c_str());
+    if (migratingLegacyDir && pathExists(destExe) && IsSafeUninstallTargetDir(sourceDir)) {
+        std::error_code ec;
+        ::DeleteFileW((sourceDir + L"\\VOLT.exe").c_str());
+        ::DeleteFileW((sourceDir + L"\\VOLT.exe.bak").c_str());
+        ::DeleteFileW((sourceDir + L"\\Uninstall.exe").c_str());
+        std::filesystem::remove_all(std::filesystem::path(sourceDir) / L"config", ec);
+        std::filesystem::remove_all(std::filesystem::path(sourceDir) / L"tools", ec);
+        ::RemoveDirectoryW(sourceDir.c_str());
+    }
+
+    // 5. Ensure previous instance has fully exited, then visibly relaunch SoraUtility.exe --updated-to <ver>
+    WaitForRunningVoltToExit(targetDir, 2000u);
     const std::wstring launchArgs = std::wstring(L"--updated-to ") + volt::kVoltVersionWide;
-    ::ShellExecuteW(
+    const HINSTANCE hExec = ::ShellExecuteW(
         nullptr,
         L"open",
         destExe.c_str(),
         launchArgs.c_str(),
         targetDir.c_str(),
         SW_SHOWNORMAL);
+    if (reinterpret_cast<INT_PTR>(hExec) <= 32) {
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_SHOWNORMAL;
+        PROCESS_INFORMATION pi{};
+        std::wstring cmdLine = L"\"" + destExe + L"\" " + launchArgs;
+        std::vector<wchar_t> mutableCmd(cmdLine.begin(), cmdLine.end());
+        mutableCmd.push_back(L'\0');
+        if (::CreateProcessW(
+                destExe.c_str(),
+                mutableCmd.data(),
+                nullptr,
+                nullptr,
+                FALSE,
+                0,
+                nullptr,
+                targetDir.c_str(),
+                &si,
+                &pi)) {
+            ::CloseHandle(pi.hThread);
+            ::CloseHandle(pi.hProcess);
+        }
+    }
 
     return 0;
 }
 
 // ============================================================================
-// Setup Window Application (Direct2D / DirectWrite / WIC — Aero-Tech v3.2)
+// Setup Window Application (Direct2D / DirectWrite / WIC — Aero-Tech v3.3)
 // ============================================================================
 enum class SetupStage : int {
     PreCheckDeps = 0,
@@ -1997,7 +2243,7 @@ private:
         if (IsUnsafeProtectedDir(cleanDir)) {
             ::MessageBoxW(
                 hwnd_,
-                L"Vui lòng chọn một thư mục cài đặt hợp lệ (ví dụ: C:\\Program Files\\VOLT Engine).",
+                L"Vui lòng chọn một thư mục cài đặt hợp lệ (ví dụ: C:\\Program Files\\Sora Utility).",
                 L"Thư mục không hợp lệ",
                 MB_OK | MB_ICONWARNING);
             return;
@@ -2092,8 +2338,9 @@ private:
                     pathPtr) {
                     std::wstring picked = TrimTrailingSlashes(pathPtr.Get());
                     const std::wstring pickedLow = ToLowerCopy(picked);
-                    if (pickedLow.find(L"volt") == std::wstring::npos) {
-                        picked += L"\\VOLT Engine";
+                    if (pickedLow.find(L"sora") == std::wstring::npos &&
+                        pickedLow.find(L"volt") == std::wstring::npos) {
+                        picked += L"\\Sora Utility";
                     }
                     installDir_ = picked;
                     freeSpaceGb_ = QueryFreeSpaceGb(installDir_);
@@ -2104,7 +2351,7 @@ private:
     }
 
     void LaunchInstalledVoltAndExit() {
-        const std::wstring exePath = TrimTrailingSlashes(installDir_) + L"\\VOLT.exe";
+        const std::wstring exePath = TrimTrailingSlashes(installDir_) + L"\\SoraUtility.exe";
         ::ShellExecuteW(
             nullptr,
             L"open",
@@ -2393,8 +2640,8 @@ private:
             DrawShieldHexCore(55.0f, 53.0f, 1.0f);
         }
 
-        // Title: "Cài đặt VOLT Engine" + measured version pill
-        const std::wstring titleStr = L"Cài đặt VOLT Engine";
+        // Title: "Cài đặt Sora Utility" + measured version pill
+        const std::wstring titleStr = std::wstring(L"Cài đặt ") + volt::kAppBrandName;
         float titleWidth = 198.0f;
         ComPtr<IDWriteTextLayout> titleLayout;
         if (SUCCEEDED(dwriteFactory_->CreateTextLayout(
@@ -2495,7 +2742,7 @@ private:
 
         DrawShieldHexCore(320.0f, 198.0f + slideY, alpha);
 
-        const std::wstring title = L"Đang chuẩn bị môi trường để VOLT hoạt động 100%";
+        const std::wstring title = L"Đang chuẩn bị môi trường để Sora hoạt động 100%";
         DrawTextSafe(
             title.c_str(),
             static_cast<UINT32>(title.size()),
@@ -2893,37 +3140,68 @@ private:
         const D2D1_RECT_F card = D2D1::RectF(28.0f, 136.0f + slideY, 612.0f, 472.0f + slideY);
         DrawCardWithHairlineShadow(card, 16.0f, alpha);
 
+        bool upgradedFromLegacy = false;
+        {
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            upgradedFromLegacy = installSnap_.upgradedFromLegacyVolt;
+        }
+
         // Large Emerald Success Emblem
         const float cx = 320.0f;
-        const float cy = 228.0f + slideY;
+        const float cy = (upgradedFromLegacy ? 202.0f : 228.0f) + slideY;
+        const float outerR = upgradedFromLegacy ? 32.0f : 38.0f;
+        const float innerR = upgradedFromLegacy ? 22.0f : 26.0f;
         solidBrush_->SetColor(SetupTheme::Hex(SetupTheme::kEmeraldBg, alpha));
-        rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 38.0f, 38.0f), solidBrush_.Get());
+        rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), outerR, outerR), solidBrush_.Get());
         solidBrush_->SetColor(SetupTheme::Hex(SetupTheme::kEmeraldBorder, alpha));
-        rt_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 38.0f, 38.0f), solidBrush_.Get(), 1.5f);
+        rt_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), outerR, outerR), solidBrush_.Get(), 1.5f);
         solidBrush_->SetColor(SetupTheme::Hex(SetupTheme::kEmeraldIcon, alpha));
-        rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 26.0f, 26.0f), solidBrush_.Get());
-        DrawCheckmark(cx, cy, 2.3f, SetupTheme::Hex(SetupTheme::kWhite, alpha), 3.4f);
+        rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), innerR, innerR), solidBrush_.Get());
+        DrawCheckmark(cx, cy, upgradedFromLegacy ? 1.95f : 2.3f,
+                      SetupTheme::Hex(SetupTheme::kWhite, alpha),
+                      upgradedFromLegacy ? 3.0f : 3.4f);
 
+        const float titleTop = (upgradedFromLegacy ? 250.0f : 286.0f) + slideY;
         const std::wstring title = optAutoLaunch_
-            ? std::wstring(L"Cài đặt hoàn tất 100%! Đang khởi chạy VOLT Engine...")
+            ? (std::wstring(L"Cài đặt hoàn tất 100%! Đang khởi chạy ") + volt::kAppBrandName + L"...")
             : (std::wstring(L"Cài đặt ") + volt::kAppFullTitle + L" hoàn tất 100%!");
         DrawTextSafe(
             title.c_str(),
             static_cast<UINT32>(title.size()),
             fontStageTitle_.Get(),
-            D2D1::RectF(48.0f, 286.0f + slideY, 592.0f, 314.0f + slideY),
+            D2D1::RectF(48.0f, titleTop, 592.0f, titleTop + 28.0f),
             SetupTheme::Hex(SetupTheme::kEmeraldText, alpha));
 
+        const float subTop = (upgradedFromLegacy ? 280.0f : 322.0f) + slideY;
         const std::wstring sub = L"Thư mục cài đặt: " + installDir_;
         DrawTextSafe(
             sub.c_str(),
             static_cast<UINT32>(sub.size()),
             fontBodyCenter_.Get(),
-            D2D1::RectF(56.0f, 322.0f + slideY, 584.0f, 346.0f + slideY),
+            D2D1::RectF(56.0f, subTop, 584.0f, subTop + 24.0f),
             SetupTheme::Hex(SetupTheme::kTextSecondary, alpha));
 
+        if (upgradedFromLegacy) {
+            // Concise Taskbar re-pin reminder when upgrading from legacy VOLT.exe
+            // (Windows forbids programmatic modification of pinned Taskbar items)
+            const D2D1_RECT_F tipBox = D2D1::RectF(56.0f, 314.0f + slideY, 584.0f, 376.0f + slideY);
+            solidBrush_->SetColor(SetupTheme::Hex(SetupTheme::kAmberBg, alpha));
+            rt_->FillRoundedRectangle(D2D1::RoundedRect(tipBox, 10.0f, 10.0f), solidBrush_.Get());
+            solidBrush_->SetColor(SetupTheme::Hex(SetupTheme::kAmberBorder, alpha));
+            rt_->DrawRoundedRectangle(D2D1::RoundedRect(tipBox, 10.0f, 10.0f), solidBrush_.Get(), 1.0f);
+            const std::wstring pinHint =
+                L"Lưu ý nâng cấp từ VOLT cũ: Windows không cho phép đổi biểu tượng đã ghim trên "
+                L"Taskbar tự động. Anh hãy bỏ ghim VOLT cũ và ghim lại Sora Utility nhé.";
+            DrawTextSafe(
+                pinHint.c_str(),
+                static_cast<UINT32>(pinHint.size()),
+                fontErrorWrap_ ? fontErrorWrap_.Get() : fontBodyCenter_.Get(),
+                D2D1::RectF(tipBox.left + 14.0f, tipBox.top + 10.0f, tipBox.right - 14.0f, tipBox.bottom - 8.0f),
+                SetupTheme::Hex(SetupTheme::kAmberText, alpha));
+        }
+
         if (!optAutoLaunch_) {
-            // Primary "Mở VOLT Engine ngay"
+            // Primary "Mở Sora Utility ngay"
             const D2D1_RECT_F btnLaunch = D2D1::RectF(
                 hit_.btnLaunchNow.left, hit_.btnLaunchNow.top + slideY,
                 hit_.btnLaunchNow.right, hit_.btnLaunchNow.bottom + slideY);
@@ -2932,7 +3210,7 @@ private:
                                                     : SetupTheme::kAccentBlue,
                 alpha));
             rt_->FillRoundedRectangle(D2D1::RoundedRect(btnLaunch, 11.0f, 11.0f), solidBrush_.Get());
-            const std::wstring launchTxt = L"Mở VOLT Engine ngay";
+            const std::wstring launchTxt = std::wstring(L"Mở ") + volt::kAppBrandName + L" ngay";
             DrawTextSafe(
                 launchTxt.c_str(),
                 static_cast<UINT32>(launchTxt.size()),
@@ -3407,17 +3685,19 @@ private:
         case kWmInstallUpdate: {
             bool done = false;
             bool ok = false;
+            bool upgradedFromLegacy = false;
             {
                 std::lock_guard<std::mutex> lock(stateMutex_);
                 done = installSnap_.completed;
                 ok = installSnap_.succeeded;
+                upgradedFromLegacy = installSnap_.upgradedFromLegacyVolt;
             }
             if (done) {
                 if (ok) {
                     installDisplayPct_ = 1.0f;
                     TransitionToStage(SetupStage::Completed);
                     if (optAutoLaunch_) {
-                        ::SetTimer(hwnd, kAutoLaunchTimerId, 600u, nullptr);
+                        ::SetTimer(hwnd, kAutoLaunchTimerId, upgradedFromLegacy ? 2200u : 600u, nullptr);
                     }
                 } else {
                     TransitionToStage(SetupStage::Failed);

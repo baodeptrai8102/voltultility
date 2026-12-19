@@ -139,7 +139,8 @@ bool IsWindowFullscreenGameCandidate(HWND hwnd) noexcept {
 
 // Exact 21 named protected processes (+ foreground window PID = 22 core exclusions)
 // plus essential Windows shell/Defender host processes that must never be lowered.
-constexpr std::array<std::wstring_view, 25> kProtectedExeNames = {{
+constexpr std::array<std::wstring_view, 26> kProtectedExeNames = {{
+    L"SoraUtility.exe",
     L"VOLT.exe",
     L"explorer.exe",
     L"dwm.exe",

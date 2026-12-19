@@ -1482,8 +1482,8 @@ void DisplayView::RenderViewportMonitorCard(ID2D1RenderTarget* rt, const LayoutM
     DrawCard(rt, m.previewCardRect, Theme::RADIUS_CARD, alpha, false);
     DrawTechBrackets(rt, m.previewCardRect, hasDiff, alpha);
 
-    // Header: "VOLT Viewport Monitor" left | "Native W×H" pill right
-    DrawTextStr(rt, L"VOLT Viewport Monitor", fmtCardTitle_,
+    // Header: "Sora Viewport Monitor" left | "Native W×H" pill right
+    DrawTextStr(rt, L"Sora Viewport Monitor", fmtCardTitle_,
                 D2D1::RectF(m.previewCardRect.left + 18.0f, m.previewCardRect.top + 13.0f, m.previewCardRect.right - 140.0f, m.previewCardRect.top + 37.0f),
                 Theme::TEXT_PRIMARY, alpha);
 

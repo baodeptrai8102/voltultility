@@ -35,8 +35,8 @@ namespace volt {
 namespace {
 
 constexpr DWORD kHttpConnectTimeoutMs    = 5000U;
-constexpr DWORD kHttpMetaSendTimeoutMs   = 10000U;
-constexpr DWORD kHttpMetaRecvTimeoutMs   = 10000U;
+constexpr DWORD kHttpMetaSendTimeoutMs   = 5000U;
+constexpr DWORD kHttpMetaRecvTimeoutMs   = 5000U;
 constexpr DWORD kHttpBinarySendTimeoutMs = 15000U;
 constexpr DWORD kHttpBinaryRecvTimeoutMs = 30000U;
 constexpr uint64_t kMinValidPayloadBytes = 65536ULL;
@@ -194,7 +194,7 @@ std::string ExtractFilenameFromUrl(const std::string& url) {
     const std::string clean = (q == std::string::npos) ? url : url.substr(0, q);
     const size_t slash = clean.find_last_of('/');
     if (slash == std::string::npos || slash + 1 >= clean.size()) {
-        return "VOLT.exe";
+        return "SoraUtility.exe";
     }
     return clean.substr(slash + 1);
 }
@@ -970,28 +970,104 @@ std::string ExtractSha256FromMarkdownBody(const std::string& body) {
     return {};
 }
 
-std::vector<std::wstring> ParseChangelogFromMarkdown(const std::string& body) {
-    std::vector<std::wstring> lines;
-    std::istringstream iss(body);
-    std::string line;
-    while (std::getline(iss, line) && lines.size() < 20) {
-        std::string trimmed = TrimAscii(line);
-        if (trimmed.empty()) {
-            continue;
-        }
-        if (ContainsIgnoreCaseA(trimmed, "sha256:") || ContainsIgnoreCaseA(trimmed, "sha-256:")) {
-            continue;
-        }
-        while (!trimmed.empty() &&
-               (trimmed[0] == '-' || trimmed[0] == '*' || trimmed[0] == '#' || trimmed[0] == ' ')) {
-            trimmed.erase(trimmed.begin());
-        }
-        trimmed = TrimAscii(trimmed);
-        if (!trimmed.empty()) {
-            lines.push_back(Utf8ToWide(trimmed));
-        }
+std::wstring TrimWide(std::wstring_view sv) {
+    size_t s = 0;
+    while (s < sv.size() && (sv[s] == L' ' || sv[s] == L'\t' || sv[s] == L'\r' || sv[s] == L'\n')) {
+        ++s;
     }
-    return lines;
+    size_t e = sv.size();
+    while (e > s && (sv[e - 1] == L' ' || sv[e - 1] == L'\t' || sv[e - 1] == L'\r' || sv[e - 1] == L'\n')) {
+        --e;
+    }
+    return std::wstring(sv.substr(s, e - s));
+}
+
+std::wstring ToLowerUnicodeW(const std::wstring& s) {
+    if (s.empty()) {
+        return {};
+    }
+    const int needed = ::LCMapStringEx(
+        LOCALE_NAME_INVARIANT,
+        LCMAP_LOWERCASE,
+        s.data(),
+        static_cast<int>(s.size()),
+        nullptr,
+        0,
+        nullptr,
+        nullptr,
+        0);
+    if (needed <= 0) {
+        std::wstring out = s;
+        for (wchar_t& ch : out) {
+            if (ch >= L'A' && ch <= L'Z') {
+                ch = static_cast<wchar_t>(ch - L'A' + L'a');
+            }
+        }
+        return out;
+    }
+    std::wstring out(static_cast<size_t>(needed), L'\0');
+    const int written = ::LCMapStringEx(
+        LOCALE_NAME_INVARIANT,
+        LCMAP_LOWERCASE,
+        s.data(),
+        static_cast<int>(s.size()),
+        out.data(),
+        needed,
+        nullptr,
+        nullptr,
+        0);
+    if (written > 0 && static_cast<size_t>(written) <= out.size()) {
+        out.resize(static_cast<size_t>(written));
+    }
+    return out;
+}
+
+bool ShouldStopChangelogOnLine(const std::wstring& trimmedW) {
+    if (trimmedW.empty()) {
+        return false;
+    }
+    if (trimmedW[0] == L'|') {
+        return true;
+    }
+    const std::wstring low = ToLowerUnicodeW(trimmedW);
+    if (low.find(L"xác minh toàn vẹn") != std::wstring::npos ||
+        low.find(L"xac minh toan ven") != std::wstring::npos ||
+        low.find(L"sha256") != std::wstring::npos ||
+        low.find(L"sha-256") != std::wstring::npos) {
+        return true;
+    }
+    return false;
+}
+
+bool IsChangelogHeadingLine(const std::wstring& trimmedW) {
+    if (trimmedW.empty()) {
+        return true;
+    }
+    if (trimmedW[0] == L'#') {
+        return true;
+    }
+    std::wstring core = trimmedW;
+    while (!core.empty() && (core.back() == L':' || core.back() == L' ' || core.back() == L'\t')) {
+        core.pop_back();
+    }
+    const std::wstring low = ToLowerUnicodeW(core);
+    return (low == L"có gì mới" ||
+            low == L"co gi moi" ||
+            low == L"xác minh toàn vẹn" ||
+            low == L"xac minh toan ven");
+}
+
+size_t CountUnicodeCodepointsW(std::wstring_view sv) noexcept {
+    size_t count = 0;
+    for (size_t i = 0; i < sv.size(); ++i) {
+        const wchar_t ch = sv[i];
+        if (ch >= 0xD800 && ch <= 0xDBFF && (i + 1U) < sv.size() &&
+            sv[i + 1U] >= 0xDC00 && sv[i + 1U] <= 0xDFFF) {
+            ++i;
+        }
+        ++count;
+    }
+    return count;
 }
 
 bool ParseCustomManifestJson(const std::string& body, UpdateReleaseInfo& out) {
@@ -1027,10 +1103,24 @@ bool ParseCustomManifestJson(const std::string& body, UpdateReleaseInfo& out) {
     const JsonValue* cl = root.Get("changelog");
     if (cl && cl->type == JsonValue::Type::Array) {
         for (const JsonValue& item : cl->arr) {
+            if (out.changelog.size() >= 6U) {
+                break;
+            }
             if (item.type == JsonValue::Type::String) {
                 const std::string t = TrimAscii(item.sVal);
-                if (!t.empty()) {
-                    out.changelog.push_back(Utf8ToWide(t));
+                if (t.empty()) {
+                    continue;
+                }
+                std::wstring w = TrimWide(Utf8ToWide(t));
+                if (ShouldStopChangelogOnLine(w) || IsChangelogHeadingLine(w)) {
+                    continue;
+                }
+                if (w.size() >= 2U && (w[0] == L'-' || w[0] == L'*') && (w[1] == L' ' || w[1] == L'\t')) {
+                    w = TrimWide(w.substr(2U));
+                }
+                const std::wstring clean = AutoUpdateEngine::SanitizeChangelogLine(w);
+                if (!clean.empty()) {
+                    out.changelog.push_back(clean);
                 }
             }
         }
@@ -1072,19 +1162,22 @@ bool ParseGitHubReleaseJson(const std::string& body, UpdateReleaseInfo& out) {
     }
 
     // Smart 3-priority .exe asset selection:
-    // (1) contains "volt.exe" and does NOT contain "setup"
-    // (2) contains "volt_setup" or "setup"
-    // (3) ANY .exe asset (e.g. VOLT_v3.1.exe)
+    // (1) contains "sorautility.exe" or "volt.exe" and does NOT contain "setup"
+    // (2) contains "sorautility_setup", "volt_setup", or "setup"
+    // (3) ANY .exe asset
     const AssetCand* chosen = nullptr;
     for (const AssetCand& c : exeAssets) {
-        if (ContainsIgnoreCaseA(c.name, "volt.exe") && !ContainsIgnoreCaseA(c.name, "setup")) {
+        if ((ContainsIgnoreCaseA(c.name, "sorautility.exe") || ContainsIgnoreCaseA(c.name, "volt.exe")) &&
+            !ContainsIgnoreCaseA(c.name, "setup")) {
             chosen = &c;
             break;
         }
     }
     if (chosen == nullptr) {
         for (const AssetCand& c : exeAssets) {
-            if (ContainsIgnoreCaseA(c.name, "volt_setup") || ContainsIgnoreCaseA(c.name, "setup")) {
+            if (ContainsIgnoreCaseA(c.name, "sorautility_setup") ||
+                ContainsIgnoreCaseA(c.name, "volt_setup") ||
+                ContainsIgnoreCaseA(c.name, "setup")) {
                 chosen = &c;
                 break;
             }
@@ -1110,7 +1203,7 @@ bool ParseGitHubReleaseJson(const std::string& body, UpdateReleaseInfo& out) {
     out.sizeBytes = chosen->size;
     out.mandatory = ContainsIgnoreCaseA(mdBody, "[mandatory]");
     out.isSetupPackage = ContainsIgnoreCaseA(chosen->name, "setup");
-    out.changelog = ParseChangelogFromMarkdown(mdBody);
+    out.changelog = AutoUpdateEngine::ParseChangelogFromMarkdown(mdBody);
     return true;
 }
 
@@ -1142,9 +1235,9 @@ std::string ExtractTagFromRedirectUrl(const std::string& finalUrl) {
     return TrimAscii(tail);
 }
 
-UpdateCheckResult FinalizeCheckResult(UpdateReleaseInfo rel,
-                                      const UpdateConfig& cfg,
-                                      bool manualTrigger) {
+UpdateCheckResult FinalizeCheckResultForVersion(UpdateReleaseInfo rel,
+                                                const std::string& currentVersion,
+                                                bool manualTrigger) {
     UpdateCheckResult res{};
     res.manualTrigger = manualTrigger;
 
@@ -1159,27 +1252,26 @@ UpdateCheckResult FinalizeCheckResult(UpdateReleaseInfo rel,
         return res;
     }
 
-    const int cmp = AutoUpdateEngine::CompareSemVer(rel.version, kVoltVersionString);
+    const std::string cleanCur = CleanVersionNoPrefix(currentVersion);
+    const std::string effectiveCur = cleanCur.empty() ? std::string(kVoltVersionString) : cleanCur;
+    const int cmp = AutoUpdateEngine::CompareSemVer(rel.version, effectiveCur);
     if (cmp <= 0) {
         res.status = UpdateCheckStatus::UpToDate;
         res.release = std::move(rel);
-        res.message = L"Bạn đang dùng phiên bản mới nhất (" + std::wstring(kVoltVersionDisplay) + L").";
+        res.message = L"Bạn đang dùng phiên bản mới nhất (v" + Utf8ToWide(effectiveCur) + L").";
         return res;
     }
 
-    const std::string cleanSkipped = CleanVersionNoPrefix(cfg.skippedVersion);
-    if (!manualTrigger && !rel.mandatory && !cleanSkipped.empty() &&
-        AutoUpdateEngine::CompareSemVer(rel.version, cleanSkipped) == 0) {
-        res.status = UpdateCheckStatus::SkippedByUser;
-        res.release = std::move(rel);
-        res.message = L"Người dùng đã bỏ qua phiên bản này.";
-        return res;
-    }
-
+    // Always notify whenever a newer release exists (never suppressed by skippedVersion)
     res.status = UpdateCheckStatus::UpdateAvailable;
     res.release = std::move(rel);
     res.message = L"Có phiên bản mới " + res.release.versionDisplay + L" sẵn sàng tải về.";
     return res;
+}
+
+UpdateCheckResult FinalizeCheckResult(UpdateReleaseInfo rel,
+                                      bool manualTrigger) {
+    return FinalizeCheckResultForVersion(std::move(rel), kVoltVersionString, manualTrigger);
 }
 
 UpdateCheckResult PerformThreeTierCheckSync(const UpdateConfig& cfg,
@@ -1225,7 +1317,7 @@ UpdateCheckResult PerformThreeTierCheckSync(const UpdateConfig& cfg,
         }
         diag.tierUsed = 3;
         if (outDiag) *outDiag = diag;
-        return FinalizeCheckResult(std::move(rel), cfg, manualTrigger);
+        return FinalizeCheckResult(std::move(rel), manualTrigger);
     }
 
     const std::string apiBase = apiBaseUrlOverride.empty()
@@ -1265,7 +1357,9 @@ UpdateCheckResult PerformThreeTierCheckSync(const UpdateConfig& cfg,
             const std::string cleanVer = CleanVersionNoPrefix(rawTag);
             if (!rawTag.empty() && AutoUpdateEngine::ParseSemVer(cleanVer).valid) {
                 const std::string baseDl = webBase + "/" + repo + "/releases/download/" + rawTag + "/";
-                const std::array<std::string, 2> probes = {"VOLT.exe", "VOLT_Setup.exe"};
+                const std::array<std::string, 4> probes = {
+                    "SoraUtility_Setup.exe", "SoraUtility.exe", "VOLT.exe", "VOLT_Setup.exe"
+                };
                 for (const std::string& asset : probes) {
                     DWORD headStatus = 0;
                     uint64_t contentLen = 0;
@@ -1307,7 +1401,7 @@ UpdateCheckResult PerformThreeTierCheckSync(const UpdateConfig& cfg,
     }
 
     if (gotRelease) {
-        return FinalizeCheckResult(std::move(rel), cfg, manualTrigger);
+        return FinalizeCheckResult(std::move(rel), manualTrigger);
     }
 
     // Repo exists with no Releases and no version.json yet (404/404) -> clean UpToDate (NO scary popup!)
@@ -1600,7 +1694,7 @@ UpdateDownloadProgress PerformDownloadSync(
     }
 
     const std::wstring finalPath =
-        updateDir + (info.isSetupPackage ? L"\\VOLT_Setup_new.exe" : L"\\VOLT_new.exe");
+        updateDir + (info.isSetupPackage ? L"\\SoraUtility_Setup_new.exe" : L"\\SoraUtility_new.exe");
     if (!::MoveFileExW(partPath.c_str(), finalPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         const DWORD err = ::GetLastError();
         ::DeleteFileW(partPath.c_str());
@@ -1620,6 +1714,63 @@ UpdateDownloadProgress PerformDownloadSync(
         onProgress(prog);
     }
     return prog;
+}
+
+const char* GetLiveV320ReleaseMarkdownSample() noexcept {
+    return
+        "## VOLT Engine v3.2.0 (2026-12-19)\n"
+        "\n"
+        "### Có gì mới\n"
+        "- **Đại tu Overdrive (20 mô-đun thật + UI 3 khối):** Lõi Obsidian-Chrome gọn sắc nét với 4 chỉ số + mũi tên `▲▼` so với mốc bật, dải Thermal Guard, 5 hồ sơ chọn sẵn (`Game | Giả lập | Livestream | Học & Làm việc | Tùy chỉnh`), 4 nhóm 20 mô-đun với accordion mở rộng chi tiết + 3 nấc cường độ (`Nhẹ | Vừa | Sâu`), dải phiên ở đáy và báo cáo phiên `Trước → Sau`.\n"
+        "- **8 mô-đun tối ưu sâu mới (`Mới` xanh ngọc):** Cô lập nhân CPU cho game (khóa thông minh trên CPU < 6 luồng), Đóng băng ứng dụng nền theo danh sách tự chọn (`NtSuspendProcess`, tự rã đông kể cả khi crash), Im lặng thông báo khi chơi, Tự xả RAM theo sự kiện nhân (`CreateMemoryResourceNotification`), Thermal Guard bảo vệ nhiệt PDH, Ưu tiên gói tin game QoS DSCP 46 (an toàn Wi-Fi), Đo khung hình thật ETW Present (`FPS / 1% Low`), và Bảo vệ pin khi rút sạc.\n"
+        "- **Đại tu HYPERCORE 3 tầng & sửa báo trôi giả:** Thanh chọn 4 mức `Gốc | Cơ bản | Trung bình | Cao`, dropdown Mục đích + `Dùng gợi ý`, menu phụ `⋯`, 2 tab `Kế hoạch | Kết quả & Đo`, banner `Trôi cấu hình` thu gọn có nút `Xem` tên tiếng Việt từng mục & `Áp dụng lại` chính xác `0` báo giả, và Sidebar rộng `208px` không cắt chữ.\n"
+        "- **Bộ An toàn tăng FPS (`SafetyNet`) & Chẩn đoán máy:** Áp dụng 4 tầng có tự kiểm chứng A/B, hộp xác nhận hoàn tác 15s, CrashGuard, gói khôi phục ngoại tuyến, 274 tinh chỉnh chuẩn hóa PowerCfg GUID, cùng 2 trang mới `Sức khỏe máy` (9 bộ phận) và `Linh kiện` (11 nhóm).\n"
+        "\n"
+        "### Xác minh toàn vẹn (SHA-256)\n"
+        "SHA256: 5f6de07de35dddbe6cdfdc73a0cc850e19823ddd716a6caa79b59b56c4ab0c11\n"
+        "\n"
+        "| Tệp phát hành | Dung lượng | Mã băm SHA-256 |\n"
+        "| --- | --- | --- |\n"
+        "| `VOLT_Setup.exe` | 7.81 MB (8,192,512 bytes) | `5f6de07de35dddbe6cdfdc73a0cc850e19823ddd716a6caa79b59b56c4ab0c11` |\n";
+}
+
+bool VerifyLiveV320ChangelogAndSanitizer(std::vector<std::wstring>& outItems, std::string& outLog) {
+    outItems = AutoUpdateEngine::ParseChangelogFromMarkdown(GetLiveV320ReleaseMarkdownSample());
+    bool liveOk = (outItems.size() == 4U);
+    for (size_t i = 0; i < outItems.size(); ++i) {
+        const std::wstring& it = outItems[i];
+        const size_t cpCount = CountUnicodeCodepointsW(it);
+        const bool clean =
+            !it.empty() &&
+            it.find(L"**") == std::wstring::npos &&
+            it.find(L"__") == std::wstring::npos &&
+            it.find(L'`') == std::wstring::npos &&
+            it.find(L"##") == std::wstring::npos &&
+            it.find(L"Có gì mới") == std::wstring::npos &&
+            it.find(L"Xác minh toàn vẹn") == std::wstring::npos &&
+            it.find(L'|') == std::wstring::npos &&
+            it.find(L'\uFFFD') == std::wstring::npos &&
+            it.size() <= 221U &&
+            cpCount <= 221U;
+        if (!clean) {
+            liveOk = false;
+        }
+        outLog += "Item[" + std::to_string(i + 1U) + "] (len=" + std::to_string(it.size()) +
+                  ", cp=" + std::to_string(cpCount) + ") = " + WideToUtf8(it) + "\n";
+    }
+
+    const std::wstring linkTest = AutoUpdateEngine::SanitizeChangelogLine(L"[chữ](https://example.com)");
+    const std::wstring italicTest = AutoUpdateEngine::SanitizeChangelogLine(L"__italic__");
+    const std::wstring comboTest = AutoUpdateEngine::SanitizeChangelogLine(
+        L"Xem [tài liệu](https://example.com) về **VOLT** và `SHA` __nhanh__ [unclosed");
+    const bool sanitizerOk =
+        (linkTest == L"chữ") &&
+        (italicTest == L"italic") &&
+        (comboTest == L"Xem tài liệu về VOLT và SHA nhanh [unclosed");
+
+    outLog += std::string("ChangelogLiveV320_Exact4CleanItems = ") + (liveOk ? "PASS\n" : "FAIL\n");
+    outLog += std::string("SanitizeChangelogLine_LinksAndMarkdown = ") + (sanitizerOk ? "PASS\n" : "FAIL\n");
+    return liveOk && sanitizerOk;
 }
 
 } // namespace
@@ -1665,7 +1816,8 @@ UpdateConfig AutoUpdateEngine::LoadConfig() {
     cfg.autoCheckOnStartup = root.GetBool("autoCheckOnStartup", true);
     cfg.githubRepo = TrimAscii(root.GetString("githubRepo", ""));
     cfg.manifestUrl = TrimAscii(root.GetString("manifestUrl", ""));
-    cfg.skippedVersion = TrimAscii(root.GetString("skippedVersion", ""));
+    // Legacy skippedVersion is intentionally ignored so newer updates always notify
+    cfg.skippedVersion.clear();
 
     const JsonValue* assets = root.Get("preferredAssetNames");
     if (assets && assets->type == JsonValue::Type::Array && !assets->arr.empty()) {
@@ -1699,8 +1851,7 @@ bool AutoUpdateEngine::SaveConfig(const UpdateConfig& cfg) {
     json += "{\n";
     json += "  \"autoCheckOnStartup\": " + std::string(cfg.autoCheckOnStartup ? "true" : "false") + ",\n";
     json += "  \"githubRepo\": " + JsonEscape(cfg.githubRepo) + ",\n";
-    json += "  \"manifestUrl\": " + JsonEscape(cfg.manifestUrl) + ",\n";
-    json += "  \"skippedVersion\": " + JsonEscape(cfg.skippedVersion) + "\n";
+    json += "  \"manifestUrl\": " + JsonEscape(cfg.manifestUrl) + "\n";
     json += "}\n";
     return AtomicWriteUtf8File(GetUpdateConfigPath(), json);
 }
@@ -1797,6 +1948,170 @@ bool AutoUpdateEngine::IsAllowedDownloadUrl(const std::string& url) noexcept {
     return false;
 }
 
+std::wstring AutoUpdateEngine::SanitizeChangelogLine(const std::wstring& line) {
+    std::wstring s = TrimWide(line);
+    if (s.empty()) {
+        return {};
+    }
+
+    // 1. Convert markdown links [text](url) -> text (safe against unclosed brackets)
+    std::wstring unlinked;
+    unlinked.reserve(s.size());
+    for (size_t i = 0; i < s.size();) {
+        if (s[i] == L'[') {
+            const size_t closeBr = s.find(L']', i + 1U);
+            if (closeBr != std::wstring::npos && (closeBr + 1U) < s.size() && s[closeBr + 1U] == L'(') {
+                const size_t closePar = s.find(L')', closeBr + 2U);
+                if (closePar != std::wstring::npos) {
+                    const std::wstring_view linkText(s.data() + i + 1U, closeBr - (i + 1U));
+                    const std::wstring_view linkUrl(s.data() + closeBr + 2U, closePar - (closeBr + 2U));
+                    if (linkText.find(L'\n') == std::wstring_view::npos &&
+                        linkUrl.find(L'\n') == std::wstring_view::npos) {
+                        unlinked.append(linkText);
+                        i = closePar + 1U;
+                        continue;
+                    }
+                }
+            }
+        }
+        unlinked.push_back(s[i]);
+        ++i;
+    }
+
+    // 2. Strip **, __, and backticks `; replace inline pipe '|' with clean bullet separator '•'
+    std::wstring stripped;
+    stripped.reserve(unlinked.size());
+    for (size_t i = 0; i < unlinked.size();) {
+        const wchar_t ch = unlinked[i];
+        if (ch == L'`') {
+            ++i;
+            continue;
+        }
+        if ((ch == L'*' || ch == L'_') && (i + 1U) < unlinked.size() && unlinked[i + 1U] == ch) {
+            i += 2U;
+            continue;
+        }
+        if (ch == L'|') {
+            stripped.append(L" \u2022 ");
+            ++i;
+            continue;
+        }
+        stripped.push_back(ch);
+        ++i;
+    }
+
+    // 3. Collapse consecutive spaces/tabs to a single space and trim
+    std::wstring collapsed;
+    collapsed.reserve(stripped.size());
+    bool prevSpace = false;
+    for (wchar_t ch : stripped) {
+        if (ch == L' ' || ch == L'\t' || ch == L'\r' || ch == L'\n') {
+            if (!collapsed.empty() && !prevSpace) {
+                collapsed.push_back(L' ');
+                prevSpace = true;
+            }
+        } else {
+            collapsed.push_back(ch);
+            prevSpace = false;
+        }
+    }
+    while (!collapsed.empty() && collapsed.back() == L' ') {
+        collapsed.pop_back();
+    }
+    if (collapsed.empty()) {
+        return {};
+    }
+
+    // 4. Unicode codepoint-safe truncation (max 220 codepoints + U+2026 ellipsis)
+    constexpr size_t kMaxCodepoints = 220U;
+    constexpr size_t kMinWordBreakCp = 195U;
+    std::vector<size_t> cpStarts;
+    cpStarts.reserve(collapsed.size());
+    for (size_t i = 0; i < collapsed.size(); ++i) {
+        cpStarts.push_back(i);
+        const wchar_t ch = collapsed[i];
+        if (ch >= 0xD800 && ch <= 0xDBFF && (i + 1U) < collapsed.size() &&
+            collapsed[i + 1U] >= 0xDC00 && collapsed[i + 1U] <= 0xDFFF) {
+            ++i;
+        }
+    }
+
+    if (cpStarts.size() > kMaxCodepoints) {
+        size_t cutIdx = cpStarts[kMaxCodepoints];
+        for (size_t cp = kMaxCodepoints; cp >= kMinWordBreakCp; --cp) {
+            const size_t pos = cpStarts[cp];
+            if (collapsed[pos] == L' ') {
+                cutIdx = pos;
+                break;
+            }
+            if (cp == 0U) {
+                break;
+            }
+        }
+        collapsed.resize(cutIdx);
+        while (!collapsed.empty() &&
+               (collapsed.back() == L' ' ||
+                collapsed.back() == L',' ||
+                collapsed.back() == L':' ||
+                collapsed.back() == L';' ||
+                collapsed.back() == L'(')) {
+            collapsed.pop_back();
+        }
+        collapsed.push_back(L'\u2026');
+    }
+
+    return collapsed;
+}
+
+std::vector<std::wstring> AutoUpdateEngine::ParseChangelogFromMarkdown(const std::string& body) {
+    std::vector<std::wstring> lines;
+    std::istringstream iss(body);
+    std::string rawLine;
+    while (std::getline(iss, rawLine)) {
+        const std::string trimmed = TrimAscii(rawLine);
+        if (trimmed.empty()) {
+            continue;
+        }
+        const std::wstring trimmedW = TrimWide(Utf8ToWide(trimmed));
+        if (trimmedW.empty()) {
+            continue;
+        }
+
+        // STOP condition checked BEFORE heading skip (stops at SHA-256 / integrity section / markdown tables)
+        if (ShouldStopChangelogOnLine(trimmedW)) {
+            break;
+        }
+
+        // DROP heading lines
+        if (IsChangelogHeadingLine(trimmedW)) {
+            continue;
+        }
+
+        // ONLY accept bullet lines starting with "- " or "* " (or '-'/'*' + '\t')
+        const bool isBullet =
+            trimmed.size() >= 2U &&
+            (trimmed[0] == '-' || trimmed[0] == '*') &&
+            (trimmed[1] == ' ' || trimmed[1] == '\t');
+        if (!isBullet) {
+            continue;
+        }
+
+        const std::string bulletTextUtf8 = TrimAscii(std::string_view(trimmed).substr(2U));
+        if (bulletTextUtf8.empty()) {
+            continue;
+        }
+
+        const std::wstring clean = SanitizeChangelogLine(Utf8ToWide(bulletTextUtf8));
+        if (!clean.empty()) {
+            lines.push_back(clean);
+            if (lines.size() >= 6U) {
+                break;
+            }
+        }
+    }
+    return lines;
+}
+
 void AutoUpdateEngine::CheckForUpdatesAsync(bool manualTrigger,
                                             std::function<void(const UpdateCheckResult&)> onComplete) {
     std::lock_guard<std::mutex> lock(threadMutex_);
@@ -1860,15 +2175,21 @@ std::string AutoUpdateEngine::BuildApplyBatchScript(const std::wstring& curExePa
     const std::string verShort = cleanVer.empty() ? std::string(kVoltVersionString) : cleanVer;
     const std::string verFull = verShort + ".0";
 
-    const std::wstring targetDir = std::filesystem::path(curExePath).parent_path().wstring();
+    const std::filesystem::path curPathObj(curExePath);
+    const std::wstring targetDir = curPathObj.parent_path().wstring();
+    const std::wstring finalExePath =
+        targetDir.empty() ? std::wstring(L"SoraUtility.exe") : (targetDir + L"\\SoraUtility.exe");
+    const std::wstring curFileName = curPathObj.filename().wstring();
+    const bool migratingLegacyVoltExe = EqualsIgnoreCaseA(WideToUtf8(curFileName), "VOLT.exe");
 
     std::string script;
-    script.reserve(2048);
+    script.reserve(2560);
     script += "@echo off\r\n";
     script += "chcp 65001 >nul 2>&1\r\n";
-    script += "set \"TARGET_EXE=" + WideToUtf8(curExePath) + "\"\r\n";
+    script += "set \"OLD_EXE=" + WideToUtf8(curExePath) + "\"\r\n";
+    script += "set \"TARGET_EXE=" + WideToUtf8(finalExePath) + "\"\r\n";
     script += "set \"TARGET_DIR=" + WideToUtf8(targetDir) + "\"\r\n";
-    script += "set \"BAK_EXE=" + WideToUtf8(curExePath) + ".bak\"\r\n";
+    script += "set \"BAK_EXE=" + WideToUtf8(finalExePath) + ".bak\"\r\n";
     script += "set \"NEW_EXE=" + WideToUtf8(downloadedPath) + "\"\r\n";
     script += "set \"UPD_DIR=" + WideToUtf8(updateDir) + "\"\r\n";
     script += "set \"OLD_PID=" + std::to_string(curPid) + "\"\r\n";
@@ -1887,14 +2208,30 @@ std::string AutoUpdateEngine::BuildApplyBatchScript(const std::wstring& curExePa
     script += ":copy_done\r\n";
     script += "if \"%COPIED%\"==\"0\" (\r\n";
     script += "  if not exist \"%TARGET_EXE%\" if exist \"%BAK_EXE%\" move /y \"%BAK_EXE%\" \"%TARGET_EXE%\" >nul 2>&1\r\n";
-    script += "  start \"\" /D \"%TARGET_DIR%\" \"%TARGET_EXE%\"\r\n";
+    script += "  if exist \"%TARGET_EXE%\" (\r\n";
+    script += "    start \"\" /D \"%TARGET_DIR%\" \"%TARGET_EXE%\"\r\n";
+    script += "  ) else if exist \"%OLD_EXE%\" (\r\n";
+    script += "    start \"\" /D \"%TARGET_DIR%\" \"%OLD_EXE%\"\r\n";
+    script += "  )\r\n";
     script += "  exit /b 1\r\n";
     script += ")\r\n";
+    if (migratingLegacyVoltExe) {
+        script += "if /I not \"%OLD_EXE%\"==\"%TARGET_EXE%\" (\r\n";
+        script += "  for /L %%c in (1,1,10) do (\r\n";
+        script += "    if exist \"%OLD_EXE%\" del /f /q \"%OLD_EXE%\" >nul 2>&1\r\n";
+        script += "    if not exist \"%OLD_EXE%\" goto :old_cleaned\r\n";
+        script += "    ping 127.0.0.1 -n 2 >nul\r\n";
+        script += "  )\r\n";
+        script += ")\r\n";
+        script += ":old_cleaned\r\n";
+    }
     script += "reg query \"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\VOLTEngine_v3\" >nul 2>&1\r\n";
     script += "if not errorlevel 1 (\r\n";
+    script += "  reg add \"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\VOLTEngine_v3\" /v DisplayName /t REG_SZ /d \"Sora Utility v" + verShort + "\" /f >nul 2>&1\r\n";
     script += "  reg add \"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\VOLTEngine_v3\" /v DisplayVersion /t REG_SZ /d \"" + verFull + "\" /f >nul 2>&1\r\n";
+    script += "  reg add \"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\VOLTEngine_v3\" /v DisplayIcon /t REG_SZ /d \"%TARGET_EXE%\" /f >nul 2>&1\r\n";
     script += ")\r\n";
-    script += "start \"\" /D \"%TARGET_DIR%\" \"%TARGET_EXE%\" --updated-to " + verShort + "\r\n";
+    script += "start \"\" /D \"%TARGET_DIR%\" \"%TARGET_DIR%\\SoraUtility.exe\" --updated-to " + verShort + "\r\n";
     script += "ping 127.0.0.1 -n 3 >nul\r\n";
     script += "cd /d \"%TEMP%\" >nul 2>&1\r\n";
     script += "del /f /q \"%BAK_EXE%\" >nul 2>&1\r\n";
@@ -1917,13 +2254,13 @@ bool AutoUpdateEngine::ApplyUpdateAndRestart(const UpdateReleaseInfo& info,
     const std::wstring curExePath = GetCurrentExePath();
     if (curExePath.empty()) {
         if (outError) {
-            *outError = L"Không xác định được đường dẫn VOLT.exe hiện tại.";
+            *outError = L"Không xác định được đường dẫn SoraUtility.exe hiện tại.";
         }
         return false;
     }
     const std::wstring exeDir = std::filesystem::path(curExePath).parent_path().wstring();
 
-    // Case 2: Setup package (VOLT_Setup.exe) -> invoke silent upgrade directly
+    // Case 2: Setup package (SoraUtility_Setup.exe) -> invoke silent upgrade directly
     if (info.isSetupPackage) {
         std::wstring cmdLine = L"\"" + downloadedPath + L"\" --silent-upgrade \"" + exeDir + L"\"";
         STARTUPINFOW si{};
@@ -1945,7 +2282,7 @@ bool AutoUpdateEngine::ApplyUpdateAndRestart(const UpdateReleaseInfo& info,
             const DWORD err = ::GetLastError();
             BackupManager::Instance().LogError("AutoUpdate", "CreateProcessW(SetupUpgrade)", err, WideToUtf8(downloadedPath));
             if (outError) {
-                *outError = L"Không thể khởi chạy bộ cài nâng cấp VOLT_Setup (err=" + std::to_wstring(err) + L").";
+                *outError = L"Không thể khởi chạy bộ cài nâng cấp SoraUtility_Setup (err=" + std::to_wstring(err) + L").";
             }
             return false;
         }
@@ -2019,6 +2356,12 @@ bool AutoUpdateEngine::RunGate5SelfTestSync(const std::string& mockBaseUrl,
         (CompareSemVer("3.2", "3.2.0") == 0) &&
         (CompareSemVer("3.3.0", "3.2.0") > 0);
     report += std::string("Step0_SemVerNumericCompare_3_10_gt_3_9 = ") + (semverNumericOk ? "PASS\n" : "FAIL\n");
+
+    std::vector<std::wstring> v320Items;
+    std::string changelogLog;
+    const bool changelogFixOk = VerifyLiveV320ChangelogAndSanitizer(v320Items, changelogLog);
+    report += changelogLog;
+    report += std::string("Step0_ChangelogMarkdownSanitizerV320 = ") + (changelogFixOk ? "PASS\n" : "FAIL\n");
 
     // Preserve/restore clean official default update_config.json via RAII guard
     const std::wstring cfgPath = GetUpdateConfigPath();
@@ -2164,7 +2507,8 @@ bool AutoUpdateEngine::RunGate5SelfTestSync(const std::string& mockBaseUrl,
             const bool partAbsent =
                 ::GetFileAttributesW((updateDir + L"\\payload.downloading").c_str()) == INVALID_FILE_ATTRIBUTES;
             const bool finalAbsent =
-                ::GetFileAttributesW((updateDir + L"\\VOLT_new.exe").c_str()) == INVALID_FILE_ATTRIBUTES;
+                (::GetFileAttributesW((updateDir + L"\\SoraUtility_new.exe").c_str()) == INVALID_FILE_ATTRIBUTES) &&
+                (::GetFileAttributesW((updateDir + L"\\VOLT_new.exe").c_str()) == INVALID_FILE_ATTRIBUTES);
             badShaRejectedOk = (badDl.phase == UpdateDownloadPhase::Failed) && partAbsent && finalAbsent;
         }
     }
@@ -2172,14 +2516,15 @@ bool AutoUpdateEngine::RunGate5SelfTestSync(const std::string& mockBaseUrl,
 
     const std::string applyScript = BuildApplyBatchScript(
         L"C:\\Program Files\\VOLT Engine\\VOLT.exe",
-        L"C:\\Temp\\VOLT_Update\\VOLT_new.exe",
+        L"C:\\Temp\\VOLT_Update\\SoraUtility_new.exe",
         L"C:\\Temp\\VOLT_Update",
         4321U,
         "3.3.0");
     const bool applyScriptOk =
         (applyScript.find(".bak") != std::string::npos) &&
+        (applyScript.find("SoraUtility.exe") != std::string::npos) &&
         (applyScript.find("VOLT.exe") != std::string::npos) &&
-        (applyScript.find("--updated-to 3.3.0") != std::string::npos) &&
+        (applyScript.find("SoraUtility.exe\" --updated-to 3.3.0") != std::string::npos) &&
         (applyScript.find("DisplayVersion") != std::string::npos) &&
         (applyScript.find("VOLT_Update") != std::string::npos);
     report += std::string("MockTest2d_ApplyBatchScriptAudit = ") + (applyScriptOk ? "PASS\n" : "FAIL\n");
@@ -2192,7 +2537,7 @@ bool AutoUpdateEngine::RunGate5SelfTestSync(const std::string& mockBaseUrl,
 
     const bool threeTierOk = tier1SmartExeOk && tier2RedirectOk && tier3FallbackOk && realGithubHandled;
     const bool smartAndShaOk = tier1SmartExeOk && goodDownloadOk && badShaRejectedOk;
-    const bool allPassed = semverNumericOk && hardcodedRepoOk && threeTierOk && smartAndShaOk && applyScriptOk;
+    const bool allPassed = semverNumericOk && changelogFixOk && hardcodedRepoOk && threeTierOk && smartAndShaOk && applyScriptOk;
     report += std::string("Gate5Overall = ") + (allPassed ? "PASS\n" : "FAIL\n");
 
     // Write config/wave48_selftest.log AND config/wave48_audit.log (exact 6 keys)
@@ -2208,6 +2553,98 @@ bool AutoUpdateEngine::RunGate5SelfTestSync(const std::string& mockBaseUrl,
         true,
         applyScriptOk,
         true);
+
+    outReport = Utf8ToWide(report);
+    return allPassed;
+}
+
+bool AutoUpdateEngine::RunUpdateFixAuditSync(std::wstring& outReport) {
+    std::string report;
+    report.reserve(4096);
+    report += "VOLT Engine " + std::string(kVoltVersionString) + " — UpdateModal Changelog & Always-Notify Fix Audit\n";
+
+    // 1. Live v3.2.0 Release markdown parsing & inline sanitizer tests
+    std::vector<std::wstring> liveItems;
+    const bool changelogAndSanitizerOk = VerifyLiveV320ChangelogAndSanitizer(liveItems, report);
+
+    // 2. Preserve/restore config/update_config.json via RAII guard while simulating legacy skippedVersion
+    const std::wstring cfgPath = GetUpdateConfigPath();
+    const auto origCfgContent = ReadUtf8FileSafe(cfgPath);
+    struct UpdateCfgRestoreGuard {
+        std::wstring path;
+        std::optional<std::string> orig;
+        ~UpdateCfgRestoreGuard() noexcept {
+            if (orig.has_value() && !orig->empty()) {
+                (void)AtomicWriteUtf8File(path, *orig);
+            } else {
+                UpdateConfig def{};
+                (void)AutoUpdateEngine::SaveConfig(def);
+            }
+        }
+    } cfgGuard{cfgPath, origCfgContent};
+
+    const std::string legacyJson =
+        "{\n"
+        "  \"autoCheckOnStartup\": false,\n"
+        "  \"skippedVersion\": \"3.2.0\",\n"
+        "  \"githubRepo\": \"baodeptrai8102/voltultility\",\n"
+        "  \"manifestUrl\": \"https://raw.githubusercontent.com/baodeptrai8102/voltultility/main/version.json\"\n"
+        "}\n";
+    const bool wroteLegacy = AtomicWriteUtf8File(cfgPath, legacyJson);
+    const UpdateConfig loaded = LoadConfig();
+    const bool skippedIgnoredOnLoad = wroteLegacy && loaded.skippedVersion.empty();
+    report += std::string("LegacySkippedVersionIgnoredOnLoad = ") + (skippedIgnoredOnLoad ? "PASS\n" : "FAIL\n");
+
+    // Verify SaveConfig never writes skippedVersion back to JSON
+    UpdateConfig saveCheck = loaded;
+    saveCheck.skippedVersion = "3.2.0";
+    const bool savedClean = SaveConfig(saveCheck);
+    const auto savedRaw = ReadUtf8FileSafe(cfgPath);
+    const bool saveOmitsSkipped =
+        savedClean && savedRaw.has_value() && (savedRaw->find("skippedVersion") == std::string::npos);
+    report += std::string("SaveConfigOmitsSkippedVersion = ") + (saveOmitsSkipped ? "PASS\n" : "FAIL\n");
+
+    // 3. Evaluate v3.2.0 release against simulated older client "3.1.0" (manualTrigger = false)
+    UpdateReleaseInfo relV320{};
+    relV320.version = "3.2.0";
+    relV320.versionDisplay = L"v3.2.0";
+    relV320.releaseDate = L"2026-12-19";
+    relV320.downloadUrl = "https://github.com/baodeptrai8102/voltultility/releases/download/v3.2.0/VOLT_Setup.exe";
+    relV320.assetName = L"VOLT_Setup.exe";
+    relV320.sizeBytes = 8192512ULL;
+    relV320.isSetupPackage = true;
+    relV320.changelog = liveItems;
+
+    const UpdateCheckResult olderRes = FinalizeCheckResultForVersion(relV320, "3.1.0", false);
+    const bool olderNotifies = (olderRes.status == UpdateCheckStatus::UpdateAvailable);
+    report += std::string("SimulatedClient_3_1_0_Receives_3_2_0_ModalShouldOpen = ") +
+              (olderNotifies ? "true\n" : "false\n");
+
+    const UpdateCheckResult sameRes = FinalizeCheckResultForVersion(relV320, "3.2.0", false);
+    const bool sameUpToDate = (sameRes.status == UpdateCheckStatus::UpToDate);
+    report += std::string("SimulatedClient_3_2_0_Receives_3_2_0_ModalShouldOpen = ") +
+              (sameUpToDate ? "false\n" : "true\n");
+
+    const bool winHttpTimeoutsOk =
+        (kHttpConnectTimeoutMs == 5000U) &&
+        (kHttpMetaSendTimeoutMs == 5000U) &&
+        (kHttpMetaRecvTimeoutMs == 5000U);
+    report += std::string("WinHttpMetaTimeouts5000ms = ") + (winHttpTimeoutsOk ? "PASS\n" : "FAIL\n");
+
+    const bool allPassed =
+        changelogAndSanitizerOk &&
+        skippedIgnoredOnLoad &&
+        saveOmitsSkipped &&
+        olderNotifies &&
+        sameUpToDate &&
+        winHttpTimeoutsOk;
+    report += std::string("WaveUpdateFixAuditOverall = ") + (allPassed ? "PASS\n" : "FAIL\n");
+
+    std::wstring cfgDir = BackupManager::Instance().GetConfigDir();
+    if (!cfgDir.empty() && cfgDir.back() != L'\\' && cfgDir.back() != L'/') {
+        cfgDir.push_back(L'\\');
+    }
+    (void)AtomicWriteUtf8File(cfgDir + L"wave_update_fix_audit.log", report);
 
     outReport = Utf8ToWide(report);
     return allPassed;

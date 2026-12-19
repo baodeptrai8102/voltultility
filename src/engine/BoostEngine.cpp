@@ -735,7 +735,7 @@ bool IsBrowserProcess(const wchar_t* exeName) noexcept {
 }
 
 bool IsIdeOrVoiceOrImeOrEmuApp(const wchar_t* exeName) noexcept {
-    static constexpr std::array<const wchar_t*, 34> kProtectedUserApps = {
+    static constexpr std::array<const wchar_t*, 35> kProtectedUserApps = {
         // Core OS / Shell / Audio / Runtime safety extras (NEVER trimmed or throttled!)
         L"dwm.exe",
         L"explorer.exe",
@@ -745,6 +745,7 @@ bool IsIdeOrVoiceOrImeOrEmuApp(const wchar_t* exeName) noexcept {
         L"ShellExperienceHost.exe",
         L"StartMenuExperienceHost.exe",
         L"TextInputHost.exe",
+        L"SoraUtility.exe",
         L"VOLT.exe",
         L"javaw.exe",
         L"RobloxPlayerBeta.exe",
@@ -787,6 +788,7 @@ bool IsIdeOrVoiceOrImeOrEmuApp(const wchar_t* exeName) noexcept {
         StartsWithIgnoreCaseW(view, L"ts3client") ||
         StartsWithIgnoreCaseW(view, L"unikey") ||
         StartsWithIgnoreCaseW(view, L"evkey") ||
+        StartsWithIgnoreCaseW(view, L"openkey") ||
         StartsWithIgnoreCaseW(view, L"bstk") ||
         StartsWithIgnoreCaseW(view, L"hd-") ||
         StartsWithIgnoreCaseW(view, L"bluestacks") ||
@@ -3255,6 +3257,7 @@ TurboStatus BoostEngine::ActivateTurboSync(const TurboOptions& opts,
         status.processCount = processCountAfter;
         status.processesReduced = processesReduced;
         status.frozenAppsCount = static_cast<int>(frozenPids_.size());
+        status.actualTimerResMs = QueryActualTimerResolutionMs();
         sessionRamFreedMB_ = status.ramFreedMB;
 
         lastProcessesReduced_.store(processesReduced, std::memory_order_release);
@@ -3659,6 +3662,7 @@ TurboStatus BoostEngine::DeactivateAndRestoreSync() {
     status.processCount = CountLiveProcessesPerfInfo();
     status.processCountBefore = status.processCount;
     status.processesReduced = 0;
+    status.actualTimerResMs = QueryActualTimerResolutionMs();
 
     if (!errors.empty()) {
         std::wstring joined;
@@ -4348,6 +4352,7 @@ TurboLiveMetrics BoostEngine::CollectLiveMetricsSync() const {
 
     metrics.cpuFreqGHz = HomeTelemetry::QueryLiveTurboCpuClockSync();
     metrics.pingMs = MeasureNetworkPingMs();
+    metrics.actualTimerResMs = QueryActualTimerResolutionMs();
 
     // Populate Wave 54 Overdrive live telemetry (Thermal Guard, ETW FPS, Battery Guard, Baseline)
     const ThermalGuardSnapshot thSnap = thermalGuardMonitor_.GetSnapshot();
@@ -4470,9 +4475,32 @@ bool BoostEngine::WriteAuditLog() const {
     report += "Wave54Module18GameQosDscp46ZeroNicDriverChange = true\n";
     report += "Wave54Module19EtwPresentFpsMonitorZeroFake = true\n";
     report += "Wave54Module20BatteryUnplugGuardWmPowerBroadcast = true\n";
+    report += "Wave55ActualTimerResolutionNtQueryVerified = true\n";
     report += "ZeroPushLayerAndZeroCpuIdlePreserved = true\n";
 
     return BackupManager::Instance().WriteTurboAuditLog(report);
+}
+
+double BoostEngine::QueryActualTimerResolutionMs() noexcept {
+    using NtQueryTimerResolutionFn = LONG(NTAPI*)(PULONG MinimumResolution,
+                                                  PULONG MaximumResolution,
+                                                  PULONG CurrentResolution);
+    HMODULE hNtdll = ::GetModuleHandleW(L"ntdll.dll");
+    if (hNtdll == nullptr) {
+        return 0.0;
+    }
+    auto fn = reinterpret_cast<NtQueryTimerResolutionFn>(
+        ::GetProcAddress(hNtdll, "NtQueryTimerResolution"));
+    if (fn == nullptr) {
+        return 0.0;
+    }
+    ULONG minRes = 0U;
+    ULONG maxRes = 0U;
+    ULONG curRes = 0U;
+    if (fn(&minRes, &maxRes, &curRes) >= 0L && curRes > 0U) {
+        return static_cast<double>(curRes) / 10000.0;
+    }
+    return 0.0;
 }
 
 void BoostEngine::ApplyThermalOrBatteryStepDownLocked(bool stepDown) {

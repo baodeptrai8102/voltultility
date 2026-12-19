@@ -21,6 +21,7 @@
 #include "views/InventorySubView.h"
 #include "views/PowerSubView.h"
 #include "views/ProToolsSubView.h"
+#include "views/ShutdownSubView.h"
 #include "views/SpeedTestSubView.h"
 #include "views/StartupSubView.h"
 #include "views/ViewBase.h"
@@ -29,7 +30,7 @@ namespace volt {
 
 class TweaksView final : public ViewBase {
 public:
-    static constexpr int kSidebarCount           = 15;
+    static constexpr int kSidebarCount           = 16;
     static constexpr int kSidebarHyperCoreIndex  = 0;
     static constexpr int kSidebarOverviewIndex   = 1;
     static constexpr int kSidebarHardwareIndex   = 2;
@@ -41,10 +42,11 @@ public:
     static constexpr int kSidebarAppsIndex       = 8;
     static constexpr int kSidebarStartupIndex    = 9;
     static constexpr int kSidebarPowerIndex      = 10;
-    static constexpr int kSidebarProToolsIndex   = 11;
-    static constexpr int kSidebarGameConfigIndex = 12;
-    static constexpr int kSidebarHealthIndex     = 13;
-    static constexpr int kSidebarInventoryIndex  = 14;
+    static constexpr int kSidebarShutdownIndex   = 11;
+    static constexpr int kSidebarProToolsIndex   = 12;
+    static constexpr int kSidebarGameConfigIndex = 13;
+    static constexpr int kSidebarHealthIndex     = 14;
+    static constexpr int kSidebarInventoryIndex  = 15;
 
     TweaksView();
     ~TweaksView() override;
@@ -94,6 +96,8 @@ public:
     void SetGameConfigCallbacks(GameConfigSubViewCallbacks cb);
     void SetHealthCheckCallbacks(HealthCheckSubViewCallbacks cb);
     void SetInventoryCallbacks(InventorySubViewCallbacks cb);
+    void SetShutdownCallbacks(ShutdownSubViewCallbacks cb);
+    void SetShutdownScheduleActive(bool active) noexcept;
     void SetRamChannelBadge(const std::wstring& badge);
     void SetProcessBreakdown(const ProcessBreakdownSnapshot& snap);
     void SetOnRefreshProcessBreakdown(std::function<void()> cb);
@@ -119,6 +123,7 @@ public:
     // Phase 27/49 Unified 12-Section Sidebar & Hosted SubViews API
     void SelectSidebarSection(int sidebarIdx);
     int GetActiveSidebarIndex() const noexcept { return activeSidebarIdx_; }
+    float GetScrollSnappedY(float dpiScale) const noexcept { return scroll_.SnappedY(dpiScale); }
     void SetOnSectionChanged(std::function<void(int sidebarIdx)> cb);
     bool IsModalOrPopupOpen() const noexcept;
 
@@ -128,6 +133,7 @@ public:
     AppManagerSubView& AppManagerView() noexcept { return appManagerSubView_; }
     StartupSubView& StartupView() noexcept { return startupSubView_; }
     PowerSubView& PowerView() noexcept { return powerSubView_; }
+    ShutdownSubView& ShutdownView() noexcept { return shutdownSubView_; }
     ProToolsSubView& ProToolsView() noexcept { return proToolsSubView_; }
     GameConfigSubView& GameConfigView() noexcept { return gameConfigSubView_; }
     HealthCheckSubView& HealthCheckView() noexcept { return healthCheckSubView_; }
@@ -538,6 +544,7 @@ private:
     AppManagerSubView appManagerSubView_;
     StartupSubView startupSubView_;
     PowerSubView powerSubView_;
+    ShutdownSubView shutdownSubView_;
     ProToolsSubView proToolsSubView_;
     GameConfigSubView gameConfigSubView_;
     HealthCheckSubView healthCheckSubView_;
@@ -553,6 +560,8 @@ private:
 
     // Scroll & interaction state
     SmoothScrollController scroll_{};
+    mutable float lastDpiScale_ = 1.0f;
+    bool shutdownScheduleActive_ = false;
     bool draggingScrollbar_ = false;
     float dragGrabOffsetY_ = 0.0f;
     float lastMouseX_ = -1.0f;

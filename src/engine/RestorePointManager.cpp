@@ -2156,7 +2156,7 @@ RestorePointOpResult RestorePointManager::RestoreToSequenceSync(uint32_t sequenc
         (void)EnableShutdownPrivilege(privErr);
 
         wchar_t shutdownMsg[] =
-            L"VOLT đang khởi động lại máy để khôi phục hệ thống về điểm khôi phục đã chọn...";
+            L"Sora đang khởi động lại máy để khôi phục hệ thống về điểm khôi phục đã chọn...";
         const BOOL shutOk = ::InitiateSystemShutdownExW(
             nullptr,
             shutdownMsg,

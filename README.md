@@ -1,12 +1,12 @@
-# VOLT Engine
+# Sora Utility
 
 Công cụ tối ưu Windows viết bằng C++20 thuần Win32 + Direct2D / DirectWrite (liên kết tĩnh `/MT`, yêu cầu quyền Administrator).
 
 ## Tải xuống (GitHub Releases)
 
-- **Bản phát hành mới nhất (khuyên dùng):** [Tải VOLT Engine từ GitHub Releases](https://github.com/baodeptrai8102/voltultility/releases/latest)
-- **Tải trực tiếp bộ cài `VOLT_Setup.exe` (v3.2.0):** [VOLT_Setup.exe (7.81 MB)](https://github.com/baodeptrai8102/voltultility/releases/download/v3.2.0/VOLT_Setup.exe)
-- **Tự động cập nhật:** Khi mở `VOLT.exe`, ứng dụng tự kiểm tra bản mới nhất từ GitHub Releases (kèm xác minh `SHA-256`) và nâng cấp ngầm 1-click không hiện cửa sổ đen.
+- **Bản phát hành mới nhất (khuyên dùng):** [Tải Sora Utility từ GitHub Releases](https://github.com/baodeptrai8102/voltultility/releases/latest)
+- **Tải trực tiếp bộ cài `SoraUtility_Setup.exe` (v3.3.0):** [SoraUtility_Setup.exe](https://github.com/baodeptrai8102/voltultility/releases/download/v3.3.0/SoraUtility_Setup.exe)
+- **Tự động cập nhật:** Khi mở `SoraUtility.exe` (hoặc bản cũ `VOLT.exe`), ứng dụng tự kiểm tra bản mới nhất từ GitHub Releases (kèm xác minh `SHA-256`) và nâng cấp ngầm 1-click không hiện cửa sổ đen.
 
 ## Build
 
@@ -18,7 +18,7 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ```
 
-Kết quả: `build\VOLT.exe`, `release\VOLT.exe` và `release\VOLT_Setup.exe`.
+Kết quả: `build\SoraUtility.exe`, `release\SoraUtility.exe` và `release\SoraUtility_Setup.exe`.
 
 ## Đăng nhập Google (tùy chọn)
 

@@ -57,7 +57,7 @@ void ConfirmRevertModal::OpenConfirmRevert(const std::wstring& title,
     mode_ = ConfirmRevertMode::ConfirmRevert;
     title_ = title.empty() ? L"Màn hình có bình thường không?" : title;
     detail_ = detail.empty()
-        ? L"Nếu màn hình bị nhấp nháy hoặc hiển thị bất thường, VOLT sẽ tự hoàn tác về cài đặt cũ."
+        ? L"Nếu màn hình bị nhấp nháy hoặc hiển thị bất thường, Sora Utility sẽ tự hoàn tác về cài đặt cũ."
         : detail;
     const int clampedSec = (std::clamp)(countdownSeconds, 5, 60);
     totalSeconds_ = static_cast<float>(clampedSec);
@@ -78,10 +78,10 @@ void ConfirmRevertModal::OpenSafeModeRescue(const std::wstring& statusText,
     mode_ = ConfirmRevertMode::SafeModeRescue;
     title_ = L"Chế độ Cứu hộ An toàn (Safe Mode)";
     detail_ = statusText.empty()
-        ? L"VOLT phát hiện máy đang khởi động ở Safe Mode. Chọn một thao tác khôi phục bên dưới để đưa Windows về trạng thái ổn định."
+        ? L"Sora Utility phát hiện máy đang khởi động ở Safe Mode. Chọn một thao tác khôi phục bên dưới để đưa Windows về trạng thái ổn định."
         : statusText;
     recoveryHint_ = recoveryFolderHint.empty()
-        ? L"Thư mục khôi phục ngoại tuyến: config\\recovery\\  •  Dòng lệnh khẩn cấp: VOLT.exe --restore-all"
+        ? L"Thư mục khôi phục ngoại tuyến: config\\recovery\\  •  Dòng lệnh khẩn cấp: SoraUtility.exe --restore-all"
         : recoveryFolderHint;
     totalSeconds_ = 0.0f;
     remainingSeconds_ = 0.0f;

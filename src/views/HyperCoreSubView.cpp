@@ -433,7 +433,7 @@ void HyperCoreSubView::SetHealthGateReport(const HealthGateReport& report) {
 
 void HyperCoreSubView::SetDriftReport(const DriftReport& report) {
     drift_ = report;
-    if (drift_.driftedItemIds.empty() && drift_.driftedItems.empty()) {
+    if (!drift_.checked || (drift_.driftedItemIds.empty() && drift_.driftedItems.empty())) {
         driftExpanded_ = false;
     }
     RecomputeZonesAndSummary();
@@ -586,8 +586,13 @@ void HyperCoreSubView::SetActiveBodyTab(int tabIdx) noexcept {
         if (next == BodyTab::Results) {
             resultsScroll_.ResetToTop();
         }
-        slideAnimActive_ = true;
-        slideAnimElapsed_ = 0.0f;
+        if (SmoothScrollController::IsReducedMotionEnabled()) {
+            slideAnimActive_ = false;
+            slideAnimElapsed_ = kBodySlideDurSec;
+        } else {
+            slideAnimActive_ = true;
+            slideAnimElapsed_ = 0.0f;
+        }
     }
 }
 
@@ -979,7 +984,8 @@ void HyperCoreSubView::ApplyTierLevel(HyperCoreLevel level, bool notifyDraft) {
     segAnimStart_ = segVisualPos_;
     segAnimTarget_ = targetPos;
     segAnimElapsed_ = 0.0f;
-    segAnimating_ = (std::fabs(segAnimTarget_ - segAnimStart_) > 0.01f);
+    segAnimating_ = !SmoothScrollController::IsReducedMotionEnabled() &&
+                    (std::fabs(segAnimTarget_ - segAnimStart_) > 0.01f);
     if (!segAnimating_) {
         segVisualPos_ = targetPos;
     }
@@ -1001,7 +1007,8 @@ void HyperCoreSubView::ApplyPurposePreset(HyperCorePreset preset) {
         segAnimStart_ = segVisualPos_;
         segAnimTarget_ = targetPos;
         segAnimElapsed_ = 0.0f;
-        segAnimating_ = (std::fabs(segAnimTarget_ - segAnimStart_) > 0.01f);
+        segAnimating_ = !SmoothScrollController::IsReducedMotionEnabled() &&
+                        (std::fabs(segAnimTarget_ - segAnimStart_) > 0.01f);
         if (!segAnimating_) {
             segVisualPos_ = targetPos;
         }
@@ -1029,7 +1036,11 @@ void HyperCoreSubView::ToggleItemInDraft(int itemIndex) {
         segAnimStart_ = segVisualPos_;
         segAnimTarget_ = targetPos;
         segAnimElapsed_ = 0.0f;
-        segAnimating_ = (std::fabs(segAnimTarget_ - segAnimStart_) > 0.01f);
+        segAnimating_ = !SmoothScrollController::IsReducedMotionEnabled() &&
+                        (std::fabs(segAnimTarget_ - segAnimStart_) > 0.01f);
+        if (!segAnimating_) {
+            segVisualPos_ = targetPos;
+        }
     }
     if (callbacks_.onDraftChanged) {
         callbacks_.onDraftChanged(items_);
@@ -1043,9 +1054,12 @@ void HyperCoreSubView::SelectZone(HyperCoreZoneId zone, bool animateSlide) {
     focusedRowIdx_ = -1;
     planScroll_.ResetToTop();
     RebuildZoneFilteredIndices();
-    if (animateSlide && changed) {
+    if (animateSlide && changed && !SmoothScrollController::IsReducedMotionEnabled()) {
         slideAnimActive_ = true;
         slideAnimElapsed_ = 0.0f;
+    } else {
+        slideAnimActive_ = false;
+        slideAnimElapsed_ = kBodySlideDurSec;
     }
 }
 
@@ -1688,8 +1702,66 @@ void HyperCoreSubView::Render(const UiResources& ui, const D2D1_RECT_F& bounds) 
         onboardingAnimActive_ = false;
     }
 
-    const LayoutMetrics m = ComputeLayout(bounds);
-    const float slideX = slideAnimActive_ ? ((1.0f - EaseOutCubic(slideAnimElapsed_ / kBodySlideDurSec)) * 16.0f) : 0.0f;
+    const float preClampY = ActiveScroll().CurrentY();
+    LayoutMetrics m = ComputeLayout(bounds);
+    ActiveScroll().SetMaxScroll(m.maxScroll);
+
+    auto shiftRectY = [](D2D1_RECT_F& r, float dy) noexcept {
+        if (r.bottom > r.top) {
+            r.top += dy;
+            r.bottom += dy;
+        }
+    };
+
+    if (bodyTab_ == BodyTab::Plan) {
+        const float snappedY = planScroll_.SnappedY(ui.dpiScale);
+        const float dy = preClampY - snappedY;
+        if (std::fabs(dy) > 0.0001f) {
+            shiftRectY(m.contextCardRect, dy);
+            shiftRectY(m.biosBtnRect, dy);
+            for (auto& rl : m.itemRows) {
+                shiftRectY(rl.rect, dy);
+                shiftRectY(rl.controlRect, dy);
+            }
+        }
+        if (m.maxScroll > 0.5f) {
+            const float trH = (std::max)(20.0f, m.scrollTrackRect.bottom - m.scrollTrackRect.top);
+            const float vpH = (std::max)(1.0f, m.listViewportRect.bottom - m.listViewportRect.top);
+            const float vis = (std::clamp)(vpH / (std::max)(1.0f, m.contentHeight), 0.14f, 1.0f);
+            const float thH = (std::max)(28.0f, trH * vis);
+            const float ratio = (std::clamp)(snappedY / m.maxScroll, 0.0f, 1.0f);
+            const float thT = m.scrollTrackRect.top + (trH - thH) * ratio;
+            m.scrollThumbRect = D2D1::RectF(m.scrollTrackRect.left, thT, m.scrollTrackRect.right, thT + thH);
+        }
+    } else {
+        const float snappedY = resultsScroll_.SnappedY(ui.dpiScale);
+        const float dy = preClampY - snappedY;
+        if (std::fabs(dy) > 0.0001f) {
+            shiftRectY(m.resultBannerRect, dy);
+            shiftRectY(m.resultRestartBtnRect, dy);
+            shiftRectY(m.btnRunBenchmarkRect, dy);
+            shiftRectY(m.btnRunFpsRect, dy);
+            shiftRectY(m.btnExportReportRect, dy);
+            shiftRectY(m.btnSupportReportRect, dy);
+            shiftRectY(m.telemetryTableRect, dy);
+            shiftRectY(m.processFieldRect, dy);
+            shiftRectY(m.wipeHandleRect, dy);
+            shiftRectY(m.recoveryHintRect, dy);
+        }
+        if (m.maxScroll > 0.5f) {
+            const float trH = (std::max)(20.0f, m.scrollTrackRect.bottom - m.scrollTrackRect.top);
+            const float vpH = (std::max)(1.0f, m.resultsViewportRect.bottom - m.resultsViewportRect.top);
+            const float vis = (std::clamp)(vpH / (std::max)(1.0f, m.contentHeight), 0.14f, 1.0f);
+            const float thH = (std::max)(28.0f, trH * vis);
+            const float ratio = (std::clamp)(snappedY / m.maxScroll, 0.0f, 1.0f);
+            const float thT = m.scrollTrackRect.top + (trH - thH) * ratio;
+            m.scrollThumbRect = D2D1::RectF(m.scrollTrackRect.left, thT, m.scrollTrackRect.right, thT + thH);
+        }
+    }
+
+    const float slideX = (slideAnimActive_ && !ui.reducedMotion && !SmoothScrollController::IsReducedMotionEnabled())
+        ? draw::SnapDip(ui, (1.0f - EaseOutCubic(slideAnimElapsed_ / kBodySlideDurSec)) * 16.0f)
+        : 0.0f;
 
     RenderTopHeader(ui, m);
     if (m.hasAlertBar) {
@@ -1712,7 +1784,7 @@ void HyperCoreSubView::Render(const UiResources& ui, const D2D1_RECT_F& bounds) 
     // Floating overlays rendered LAST (strictly above content, ZERO PushLayer!)
     if (openPopup_ != PopupKind::None) {
         RenderPopups(ui, m);
-    } else if (bodyTab_ == BodyTab::Plan && hover_.kind == HitKind::ItemRow) {
+    } else if (bodyTab_ == BodyTab::Plan && !planScroll_.IsAnimating() && hover_.kind == HitKind::ItemRow) {
         RenderHoverTooltip(ui, bounds, m);
     }
 }
@@ -1925,6 +1997,9 @@ void HyperCoreSubView::RenderDriftBanner(const UiResources& ui, const LayoutMetr
     const size_t driftCount = !drift_.driftedItems.empty()
         ? drift_.driftedItems.size()
         : drift_.driftedItemIds.size();
+    if (driftCount == 0u) {
+        return;
+    }
     const std::wstring msg = L"Windows vừa đổi " + std::to_wstring(driftCount) + L" mục";
     DrawTextNoSnap(
         ui, msg, fmtSmallBold_,
@@ -2264,232 +2339,239 @@ void HyperCoreSubView::RenderPlanItemList(const UiResources& ui, const LayoutMet
     );
     draw::DrawLine(ui, hdr.left + 10.0f, hdr.bottom, hdr.right - 10.0f, hdr.bottom, Theme::W54_GROUP_DIVIDER, 1.0f);
 
-    // Scrollable item list (PushAxisAlignedClip + NO_SNAP)
+    // Scrollable item list (PushAxisAlignedClip + ScopedScrollTextMode + integer pixel-snapped scroll)
     ui.rt->PushAxisAlignedClip(m.listViewportRect, D2D1_ANTIALIAS_MODE_ALIASED);
+    {
+        draw::ScopedScrollTextMode scrollMode(ui, planScroll_.IsAnimating());
+        const UiResources scrollUi = scrollMode.MakeUi(ui);
 
-    // Optional Zone Context Card (ThermalPower BIOS hints or GameApps summary)
-    if (selectedZone_ == HyperCoreZoneId::ThermalPower && m.contextCardRect.bottom > m.contextCardRect.top) {
-        D2D1_RECT_F cr = m.contextCardRect;
-        cr.left += slideX; cr.right += slideX;
-        draw::FillRoundRect(ui, cr, 10.0f, Theme::W54_REPORT_CARD_BG);
-        draw::DrawRoundRect(ui, cr, 10.0f, Theme::W54_REPORT_CARD_BORDER, 1.0f);
-        DrawTextNoSnap(ui, L"Gợi ý phần cứng & BIOS (chỉ đọc)", fmtSmallBold_,
-                       D2D1::RectF(cr.left + 10.0f, cr.top + 6.0f, cr.right - 10.0f, cr.top + 23.0f), Theme::TEXT_PRIMARY);
-        const std::wstring ramLine = biosRecs_.ramChannelSummary.empty()
-            ? L"RAM: chưa có dữ liệu kênh nhớ"
-            : biosRecs_.ramChannelSummary;
-        const std::wstring hzLine = biosRecs_.displayHzHint.empty()
-            ? (L"Màn hình " + std::to_wstring(biosRecs_.displayHz) + L" Hz • Khóa FPS gợi ý: " +
-               std::to_wstring(biosRecs_.recommendedFrameCap))
-            : biosRecs_.displayHzHint;
-        DrawTextNoSnap(ui, ramLine, fmtSmall_,
-                       D2D1::RectF(cr.left + 10.0f, cr.top + 24.0f, cr.right - 10.0f, cr.top + 42.0f), Theme::TEXT_SECONDARY);
-        DrawTextNoSnap(ui, hzLine, fmtSmall_,
-                       D2D1::RectF(cr.left + 10.0f, cr.top + 43.0f, m.biosBtnRect.left - 8.0f + slideX, cr.top + 64.0f), Theme::TEXT_SECONDARY);
-        D2D1_RECT_F br = m.biosBtnRect;
-        br.left += slideX; br.right += slideX;
-        draw::DrawSecondaryButton(ui, br, L"Vào BIOS UEFI",
-                                  hover_.kind == HitKind::BiosRebootBtn,
-                                  pressed_.kind == HitKind::BiosRebootBtn, 7.0f);
-    } else if (selectedZone_ == HyperCoreZoneId::GameApps && m.contextCardRect.bottom > m.contextCardRect.top) {
-        D2D1_RECT_F cr = m.contextCardRect;
-        cr.left += slideX; cr.right += slideX;
-        draw::FillRoundRect(ui, cr, 10.0f, Theme::W54_REPORT_CARD_BG);
-        draw::DrawRoundRect(ui, cr, 10.0f, Theme::W54_REPORT_CARD_BORDER, 1.0f);
-        const std::wstring gLine = gameSummary_.summaryLine.empty()
-            ? (L"Phát hiện " + std::to_wstring(gameSummary_.installedGamesCount) +
-               L" trò chơi • Khóa FPS gợi ý: " + std::to_wstring(gameSummary_.recommendedFrameCap) + L" FPS")
-            : gameSummary_.summaryLine;
-        DrawTextNoSnap(ui, gLine, fmtSmall_,
-                       D2D1::RectF(cr.left + 10.0f, cr.top + 4.0f, cr.right - 10.0f, cr.bottom - 4.0f), Theme::TEXT_SECONDARY);
-    }
-
-    // Item rows
-    for (size_t ri = 0; ri < m.itemRows.size(); ++ri) {
-        const auto& rl = m.itemRows[ri];
-        if (rl.rect.bottom < m.listViewportRect.top - 4.0f || rl.rect.top > m.listViewportRect.bottom + 4.0f) {
-            continue;
-        }
-        const auto& item = items_[static_cast<size_t>(rl.itemIndex)];
-        const bool isLocked  = rl.isLocked;
-        const bool liveOn    = IsLiveApplied(item.liveState);
-        const bool draftDiff = (!isLocked && item.draftSelected != liveOn);
-        const bool isHov     = (hover_.index == rl.itemIndex) &&
-                               (hover_.kind == HitKind::ItemRow || hover_.kind == HitKind::ItemToggle || hover_.kind == HitKind::ItemHoldBtn);
-        const bool isKeyFoc  = (focusedRowIdx_ == static_cast<int>(ri));
-
-        D2D1_RECT_F rr = rl.rect;
-        rr.left += slideX; rr.right += slideX;
-
-        D2D1_COLOR_F rowBg = Theme::HC52_DRAWER_BG;
-        if (isLocked)       rowBg = Theme::HC52_DRAWER_ROW_LOCKED;
-        else if (draftDiff) rowBg = Theme::HC52_DRAWER_ROW_DRAFT;
-        else if (isHov)     rowBg = Theme::HC52_DRAWER_ROW_HOVER;
-
-        draw::FillRoundRect(ui, rr, 10.0f, rowBg);
-        draw::DrawRoundRect(
-            ui, rr, 10.0f,
-            isKeyFoc ? Theme::HC52_FOCUS_RING : (draftDiff ? Theme::HC52_STROKE_DRAFT : Theme::W54_GROUP_DIVIDER),
-            isKeyFoc ? 1.8f : 1.0f
-        );
-
-        const float textLeft  = rr.left + 12.0f;
-        const float textRight = rl.controlRect.left + slideX - 12.0f;
-
-        // Line 1: Title + optional emerald-teal "Mới" + W54_RISK_* badge + optional Reboot + Draft diff
-        const bool isNew = IsPlanItemNew(item);
-        const std::wstring riskTxt = FormatRiskVietnamese(item.risk);
-        const float riskW = (item.risk == HyperCoreRisk::Warn) ? 62.0f : 54.0f;
-        const float newW  = isNew ? 36.0f : 0.0f;
-        const float badgesTotalW = riskW + (isNew ? (newW + 5.0f) : 0.0f) + (item.requiresReboot ? 80.0f : 0.0f) + (draftDiff ? 56.0f : 0.0f);
-
-        const float maxTitleW = (std::max)(110.0f, (textRight - textLeft) - badgesTotalW - 8.0f);
-        const float measuredTitleW = (std::min)(
-            maxTitleW,
-            draw::MeasureTextWidth(ui, item.viName, fmtBodyBold_ ? fmtBodyBold_ : ui.fontBody, maxTitleW + 16.0f)
-        );
-        const D2D1_RECT_F nameRect = D2D1::RectF(textLeft, rr.top + 8.0f, textLeft + maxTitleW, rr.top + 27.0f);
-        DrawTextNoSnap(ui, item.viName, fmtBodyBold_, nameRect, isLocked ? Theme::TEXT_MUTED : Theme::TEXT_PRIMARY);
-
-        float bx = textLeft + (measuredTitleW > 1.0f ? measuredTitleW : maxTitleW) + 8.0f;
-        const float pillTop = rr.top + 9.0f;
-        const float pillBot = rr.top + 26.0f;
-
-        if (isNew && bx + newW <= textRight) {
-            const D2D1_RECT_F np = D2D1::RectF(bx, pillTop, bx + newW, pillBot);
-            draw::FillRoundRect(ui, np, 6.0f, Theme::W54_NEW_BG);
-            draw::DrawRoundRect(ui, np, 6.0f, Theme::W54_NEW_BORDER, 1.0f);
-            DrawTextNoSnap(ui, L"Mới", fmtBadge_, np, Theme::W54_NEW_TEXT, DWRITE_TEXT_ALIGNMENT_CENTER);
-            bx = np.right + 5.0f;
+        // Optional Zone Context Card (ThermalPower BIOS hints or GameApps summary) with viewport culling
+        const bool ctxVisible = (m.contextCardRect.bottom > m.contextCardRect.top) &&
+                                (m.contextCardRect.bottom >= m.listViewportRect.top - 4.0f) &&
+                                (m.contextCardRect.top <= m.listViewportRect.bottom + 4.0f);
+        if (selectedZone_ == HyperCoreZoneId::ThermalPower && ctxVisible) {
+            D2D1_RECT_F cr = m.contextCardRect;
+            cr.left += slideX; cr.right += slideX;
+            draw::FillRoundRect(scrollUi, cr, 10.0f, Theme::W54_REPORT_CARD_BG);
+            draw::DrawRoundRect(scrollUi, cr, 10.0f, Theme::W54_REPORT_CARD_BORDER, 1.0f);
+            DrawTextNoSnap(scrollUi, L"Gợi ý phần cứng & BIOS (chỉ đọc)", fmtSmallBold_,
+                           D2D1::RectF(cr.left + 10.0f, cr.top + 6.0f, cr.right - 10.0f, cr.top + 23.0f), Theme::TEXT_PRIMARY);
+            const std::wstring ramLine = biosRecs_.ramChannelSummary.empty()
+                ? L"RAM: chưa có dữ liệu kênh nhớ"
+                : biosRecs_.ramChannelSummary;
+            const std::wstring hzLine = biosRecs_.displayHzHint.empty()
+                ? (L"Màn hình " + std::to_wstring(biosRecs_.displayHz) + L" Hz • Khóa FPS gợi ý: " +
+                   std::to_wstring(biosRecs_.recommendedFrameCap))
+                : biosRecs_.displayHzHint;
+            DrawTextNoSnap(scrollUi, ramLine, fmtSmall_,
+                           D2D1::RectF(cr.left + 10.0f, cr.top + 24.0f, cr.right - 10.0f, cr.top + 42.0f), Theme::TEXT_SECONDARY);
+            DrawTextNoSnap(scrollUi, hzLine, fmtSmall_,
+                           D2D1::RectF(cr.left + 10.0f, cr.top + 43.0f, m.biosBtnRect.left - 8.0f + slideX, cr.top + 64.0f), Theme::TEXT_SECONDARY);
+            D2D1_RECT_F br = m.biosBtnRect;
+            br.left += slideX; br.right += slideX;
+            draw::DrawSecondaryButton(scrollUi, br, L"Vào BIOS UEFI",
+                                      hover_.kind == HitKind::BiosRebootBtn,
+                                      pressed_.kind == HitKind::BiosRebootBtn, 7.0f);
+        } else if (selectedZone_ == HyperCoreZoneId::GameApps && ctxVisible) {
+            D2D1_RECT_F cr = m.contextCardRect;
+            cr.left += slideX; cr.right += slideX;
+            draw::FillRoundRect(scrollUi, cr, 10.0f, Theme::W54_REPORT_CARD_BG);
+            draw::DrawRoundRect(scrollUi, cr, 10.0f, Theme::W54_REPORT_CARD_BORDER, 1.0f);
+            const std::wstring gLine = gameSummary_.summaryLine.empty()
+                ? (L"Phát hiện " + std::to_wstring(gameSummary_.installedGamesCount) +
+                   L" trò chơi • Khóa FPS gợi ý: " + std::to_wstring(gameSummary_.recommendedFrameCap) + L" FPS")
+                : gameSummary_.summaryLine;
+            DrawTextNoSnap(scrollUi, gLine, fmtSmall_,
+                           D2D1::RectF(cr.left + 10.0f, cr.top + 4.0f, cr.right - 10.0f, cr.bottom - 4.0f), Theme::TEXT_SECONDARY);
         }
 
-        if (!isLocked && bx + riskW <= textRight) {
-            const D2D1_COLOR_F rBg = (item.risk == HyperCoreRisk::Risky)
-                ? Theme::W54_RISK_HIGH_BG
-                : ((item.risk == HyperCoreRisk::Warn) ? Theme::W54_RISK_WARN_BG : Theme::W54_RISK_SAFE_BG);
-            const D2D1_COLOR_F rBd = (item.risk == HyperCoreRisk::Risky)
-                ? Theme::W54_RISK_HIGH_BORDER
-                : ((item.risk == HyperCoreRisk::Warn) ? Theme::W54_RISK_WARN_BORDER : Theme::W54_RISK_SAFE_BORDER);
-            const D2D1_COLOR_F rFg = (item.risk == HyperCoreRisk::Risky)
-                ? Theme::W54_RISK_HIGH_TEXT
-                : ((item.risk == HyperCoreRisk::Warn) ? Theme::W54_RISK_WARN_TEXT : Theme::W54_RISK_SAFE_TEXT);
-            const D2D1_RECT_F rp = D2D1::RectF(bx, pillTop, bx + riskW, pillBot);
-            draw::FillRoundRect(ui, rp, 6.0f, rBg);
-            draw::DrawRoundRect(ui, rp, 6.0f, rBd, 1.0f);
-            DrawTextNoSnap(ui, riskTxt, fmtBadge_, rp, rFg, DWRITE_TEXT_ALIGNMENT_CENTER);
-            bx = rp.right + 5.0f;
-        }
-
-        if (!isLocked && item.requiresReboot && bx + 74.0f <= textRight) {
-            const D2D1_RECT_F rbp = D2D1::RectF(bx, pillTop, bx + 74.0f, pillBot);
-            draw::FillRoundRect(ui, rbp, 6.0f, Theme::W54_SEG_TRACK_BG);
-            DrawTextNoSnap(ui, L"Khởi động lại", fmtBadge_, rbp, Theme::TEXT_SECONDARY, DWRITE_TEXT_ALIGNMENT_CENTER);
-            bx = rbp.right + 5.0f;
-        }
-
-        if (draftDiff && bx + 48.0f <= textRight) {
-            DrawTextNoSnap(
-                ui,
-                item.draftSelected ? L"• Sẽ bật" : L"• Sẽ tắt",
-                fmtBadge_,
-                D2D1::RectF(bx, pillTop, textRight, pillBot),
-                Theme::W54_SEG_ACTIVE_TEXT
-            );
-        }
-
-        // Line 2: 1-line viEffect (generous ~480px width) OR Lock icon + 1-sentence lockReason
-        const float line2Top = rr.top + 31.0f;
-        const float line2Bot = rr.top + 50.0f;
-        if (isLocked) {
-            const float lcy = (line2Top + line2Bot) * 0.5f;
-            icons::DrawLockMini(ui, D2D1::RectF(textLeft, lcy - 5.5f, textLeft + 11.0f, lcy + 5.5f), Theme::W54_DISABLED_REASON);
-            const std::wstring reason = item.lockReason.empty()
-                ? L"Không áp dụng cho máy này"
-                : item.lockReason;
-            DrawTextNoSnap(
-                ui, reason, fmtSmall_,
-                D2D1::RectF(textLeft + 16.0f, line2Top, textRight, line2Bot),
-                Theme::W54_DISABLED_REASON
-            );
-        } else {
-            DrawTextNoSnap(
-                ui, item.viEffect, fmtSmall_,
-                D2D1::RectF(textLeft, line2Top, textRight, line2Bot),
-                Theme::TEXT_SECONDARY
-            );
-        }
-
-        // Optional Line 3: Wave 53 affects/expert chips or Risky note
-        if (!isLocked) {
-            float extraTop = rr.top + 54.0f;
-            if (HasWave53ItemChips(item)) {
-                float cx = textLeft;
-                auto drawChip = [&](std::wstring_view lbl, float w,
-                                    const D2D1_COLOR_F& bg, const D2D1_COLOR_F& bd, const D2D1_COLOR_F& fg) {
-                    if (textRight - cx < 46.0f) return;
-                    const float cw = (std::min)(w, textRight - cx);
-                    const D2D1_RECT_F cr = D2D1::RectF(cx, extraTop, cx + cw, extraTop + 17.0f);
-                    draw::FillRoundRect(ui, cr, 5.0f, bg);
-                    draw::DrawRoundRect(ui, cr, 5.0f, bd, 1.0f);
-                    DrawTextNoSnap(ui, lbl, fmtBadge_, cr, fg, DWRITE_TEXT_ALIGNMENT_CENTER);
-                    cx = cr.right + 5.0f;
-                };
-                if (HasAffect(item.affects, TweakAffects::Display)) {
-                    drawChip(L"Có thể ảnh hưởng: Màn hình", 162.0f,
-                             Theme::W53_AFFECT_DISPLAY_BG, Theme::W53_AFFECT_DISPLAY_BORDER, Theme::W53_AFFECT_DISPLAY_TEXT);
-                }
-                if (HasAffect(item.affects, TweakAffects::Network)) {
-                    drawChip(L"Có thể ảnh hưởng: Mạng", 144.0f,
-                             Theme::W53_AFFECT_NET_BG, Theme::W53_AFFECT_NET_BORDER, Theme::W53_AFFECT_NET_TEXT);
-                }
-                if (item.expertOnly) {
-                    drawChip(L"Chuyên gia", 70.0f,
-                             Theme::W53_AFFECT_EXPERT_BG, Theme::W53_AFFECT_EXPERT_BORDER, Theme::W53_AFFECT_EXPERT_TEXT);
-                }
-                extraTop += 21.0f;
+        // Item rows (viewport-culled)
+        for (size_t ri = 0; ri < m.itemRows.size(); ++ri) {
+            const auto& rl = m.itemRows[ri];
+            if (rl.rect.bottom < m.listViewportRect.top - 4.0f || rl.rect.top > m.listViewportRect.bottom + 4.0f) {
+                continue;
             }
-            if (item.risk == HyperCoreRisk::Risky && !item.viRiskNote.empty()) {
+            const auto& item = items_[static_cast<size_t>(rl.itemIndex)];
+            const bool isLocked  = rl.isLocked;
+            const bool liveOn    = IsLiveApplied(item.liveState);
+            const bool draftDiff = (!isLocked && item.draftSelected != liveOn);
+            const bool isHov     = (hover_.index == rl.itemIndex) &&
+                                   (hover_.kind == HitKind::ItemRow || hover_.kind == HitKind::ItemToggle || hover_.kind == HitKind::ItemHoldBtn);
+            const bool isKeyFoc  = (focusedRowIdx_ == static_cast<int>(ri));
+
+            D2D1_RECT_F rr = rl.rect;
+            rr.left += slideX; rr.right += slideX;
+
+            D2D1_COLOR_F rowBg = Theme::HC52_DRAWER_BG;
+            if (isLocked)       rowBg = Theme::HC52_DRAWER_ROW_LOCKED;
+            else if (draftDiff) rowBg = Theme::HC52_DRAWER_ROW_DRAFT;
+            else if (isHov)     rowBg = Theme::HC52_DRAWER_ROW_HOVER;
+
+            draw::FillRoundRect(scrollUi, rr, 10.0f, rowBg);
+            draw::DrawRoundRect(
+                scrollUi, rr, 10.0f,
+                isKeyFoc ? Theme::HC52_FOCUS_RING : (draftDiff ? Theme::HC52_STROKE_DRAFT : Theme::W54_GROUP_DIVIDER),
+                isKeyFoc ? 1.8f : 1.0f
+            );
+
+            const float textLeft  = rr.left + 12.0f;
+            const float textRight = rl.controlRect.left + slideX - 12.0f;
+
+            // Line 1: Title + optional emerald-teal "Mới" + W54_RISK_* badge + optional Reboot + Draft diff
+            const bool isNew = IsPlanItemNew(item);
+            const std::wstring riskTxt = FormatRiskVietnamese(item.risk);
+            const float riskW = (item.risk == HyperCoreRisk::Warn) ? 62.0f : 54.0f;
+            const float newW  = isNew ? 36.0f : 0.0f;
+            const float badgesTotalW = riskW + (isNew ? (newW + 5.0f) : 0.0f) + (item.requiresReboot ? 80.0f : 0.0f) + (draftDiff ? 56.0f : 0.0f);
+
+            const float maxTitleW = (std::max)(110.0f, (textRight - textLeft) - badgesTotalW - 8.0f);
+            const float measuredTitleW = (std::min)(
+                maxTitleW,
+                draw::MeasureTextWidth(scrollUi, item.viName, fmtBodyBold_ ? fmtBodyBold_ : scrollUi.fontBody, maxTitleW + 16.0f)
+            );
+            const D2D1_RECT_F nameRect = D2D1::RectF(textLeft, rr.top + 8.0f, textLeft + maxTitleW, rr.top + 27.0f);
+            DrawTextNoSnap(scrollUi, item.viName, fmtBodyBold_, nameRect, isLocked ? Theme::TEXT_MUTED : Theme::TEXT_PRIMARY);
+
+            float bx = textLeft + (measuredTitleW > 1.0f ? measuredTitleW : maxTitleW) + 8.0f;
+            const float pillTop = rr.top + 9.0f;
+            const float pillBot = rr.top + 26.0f;
+
+            if (isNew && bx + newW <= textRight) {
+                const D2D1_RECT_F np = D2D1::RectF(bx, pillTop, bx + newW, pillBot);
+                draw::FillRoundRect(scrollUi, np, 6.0f, Theme::W54_NEW_BG);
+                draw::DrawRoundRect(scrollUi, np, 6.0f, Theme::W54_NEW_BORDER, 1.0f);
+                DrawTextNoSnap(scrollUi, L"Mới", fmtBadge_, np, Theme::W54_NEW_TEXT, DWRITE_TEXT_ALIGNMENT_CENTER);
+                bx = np.right + 5.0f;
+            }
+
+            if (!isLocked && bx + riskW <= textRight) {
+                const D2D1_COLOR_F rBg = (item.risk == HyperCoreRisk::Risky)
+                    ? Theme::W54_RISK_HIGH_BG
+                    : ((item.risk == HyperCoreRisk::Warn) ? Theme::W54_RISK_WARN_BG : Theme::W54_RISK_SAFE_BG);
+                const D2D1_COLOR_F rBd = (item.risk == HyperCoreRisk::Risky)
+                    ? Theme::W54_RISK_HIGH_BORDER
+                    : ((item.risk == HyperCoreRisk::Warn) ? Theme::W54_RISK_WARN_BORDER : Theme::W54_RISK_SAFE_BORDER);
+                const D2D1_COLOR_F rFg = (item.risk == HyperCoreRisk::Risky)
+                    ? Theme::W54_RISK_HIGH_TEXT
+                    : ((item.risk == HyperCoreRisk::Warn) ? Theme::W54_RISK_WARN_TEXT : Theme::W54_RISK_SAFE_TEXT);
+                const D2D1_RECT_F rp = D2D1::RectF(bx, pillTop, bx + riskW, pillBot);
+                draw::FillRoundRect(scrollUi, rp, 6.0f, rBg);
+                draw::DrawRoundRect(scrollUi, rp, 6.0f, rBd, 1.0f);
+                DrawTextNoSnap(scrollUi, riskTxt, fmtBadge_, rp, rFg, DWRITE_TEXT_ALIGNMENT_CENTER);
+                bx = rp.right + 5.0f;
+            }
+
+            if (!isLocked && item.requiresReboot && bx + 74.0f <= textRight) {
+                const D2D1_RECT_F rbp = D2D1::RectF(bx, pillTop, bx + 74.0f, pillBot);
+                draw::FillRoundRect(scrollUi, rbp, 6.0f, Theme::W54_SEG_TRACK_BG);
+                DrawTextNoSnap(scrollUi, L"Khởi động lại", fmtBadge_, rbp, Theme::TEXT_SECONDARY, DWRITE_TEXT_ALIGNMENT_CENTER);
+                bx = rbp.right + 5.0f;
+            }
+
+            if (draftDiff && bx + 48.0f <= textRight) {
                 DrawTextNoSnap(
-                    ui, item.viRiskNote, fmtBadge_,
-                    D2D1::RectF(textLeft, extraTop, textRight, rr.bottom - 4.0f),
-                    Theme::W54_RISK_HIGH_TEXT
+                    scrollUi,
+                    item.draftSelected ? L"• Sẽ bật" : L"• Sẽ tắt",
+                    fmtBadge_,
+                    D2D1::RectF(bx, pillTop, textRight, pillBot),
+                    Theme::W54_SEG_ACTIVE_TEXT
+                );
+            }
+
+            // Line 2: 1-line viEffect (generous ~480px width) OR Lock icon + 1-sentence lockReason
+            const float line2Top = rr.top + 31.0f;
+            const float line2Bot = rr.top + 50.0f;
+            if (isLocked) {
+                const float lcy = (line2Top + line2Bot) * 0.5f;
+                icons::DrawLockMini(scrollUi, D2D1::RectF(textLeft, lcy - 5.5f, textLeft + 11.0f, lcy + 5.5f), Theme::W54_DISABLED_REASON);
+                const std::wstring reason = item.lockReason.empty()
+                    ? L"Không áp dụng cho máy này"
+                    : item.lockReason;
+                DrawTextNoSnap(
+                    scrollUi, reason, fmtSmall_,
+                    D2D1::RectF(textLeft + 16.0f, line2Top, textRight, line2Bot),
+                    Theme::W54_DISABLED_REASON
+                );
+            } else {
+                DrawTextNoSnap(
+                    scrollUi, item.viEffect, fmtSmall_,
+                    D2D1::RectF(textLeft, line2Top, textRight, line2Bot),
+                    Theme::TEXT_SECONDARY
+                );
+            }
+
+            // Optional Line 3: Wave 53 affects/expert chips or Risky note
+            if (!isLocked) {
+                float extraTop = rr.top + 54.0f;
+                if (HasWave53ItemChips(item)) {
+                    float cx = textLeft;
+                    auto drawChip = [&](std::wstring_view lbl, float w,
+                                        const D2D1_COLOR_F& bg, const D2D1_COLOR_F& bd, const D2D1_COLOR_F& fg) {
+                        if (textRight - cx < 46.0f) return;
+                        const float cw = (std::min)(w, textRight - cx);
+                        const D2D1_RECT_F cr = D2D1::RectF(cx, extraTop, cx + cw, extraTop + 17.0f);
+                        draw::FillRoundRect(scrollUi, cr, 5.0f, bg);
+                        draw::DrawRoundRect(scrollUi, cr, 5.0f, bd, 1.0f);
+                        DrawTextNoSnap(scrollUi, lbl, fmtBadge_, cr, fg, DWRITE_TEXT_ALIGNMENT_CENTER);
+                        cx = cr.right + 5.0f;
+                    };
+                    if (HasAffect(item.affects, TweakAffects::Display)) {
+                        drawChip(L"Có thể ảnh hưởng: Màn hình", 162.0f,
+                                 Theme::W53_AFFECT_DISPLAY_BG, Theme::W53_AFFECT_DISPLAY_BORDER, Theme::W53_AFFECT_DISPLAY_TEXT);
+                    }
+                    if (HasAffect(item.affects, TweakAffects::Network)) {
+                        drawChip(L"Có thể ảnh hưởng: Mạng", 144.0f,
+                                 Theme::W53_AFFECT_NET_BG, Theme::W53_AFFECT_NET_BORDER, Theme::W53_AFFECT_NET_TEXT);
+                    }
+                    if (item.expertOnly) {
+                        drawChip(L"Chuyên gia", 70.0f,
+                                 Theme::W53_AFFECT_EXPERT_BG, Theme::W53_AFFECT_EXPERT_BORDER, Theme::W53_AFFECT_EXPERT_TEXT);
+                    }
+                    extraTop += 21.0f;
+                }
+                if (item.risk == HyperCoreRisk::Risky && !item.viRiskNote.empty()) {
+                    DrawTextNoSnap(
+                        scrollUi, item.viRiskNote, fmtBadge_,
+                        D2D1::RectF(textLeft, extraTop, textRight, rr.bottom - 4.0f),
+                        Theme::W54_RISK_HIGH_TEXT
+                    );
+                }
+            }
+
+            // Right control: uniform brand-blue toggle switch OR 0.9s hold button for Risky OR locked indicator
+            D2D1_RECT_F ctrlR = rl.controlRect;
+            ctrlR.left += slideX; ctrlR.right += slideX;
+            if (isLocked) {
+                const float lcy = (ctrlR.top + ctrlR.bottom) * 0.5f;
+                draw::FillRoundRect(scrollUi, ctrlR, 11.0f, Theme::LOCK36_PILL_BG);
+                draw::DrawRoundRect(scrollUi, ctrlR, 11.0f, Theme::BORDER_DEFAULT, 1.0f);
+                icons::DrawLockMini(
+                    scrollUi, D2D1::RectF((ctrlR.left + ctrlR.right) * 0.5f - 5.5f, lcy - 5.5f,
+                                          (ctrlR.left + ctrlR.right) * 0.5f + 5.5f, lcy + 5.5f),
+                    Theme::LOCK36_PILL_TEXT
+                );
+            } else if (rl.isRiskyHold) {
+                const bool holdingThis = (holdKind_ == HoldTargetKind::RiskyItemRow && holdItemIndex_ == rl.itemIndex);
+                DrawHoldRing(
+                    scrollUi, ctrlR, L"Giữ 0.9s",
+                    holdingThis ? holdProgress_ : 0.0f,
+                    hover_.kind == HitKind::ItemHoldBtn && hover_.index == rl.itemIndex,
+                    !busy_,
+                    true
+                );
+            } else {
+                DrawBrandToggleSwitch(
+                    scrollUi, ctrlR, item.draftSelected,
+                    hover_.kind == HitKind::ItemToggle && hover_.index == rl.itemIndex,
+                    !busy_
                 );
             }
         }
 
-        // Right control: uniform brand-blue toggle switch OR 0.9s hold button for Risky OR locked indicator
-        D2D1_RECT_F ctrlR = rl.controlRect;
-        ctrlR.left += slideX; ctrlR.right += slideX;
-        if (isLocked) {
-            const float lcy = (ctrlR.top + ctrlR.bottom) * 0.5f;
-            draw::FillRoundRect(ui, ctrlR, 11.0f, Theme::LOCK36_PILL_BG);
-            draw::DrawRoundRect(ui, ctrlR, 11.0f, Theme::BORDER_DEFAULT, 1.0f);
-            icons::DrawLockMini(
-                ui, D2D1::RectF((ctrlR.left + ctrlR.right) * 0.5f - 5.5f, lcy - 5.5f,
-                                (ctrlR.left + ctrlR.right) * 0.5f + 5.5f, lcy + 5.5f),
-                Theme::LOCK36_PILL_TEXT
-            );
-        } else if (rl.isRiskyHold) {
-            const bool holdingThis = (holdKind_ == HoldTargetKind::RiskyItemRow && holdItemIndex_ == rl.itemIndex);
-            DrawHoldRing(
-                ui, ctrlR, L"Giữ 0.9s",
-                holdingThis ? holdProgress_ : 0.0f,
-                hover_.kind == HitKind::ItemHoldBtn && hover_.index == rl.itemIndex,
-                !busy_,
-                true
-            );
-        } else {
-            DrawBrandToggleSwitch(
-                ui, ctrlR, item.draftSelected,
-                hover_.kind == HitKind::ItemToggle && hover_.index == rl.itemIndex,
-                !busy_
-            );
+        // 28px bottom fade (W54_FADE_TOP -> W54_FADE_BOT, ZERO PushLayer!)
+        if (m.maxScroll > 0.5f && planScroll_.SnappedY(ui.dpiScale) < m.maxScroll - 2.0f) {
+            FillGradRect(scrollUi, brBottomFade_, m.listFadeRect);
         }
-    }
-
-    // 28px bottom fade (W54_FADE_TOP -> W54_FADE_BOT, ZERO PushLayer!)
-    if (m.maxScroll > 0.5f && planScroll_.CurrentY() < m.maxScroll - 2.0f) {
-        FillGradRect(ui, brBottomFade_, m.listFadeRect);
     }
 
     ui.rt->PopAxisAlignedClip();
@@ -2510,224 +2592,233 @@ void HyperCoreSubView::RenderResultsTab(const UiResources& ui, const LayoutMetri
     draw::DrawRoundRect(ui, card, Theme::RADIUS_CARD, Theme::HC52_DRAWER_BORDER, 1.0f);
 
     ui.rt->PushAxisAlignedClip(m.resultsViewportRect, D2D1_ANTIALIAS_MODE_ALIASED);
+    {
+        draw::ScopedScrollTextMode scrollMode(ui, resultsScroll_.IsAnimating());
+        const UiResources scrollUi = scrollMode.MakeUi(ui);
+        auto inResultsVp = [&](const D2D1_RECT_F& r) noexcept {
+            return r.bottom >= m.resultsViewportRect.top - 4.0f &&
+                   r.top <= m.resultsViewportRect.bottom + 4.0f;
+        };
 
-    // 1. Optional Apply Result Card
-    if (hasApplyResult_) {
-        D2D1_RECT_F rc = m.resultBannerRect;
-        rc.left += slideX; rc.right += slideX;
-        const bool anyFail = (lastApplyResult_.failed > 0);
-        draw::FillRoundRect(ui, rc, 10.0f, anyFail ? Theme::W54_RISK_WARN_BG : Theme::W54_RISK_SAFE_BG);
-        draw::DrawRoundRect(ui, rc, 10.0f, anyFail ? Theme::W54_RISK_WARN_BORDER : Theme::W54_RISK_SAFE_BORDER, 1.0f);
+        // 1. Optional Apply Result Card
+        if (hasApplyResult_ && inResultsVp(m.resultBannerRect)) {
+            D2D1_RECT_F rc = m.resultBannerRect;
+            rc.left += slideX; rc.right += slideX;
+            const bool anyFail = (lastApplyResult_.failed > 0);
+            draw::FillRoundRect(scrollUi, rc, 10.0f, anyFail ? Theme::W54_RISK_WARN_BG : Theme::W54_RISK_SAFE_BG);
+            draw::DrawRoundRect(scrollUi, rc, 10.0f, anyFail ? Theme::W54_RISK_WARN_BORDER : Theme::W54_RISK_SAFE_BORDER, 1.0f);
 
-        std::wstring head;
-        if (lastApplyResult_.driftedTotal > 0) {
-            head = L"Đã khôi phục " + std::to_wstring(lastApplyResult_.driftedRestored) + L"/" +
-                   std::to_wstring(lastApplyResult_.driftedTotal) + L" mục bị Windows đổi";
-        } else {
-            head = std::to_wstring(lastApplyResult_.succeeded) + L" thành công  •  " +
-                   std::to_wstring(lastApplyResult_.skipped) + L" bỏ qua  •  " +
-                   std::to_wstring(lastApplyResult_.failed) + L" lỗi";
+            std::wstring head;
+            if (lastApplyResult_.driftedTotal > 0) {
+                head = L"Đã khôi phục " + std::to_wstring(lastApplyResult_.driftedRestored) + L"/" +
+                       std::to_wstring(lastApplyResult_.driftedTotal) + L" mục bị Windows đổi";
+            } else {
+                head = std::to_wstring(lastApplyResult_.succeeded) + L" thành công  •  " +
+                       std::to_wstring(lastApplyResult_.skipped) + L" bỏ qua  •  " +
+                       std::to_wstring(lastApplyResult_.failed) + L" lỗi";
+            }
+            const float textR = lastApplyResult_.needsReboot ? (m.resultRestartBtnRect.left + slideX - 10.0f) : (rc.right - 12.0f);
+            DrawTextNoSnap(
+                scrollUi, head, fmtBodyBold_,
+                D2D1::RectF(rc.left + 12.0f, rc.top + 8.0f, textR, rc.top + 28.0f),
+                anyFail ? Theme::W54_RISK_WARN_TEXT : Theme::W54_RISK_SAFE_TEXT
+            );
+            const std::wstring sub = !lastApplyResult_.errorDetail.empty()
+                ? lastApplyResult_.errorDetail
+                : (lastApplyResult_.needsReboot
+                       ? L"Một số thay đổi cần khởi động lại máy để có hiệu lực đầy đủ."
+                       : L"Hoàn tất áp dụng an toàn — không cần khởi động lại.");
+            DrawTextNoSnap(
+                scrollUi, sub, fmtSmall_,
+                D2D1::RectF(rc.left + 12.0f, rc.top + 29.0f, textR, rc.bottom - 6.0f),
+                Theme::TEXT_SECONDARY
+            );
+
+            if (lastApplyResult_.needsReboot) {
+                D2D1_RECT_F rb = m.resultRestartBtnRect;
+                rb.left += slideX; rb.right += slideX;
+                draw::DrawSecondaryButton(
+                    scrollUi, rb, L"Khởi động lại ngay",
+                    hover_.kind == HitKind::BtnRestartNow,
+                    pressed_.kind == HitKind::BtnRestartNow, 7.0f
+                );
+            }
         }
-        const float textR = lastApplyResult_.needsReboot ? (m.resultRestartBtnRect.left + slideX - 10.0f) : (rc.right - 12.0f);
-        DrawTextNoSnap(
-            ui, head, fmtBodyBold_,
-            D2D1::RectF(rc.left + 12.0f, rc.top + 8.0f, textR, rc.top + 28.0f),
-            anyFail ? Theme::W54_RISK_WARN_TEXT : Theme::W54_RISK_SAFE_TEXT
-        );
-        const std::wstring sub = !lastApplyResult_.errorDetail.empty()
-            ? lastApplyResult_.errorDetail
-            : (lastApplyResult_.needsReboot
-                   ? L"Một số thay đổi cần khởi động lại máy để có hiệu lực đầy đủ."
-                   : L"Hoàn tất áp dụng an toàn — không cần khởi động lại.");
-        DrawTextNoSnap(
-            ui, sub, fmtSmall_,
-            D2D1::RectF(rc.left + 12.0f, rc.top + 29.0f, textR, rc.bottom - 6.0f),
-            Theme::TEXT_SECONDARY
-        );
 
-        if (lastApplyResult_.needsReboot) {
-            D2D1_RECT_F rb = m.resultRestartBtnRect;
-            rb.left += slideX; rb.right += slideX;
-            draw::DrawSecondaryButton(
-                ui, rb, L"Khởi động lại ngay",
-                hover_.kind == HitKind::BtnRestartNow,
-                pressed_.kind == HitKind::BtnRestartNow, 7.0f
+        // 2. Action Toolbar: Đo lại ngay | (Đo FPS 30s) | Xuất báo cáo | Báo cáo hỗ trợ
+        if (inResultsVp(m.btnRunBenchmarkRect)) {
+            auto drawActionBtn = [&](D2D1_RECT_F br, const wchar_t* lbl, HitKind hk) {
+                if (br.right <= br.left) return;
+                br.left += slideX; br.right += slideX;
+                draw::DrawSecondaryButton(scrollUi, br, lbl, hover_.kind == hk && !busy_, pressed_.kind == hk && !busy_, 8.0f);
+            };
+            drawActionBtn(m.btnRunBenchmarkRect, L"Đo lại ngay", HitKind::BtnRunBenchmark);
+            if (presentMonAvailable_) {
+                const std::wstring fpsLbl = afterFps_.available ? FormatDouble1(afterFps_.avgFps, L"FPS") : L"Đo FPS 30s";
+                drawActionBtn(m.btnRunFpsRect, fpsLbl.c_str(), HitKind::BtnRunFps30s);
+            }
+            drawActionBtn(m.btnExportReportRect, L"Xuất báo cáo", HitKind::BtnExportReport);
+            drawActionBtn(m.btnSupportReportRect, L"Báo cáo hỗ trợ", HitKind::BtnExportSupportReport);
+        }
+
+        // 3. Left: Real Before / After Comparison Table
+        if (inResultsVp(m.telemetryTableRect)) {
+            D2D1_RECT_F tr = m.telemetryTableRect;
+            tr.left += slideX; tr.right += slideX;
+            draw::FillRoundRect(scrollUi, tr, 10.0f, Theme::W54_REPORT_CARD_BG);
+            draw::DrawRoundRect(scrollUi, tr, 10.0f, Theme::W54_REPORT_CARD_BORDER, 1.0f);
+
+            const float tw = tr.right - tr.left;
+            const float col0 = tr.left + 12.0f;
+            const float col1 = tr.left + tw * 0.42f;
+            const float col2 = tr.left + tw * 0.61f;
+            const float col3 = tr.left + tw * 0.80f;
+            const float colR = tr.right - 10.0f;
+
+            const D2D1_RECT_F th = D2D1::RectF(tr.left, tr.top, tr.right, tr.top + 28.0f);
+            DrawTextNoSnap(scrollUi, L"Thông số đo thật", fmtSmallBold_, D2D1::RectF(col0, th.top, col1, th.bottom), Theme::W54_GROUP_LABEL);
+            DrawTextNoSnap(scrollUi, L"Trước", fmtSmallBold_, D2D1::RectF(col1, th.top, col2, th.bottom), Theme::W54_GROUP_LABEL, DWRITE_TEXT_ALIGNMENT_CENTER);
+            DrawTextNoSnap(scrollUi, L"Sau", fmtSmallBold_, D2D1::RectF(col2, th.top, col3, th.bottom), Theme::W54_GROUP_LABEL, DWRITE_TEXT_ALIGNMENT_CENTER);
+            DrawTextNoSnap(scrollUi, L"Chênh lệch", fmtSmallBold_, D2D1::RectF(col3, th.top, colR, th.bottom), Theme::W54_GROUP_LABEL, DWRITE_TEXT_ALIGNMENT_CENTER);
+            draw::DrawLine(scrollUi, tr.left + 8.0f, th.bottom, tr.right - 8.0f, th.bottom, Theme::W54_GROUP_DIVIDER, 1.0f);
+
+            struct CompRow {
+                const wchar_t* label;
+                std::wstring beforeVal;
+                std::wstring afterVal;
+                std::wstring deltaVal;
+                D2D1_COLOR_F deltaCol;
+            };
+
+            auto fmtU32 = [](bool valid, uint32_t v, const wchar_t* suffix = L"") -> std::wstring {
+                return valid ? (std::to_wstring(v) + suffix) : L"Chưa đo";
+            };
+            auto usedRamMB = [](const HyperCoreTelemetrySnapshot& s) -> uint64_t {
+                if (!s.valid) return 0ULL;
+                return (s.ramTotalMB > s.ramAvailMB) ? (s.ramTotalMB - s.ramAvailMB) : 0ULL;
+            };
+            auto fmtUsedRam = [&](const HyperCoreTelemetrySnapshot& s) -> std::wstring {
+                if (!s.valid) return L"Chưa đo";
+                const uint64_t used = usedRamMB(s);
+                if (used > 0ULL) return std::to_wstring(used) + L" MB";
+                return std::to_wstring(s.ramAvailMB) + L" MB";
+            };
+            auto fmtTimer = [](const HyperCoreTelemetrySnapshot& s) -> std::wstring {
+                if (!s.valid || s.timerResMs < 0.0) return L"Chưa đo";
+                return FormatDouble2(s.timerResMs, L"ms");
+            };
+            auto fmtCpu = [](const HyperCoreTelemetrySnapshot& s) -> std::wstring {
+                if (!s.valid || s.cpuFreqMHz == 0u) return L"Chưa đo";
+                return std::to_wstring(s.cpuFreqMHz) + L" MHz";
+            };
+            auto fmtJitter = [](const HyperCoreTelemetrySnapshot& s) -> std::wstring {
+                if (!s.valid || s.schedJitterP50Us < 0.0) return L"Chưa đo";
+                wchar_t b[48]{};
+                ::swprintf_s(b, L"%.0f µs", s.schedJitterP50Us);
+                return b;
+            };
+            auto fmtFps = [](const GameFpsMeasurementResult& f) -> std::wstring {
+                if (!f.available || f.avgFps <= 0.1) return L"Chưa đo";
+                wchar_t b[64]{};
+                ::swprintf_s(b, L"%.0f / %.0f", f.avgFps, f.onePercentLowFps);
+                return b;
+            };
+
+            auto deltaInt = [](bool ok, int64_t b, int64_t a, bool lowerBetter, const wchar_t* unit = L"") -> std::pair<std::wstring, D2D1_COLOR_F> {
+                if (!ok) return {L"—", Theme::W54_DELTA_NEUTRAL};
+                const int64_t d = a - b;
+                if (d == 0) return {L"0", Theme::W54_DELTA_NEUTRAL};
+                const bool good = lowerBetter ? (d < 0) : (d > 0);
+                const std::wstring txt = (d > 0 ? L"+" : L"") + std::to_wstring(d) + unit;
+                return {txt, good ? Theme::W54_DELTA_GOOD : Theme::W54_DELTA_WARN};
+            };
+
+            const bool bothValid = beforeTelemetry_.valid && afterTelemetry_.valid;
+            const auto dProc = deltaInt(bothValid, beforeTelemetry_.winProcessCount, afterTelemetry_.winProcessCount, true);
+            const auto dRam  = deltaInt(bothValid && usedRamMB(beforeTelemetry_) > 0ULL && usedRamMB(afterTelemetry_) > 0ULL,
+                                        static_cast<int64_t>(usedRamMB(beforeTelemetry_)),
+                                        static_cast<int64_t>(usedRamMB(afterTelemetry_)), true, L" MB");
+            const auto dSvc  = deltaInt(bothValid, beforeTelemetry_.runningServicesCount, afterTelemetry_.runningServicesCount, true);
+            const auto dCpu  = deltaInt(bothValid && beforeTelemetry_.cpuFreqMHz > 0u && afterTelemetry_.cpuFreqMHz > 0u,
+                                        beforeTelemetry_.cpuFreqMHz, afterTelemetry_.cpuFreqMHz, false, L" MHz");
+
+            std::wstring dTimerTxt = L"—";
+            D2D1_COLOR_F dTimerCol = Theme::W54_DELTA_NEUTRAL;
+            if (bothValid && beforeTelemetry_.timerResMs > 0.0 && afterTelemetry_.timerResMs > 0.0) {
+                const double dt = afterTelemetry_.timerResMs - beforeTelemetry_.timerResMs;
+                wchar_t b[48]{};
+                ::swprintf_s(b, L"%+.2f ms", dt);
+                dTimerTxt = b;
+                dTimerCol = (dt <= 0.001) ? Theme::W54_DELTA_GOOD : Theme::W54_DELTA_NEUTRAL;
+            }
+
+            std::wstring dJitTxt = L"—";
+            D2D1_COLOR_F dJitCol = Theme::W54_DELTA_NEUTRAL;
+            if (bothValid && beforeTelemetry_.schedJitterP50Us >= 0.0 && afterTelemetry_.schedJitterP50Us >= 0.0) {
+                const double dj = afterTelemetry_.schedJitterP50Us - beforeTelemetry_.schedJitterP50Us;
+                wchar_t b[48]{};
+                ::swprintf_s(b, L"%+.0f µs", dj);
+                dJitTxt = b;
+                dJitCol = (dj <= 0.0) ? Theme::W54_DELTA_GOOD : Theme::W54_DELTA_WARN;
+            }
+
+            std::wstring dFpsTxt = L"—";
+            D2D1_COLOR_F dFpsCol = Theme::W54_DELTA_NEUTRAL;
+            if (beforeFps_.available && afterFps_.available && beforeFps_.avgFps > 0.1 && afterFps_.avgFps > 0.1) {
+                const double df = afterFps_.avgFps - beforeFps_.avgFps;
+                wchar_t b[48]{};
+                ::swprintf_s(b, L"%+.1f", df);
+                dFpsTxt = b;
+                dFpsCol = (df >= 0.0) ? Theme::W54_DELTA_GOOD : Theme::W54_DELTA_WARN;
+            }
+
+            const std::array<CompRow, 7> rows = {{
+                {L"Tiến trình",         fmtU32(beforeTelemetry_.valid, beforeTelemetry_.winProcessCount),      fmtU32(afterTelemetry_.valid, afterTelemetry_.winProcessCount),      dProc.first, dProc.second},
+                {L"RAM đang dùng",      fmtUsedRam(beforeTelemetry_),                                          fmtUsedRam(afterTelemetry_),                                          dRam.first,  dRam.second},
+                {L"Dịch vụ đang chạy",  fmtU32(beforeTelemetry_.valid, beforeTelemetry_.runningServicesCount), fmtU32(afterTelemetry_.valid, afterTelemetry_.runningServicesCount), dSvc.first,  dSvc.second},
+                {L"Độ phân giải Timer", fmtTimer(beforeTelemetry_),                                            fmtTimer(afterTelemetry_),                                            dTimerTxt,   dTimerCol},
+                {L"Xung nhịp CPU",      fmtCpu(beforeTelemetry_),                                              fmtCpu(afterTelemetry_),                                              dCpu.first,  dCpu.second},
+                {L"Độ trễ lập lịch",    fmtJitter(beforeTelemetry_),                                           fmtJitter(afterTelemetry_),                                           dJitTxt,     dJitCol},
+                {L"FPS / 1% Low",       fmtFps(beforeFps_),                                                    fmtFps(afterFps_),                                                    dFpsTxt,     dFpsCol},
+            }};
+
+            float ry = th.bottom + 2.0f;
+            constexpr float rowH = 29.0f;
+            for (size_t i = 0; i < rows.size(); ++i) {
+                if (i > 0u) {
+                    draw::DrawLine(scrollUi, tr.left + 8.0f, ry, tr.right - 8.0f, ry, Theme::WithAlpha(Theme::W54_GROUP_DIVIDER, 0.7f), 1.0f);
+                }
+                DrawTextNoSnap(scrollUi, rows[i].label, fmtSmall_, D2D1::RectF(col0, ry, col1, ry + rowH), Theme::TEXT_PRIMARY);
+                DrawTextNoSnap(scrollUi, rows[i].beforeVal, fmtSmall_, D2D1::RectF(col1, ry, col2, ry + rowH), Theme::TEXT_SECONDARY, DWRITE_TEXT_ALIGNMENT_CENTER);
+                DrawTextNoSnap(scrollUi, rows[i].afterVal, fmtSmallBold_, D2D1::RectF(col2, ry, col3, ry + rowH), Theme::TEXT_PRIMARY, DWRITE_TEXT_ALIGNMENT_CENTER);
+                DrawTextNoSnap(scrollUi, rows[i].deltaVal, fmtSmallBold_, D2D1::RectF(col3, ry, colR, ry + rowH), rows[i].deltaCol, DWRITE_TEXT_ALIGNMENT_CENTER);
+                ry += rowH;
+            }
+        }
+
+        // 4. Right: Interactive Process Field Comparison + Recovery Note
+        if (inResultsVp(m.processFieldRect)) {
+            D2D1_RECT_F pf = m.processFieldRect;
+            pf.left += slideX; pf.right += slideX;
+            RenderProcessField(scrollUi, pf);
+        }
+        if (inResultsVp(m.recoveryHintRect)) {
+            D2D1_RECT_F hr = m.recoveryHintRect;
+            hr.left += slideX; hr.right += slideX;
+            draw::FillRoundRect(scrollUi, hr, 8.0f, Theme::HC52_CANVAS_BG);
+            draw::DrawRoundRect(scrollUi, hr, 8.0f, Theme::HC52_CANVAS_BORDER, 1.0f);
+            DrawTextNoSnap(
+                scrollUi,
+                L"Gói khôi phục ngoại tuyến luôn được lưu tự động trước khi áp dụng.",
+                fmtBadge_,
+                D2D1::RectF(hr.left + 10.0f, hr.top, hr.right - 10.0f, hr.bottom),
+                Theme::TEXT_SECONDARY
             );
         }
-    }
 
-    // 2. Action Toolbar: Đo lại ngay | (Đo FPS 30s) | Xuất báo cáo | Báo cáo hỗ trợ
-    {
-        auto drawActionBtn = [&](D2D1_RECT_F br, const wchar_t* lbl, HitKind hk) {
-            if (br.right <= br.left) return;
-            br.left += slideX; br.right += slideX;
-            draw::DrawSecondaryButton(ui, br, lbl, hover_.kind == hk && !busy_, pressed_.kind == hk && !busy_, 8.0f);
-        };
-        drawActionBtn(m.btnRunBenchmarkRect, L"Đo lại ngay", HitKind::BtnRunBenchmark);
-        if (presentMonAvailable_) {
-            const std::wstring fpsLbl = afterFps_.available ? FormatDouble1(afterFps_.avgFps, L"FPS") : L"Đo FPS 30s";
-            drawActionBtn(m.btnRunFpsRect, fpsLbl.c_str(), HitKind::BtnRunFps30s);
+        if (m.maxScroll > 0.5f && resultsScroll_.SnappedY(ui.dpiScale) < m.maxScroll - 2.0f) {
+            FillGradRect(scrollUi, brBottomFade_, m.resultsFadeRect);
         }
-        drawActionBtn(m.btnExportReportRect, L"Xuất báo cáo", HitKind::BtnExportReport);
-        drawActionBtn(m.btnSupportReportRect, L"Báo cáo hỗ trợ", HitKind::BtnExportSupportReport);
-    }
-
-    // 3. Left: Real Before / After Comparison Table
-    {
-        D2D1_RECT_F tr = m.telemetryTableRect;
-        tr.left += slideX; tr.right += slideX;
-        draw::FillRoundRect(ui, tr, 10.0f, Theme::W54_REPORT_CARD_BG);
-        draw::DrawRoundRect(ui, tr, 10.0f, Theme::W54_REPORT_CARD_BORDER, 1.0f);
-
-        const float tw = tr.right - tr.left;
-        const float col0 = tr.left + 12.0f;
-        const float col1 = tr.left + tw * 0.42f;
-        const float col2 = tr.left + tw * 0.61f;
-        const float col3 = tr.left + tw * 0.80f;
-        const float colR = tr.right - 10.0f;
-
-        const D2D1_RECT_F th = D2D1::RectF(tr.left, tr.top, tr.right, tr.top + 28.0f);
-        DrawTextNoSnap(ui, L"Thông số đo thật", fmtSmallBold_, D2D1::RectF(col0, th.top, col1, th.bottom), Theme::W54_GROUP_LABEL);
-        DrawTextNoSnap(ui, L"Trước", fmtSmallBold_, D2D1::RectF(col1, th.top, col2, th.bottom), Theme::W54_GROUP_LABEL, DWRITE_TEXT_ALIGNMENT_CENTER);
-        DrawTextNoSnap(ui, L"Sau", fmtSmallBold_, D2D1::RectF(col2, th.top, col3, th.bottom), Theme::W54_GROUP_LABEL, DWRITE_TEXT_ALIGNMENT_CENTER);
-        DrawTextNoSnap(ui, L"Chênh lệch", fmtSmallBold_, D2D1::RectF(col3, th.top, colR, th.bottom), Theme::W54_GROUP_LABEL, DWRITE_TEXT_ALIGNMENT_CENTER);
-        draw::DrawLine(ui, tr.left + 8.0f, th.bottom, tr.right - 8.0f, th.bottom, Theme::W54_GROUP_DIVIDER, 1.0f);
-
-        struct CompRow {
-            const wchar_t* label;
-            std::wstring beforeVal;
-            std::wstring afterVal;
-            std::wstring deltaVal;
-            D2D1_COLOR_F deltaCol;
-        };
-
-        auto fmtU32 = [](bool valid, uint32_t v, const wchar_t* suffix = L"") -> std::wstring {
-            return valid ? (std::to_wstring(v) + suffix) : L"Chưa đo";
-        };
-        auto usedRamMB = [](const HyperCoreTelemetrySnapshot& s) -> uint64_t {
-            if (!s.valid) return 0ULL;
-            return (s.ramTotalMB > s.ramAvailMB) ? (s.ramTotalMB - s.ramAvailMB) : 0ULL;
-        };
-        auto fmtUsedRam = [&](const HyperCoreTelemetrySnapshot& s) -> std::wstring {
-            if (!s.valid) return L"Chưa đo";
-            const uint64_t used = usedRamMB(s);
-            if (used > 0ULL) return std::to_wstring(used) + L" MB";
-            return std::to_wstring(s.ramAvailMB) + L" MB";
-        };
-        auto fmtTimer = [](const HyperCoreTelemetrySnapshot& s) -> std::wstring {
-            if (!s.valid || s.timerResMs < 0.0) return L"Chưa đo";
-            return FormatDouble2(s.timerResMs, L"ms");
-        };
-        auto fmtCpu = [](const HyperCoreTelemetrySnapshot& s) -> std::wstring {
-            if (!s.valid || s.cpuFreqMHz == 0u) return L"Chưa đo";
-            return std::to_wstring(s.cpuFreqMHz) + L" MHz";
-        };
-        auto fmtJitter = [](const HyperCoreTelemetrySnapshot& s) -> std::wstring {
-            if (!s.valid || s.schedJitterP50Us < 0.0) return L"Chưa đo";
-            wchar_t b[48]{};
-            ::swprintf_s(b, L"%.0f µs", s.schedJitterP50Us);
-            return b;
-        };
-        auto fmtFps = [](const GameFpsMeasurementResult& f) -> std::wstring {
-            if (!f.available || f.avgFps <= 0.1) return L"Chưa đo";
-            wchar_t b[64]{};
-            ::swprintf_s(b, L"%.0f / %.0f", f.avgFps, f.onePercentLowFps);
-            return b;
-        };
-
-        auto deltaInt = [](bool ok, int64_t b, int64_t a, bool lowerBetter, const wchar_t* unit = L"") -> std::pair<std::wstring, D2D1_COLOR_F> {
-            if (!ok) return {L"—", Theme::W54_DELTA_NEUTRAL};
-            const int64_t d = a - b;
-            if (d == 0) return {L"0", Theme::W54_DELTA_NEUTRAL};
-            const bool good = lowerBetter ? (d < 0) : (d > 0);
-            const std::wstring txt = (d > 0 ? L"+" : L"") + std::to_wstring(d) + unit;
-            return {txt, good ? Theme::W54_DELTA_GOOD : Theme::W54_DELTA_WARN};
-        };
-
-        const bool bothValid = beforeTelemetry_.valid && afterTelemetry_.valid;
-        const auto dProc = deltaInt(bothValid, beforeTelemetry_.winProcessCount, afterTelemetry_.winProcessCount, true);
-        const auto dRam  = deltaInt(bothValid && usedRamMB(beforeTelemetry_) > 0ULL && usedRamMB(afterTelemetry_) > 0ULL,
-                                    static_cast<int64_t>(usedRamMB(beforeTelemetry_)),
-                                    static_cast<int64_t>(usedRamMB(afterTelemetry_)), true, L" MB");
-        const auto dSvc  = deltaInt(bothValid, beforeTelemetry_.runningServicesCount, afterTelemetry_.runningServicesCount, true);
-        const auto dCpu  = deltaInt(bothValid && beforeTelemetry_.cpuFreqMHz > 0u && afterTelemetry_.cpuFreqMHz > 0u,
-                                    beforeTelemetry_.cpuFreqMHz, afterTelemetry_.cpuFreqMHz, false, L" MHz");
-
-        std::wstring dTimerTxt = L"—";
-        D2D1_COLOR_F dTimerCol = Theme::W54_DELTA_NEUTRAL;
-        if (bothValid && beforeTelemetry_.timerResMs > 0.0 && afterTelemetry_.timerResMs > 0.0) {
-            const double dt = afterTelemetry_.timerResMs - beforeTelemetry_.timerResMs;
-            wchar_t b[48]{};
-            ::swprintf_s(b, L"%+.2f ms", dt);
-            dTimerTxt = b;
-            dTimerCol = (dt <= 0.001) ? Theme::W54_DELTA_GOOD : Theme::W54_DELTA_NEUTRAL;
-        }
-
-        std::wstring dJitTxt = L"—";
-        D2D1_COLOR_F dJitCol = Theme::W54_DELTA_NEUTRAL;
-        if (bothValid && beforeTelemetry_.schedJitterP50Us >= 0.0 && afterTelemetry_.schedJitterP50Us >= 0.0) {
-            const double dj = afterTelemetry_.schedJitterP50Us - beforeTelemetry_.schedJitterP50Us;
-            wchar_t b[48]{};
-            ::swprintf_s(b, L"%+.0f µs", dj);
-            dJitTxt = b;
-            dJitCol = (dj <= 0.0) ? Theme::W54_DELTA_GOOD : Theme::W54_DELTA_WARN;
-        }
-
-        std::wstring dFpsTxt = L"—";
-        D2D1_COLOR_F dFpsCol = Theme::W54_DELTA_NEUTRAL;
-        if (beforeFps_.available && afterFps_.available && beforeFps_.avgFps > 0.1 && afterFps_.avgFps > 0.1) {
-            const double df = afterFps_.avgFps - beforeFps_.avgFps;
-            wchar_t b[48]{};
-            ::swprintf_s(b, L"%+.1f", df);
-            dFpsTxt = b;
-            dFpsCol = (df >= 0.0) ? Theme::W54_DELTA_GOOD : Theme::W54_DELTA_WARN;
-        }
-
-        const std::array<CompRow, 7> rows = {{
-            {L"Tiến trình",         fmtU32(beforeTelemetry_.valid, beforeTelemetry_.winProcessCount),      fmtU32(afterTelemetry_.valid, afterTelemetry_.winProcessCount),      dProc.first, dProc.second},
-            {L"RAM đang dùng",      fmtUsedRam(beforeTelemetry_),                                          fmtUsedRam(afterTelemetry_),                                          dRam.first,  dRam.second},
-            {L"Dịch vụ đang chạy",  fmtU32(beforeTelemetry_.valid, beforeTelemetry_.runningServicesCount), fmtU32(afterTelemetry_.valid, afterTelemetry_.runningServicesCount), dSvc.first,  dSvc.second},
-            {L"Độ phân giải Timer", fmtTimer(beforeTelemetry_),                                            fmtTimer(afterTelemetry_),                                            dTimerTxt,   dTimerCol},
-            {L"Xung nhịp CPU",      fmtCpu(beforeTelemetry_),                                              fmtCpu(afterTelemetry_),                                              dCpu.first,  dCpu.second},
-            {L"Độ trễ lập lịch",    fmtJitter(beforeTelemetry_),                                           fmtJitter(afterTelemetry_),                                           dJitTxt,     dJitCol},
-            {L"FPS / 1% Low",       fmtFps(beforeFps_),                                                    fmtFps(afterFps_),                                                    dFpsTxt,     dFpsCol},
-        }};
-
-        float ry = th.bottom + 2.0f;
-        constexpr float rowH = 29.0f;
-        for (size_t i = 0; i < rows.size(); ++i) {
-            if (i > 0u) {
-                draw::DrawLine(ui, tr.left + 8.0f, ry, tr.right - 8.0f, ry, Theme::WithAlpha(Theme::W54_GROUP_DIVIDER, 0.7f), 1.0f);
-            }
-            DrawTextNoSnap(ui, rows[i].label, fmtSmall_, D2D1::RectF(col0, ry, col1, ry + rowH), Theme::TEXT_PRIMARY);
-            DrawTextNoSnap(ui, rows[i].beforeVal, fmtSmall_, D2D1::RectF(col1, ry, col2, ry + rowH), Theme::TEXT_SECONDARY, DWRITE_TEXT_ALIGNMENT_CENTER);
-            DrawTextNoSnap(ui, rows[i].afterVal, fmtSmallBold_, D2D1::RectF(col2, ry, col3, ry + rowH), Theme::TEXT_PRIMARY, DWRITE_TEXT_ALIGNMENT_CENTER);
-            DrawTextNoSnap(ui, rows[i].deltaVal, fmtSmallBold_, D2D1::RectF(col3, ry, colR, ry + rowH), rows[i].deltaCol, DWRITE_TEXT_ALIGNMENT_CENTER);
-            ry += rowH;
-        }
-    }
-
-    // 4. Right: Interactive Process Field Comparison + Recovery Note
-    {
-        D2D1_RECT_F pf = m.processFieldRect;
-        pf.left += slideX; pf.right += slideX;
-        RenderProcessField(ui, pf);
-
-        D2D1_RECT_F hr = m.recoveryHintRect;
-        hr.left += slideX; hr.right += slideX;
-        draw::FillRoundRect(ui, hr, 8.0f, Theme::HC52_CANVAS_BG);
-        draw::DrawRoundRect(ui, hr, 8.0f, Theme::HC52_CANVAS_BORDER, 1.0f);
-        DrawTextNoSnap(
-            ui,
-            L"Gói khôi phục ngoại tuyến luôn được lưu tự động trước khi áp dụng.",
-            fmtBadge_,
-            D2D1::RectF(hr.left + 10.0f, hr.top, hr.right - 10.0f, hr.bottom),
-            Theme::TEXT_SECONDARY
-        );
-    }
-
-    if (m.maxScroll > 0.5f && resultsScroll_.CurrentY() < m.maxScroll - 2.0f) {
-        FillGradRect(ui, brBottomFade_, m.resultsFadeRect);
     }
 
     ui.rt->PopAxisAlignedClip();
@@ -3130,14 +3221,20 @@ void HyperCoreSubView::DrawTextNoSnap(const UiResources& ui,
     useFmt->SetParagraphAlignment(vAlign);
     useFmt->SetWordWrapping(wordWrap ? DWRITE_WORD_WRAPPING_WRAP : DWRITE_WORD_WRAPPING_NO_WRAP);
 
+    const D2D1_RECT_F drawRect = ui.isScrolling ? draw::SnapRect(ui, rect) : rect;
+    const D2D1_DRAW_TEXT_OPTIONS opts = ui.isScrolling
+        ? D2D1_DRAW_TEXT_OPTIONS_CLIP
+        : (D2D1_DRAW_TEXT_OPTIONS_NO_SNAP | D2D1_DRAW_TEXT_OPTIONS_CLIP);
+
     ui.brush->SetColor(eff);
     ui.rt->DrawText(
         text.data(),
         static_cast<UINT32>(text.size()),
         useFmt,
-        rect,
+        drawRect,
         ui.brush,
-        D2D1_DRAW_TEXT_OPTIONS_NO_SNAP | D2D1_DRAW_TEXT_OPTIONS_CLIP
+        opts,
+        DWRITE_MEASURING_MODE_NATURAL
     );
 
     useFmt->SetTextAlignment(prevH);
@@ -3456,20 +3553,30 @@ bool HyperCoreSubView::OnMouseUp(float x, float y, const D2D1_RECT_F& bounds) {
 }
 
 bool HyperCoreSubView::OnMouseWheel(float delta, const D2D1_RECT_F& bounds) {
-    if (openPopup_ != PopupKind::None) {
-        return false;
-    }
     lastBounds_ = bounds;
     hasLastBounds_ = true;
+    if (openPopup_ != PopupKind::None) {
+        openPopup_ = PopupKind::None;
+        overflowConfirmArmedIdx_ = -1;
+        return true;
+    }
     const LayoutMetrics m = ComputeLayout(bounds);
     auto& sc = ActiveScroll();
     sc.SetMaxScroll(m.maxScroll);
     if (m.maxScroll <= 0.5f) {
+        if (sc.CurrentY() > 0.0f || sc.IsAnimating()) {
+            sc.ResetToTop();
+            return true;
+        }
         return false;
     }
-    const float notches = (std::fabs(delta) > 20.0f) ? (delta / 120.0f) : delta;
-    sc.OnWheelNotches(notches);
-    return true;
+    // Never block right-column / drawer / plan / results scroll when hovering over switches, hold buttons, or rows.
+    const float prevTarget = sc.TargetY();
+    const float prevCur = sc.CurrentY();
+    sc.OnWheelDelta(delta);
+    return sc.IsAnimating() ||
+           (std::fabs(sc.TargetY() - prevTarget) >= 0.05f) ||
+           (std::fabs(sc.CurrentY() - prevCur) >= 0.05f);
 }
 
 bool HyperCoreSubView::OnKeyDown(WPARAM vk) {
@@ -3659,11 +3766,18 @@ bool HyperCoreSubView::UpdateAnimation(float dtSeconds) {
     const float dt = (std::clamp)(dtSeconds, 0.0f, 0.05f);
     bool any = false;
 
+    bool scrollMoved = false;
     if (planScroll_.Update(dt)) {
         any = true;
+        scrollMoved = true;
     }
     if (resultsScroll_.Update(dt)) {
         any = true;
+        scrollMoved = true;
+    }
+    if (scrollMoved && hasLastBounds_ && !draggingScrollbar_ && !draggingWipe_ &&
+        openPopup_ == PopupKind::None && draw::PointInRect(lastMouseX_, lastMouseY_, lastBounds_)) {
+        hover_ = HitTest(lastMouseX_, lastMouseY_, ComputeLayout(lastBounds_));
     }
 
     if (onboardingAnimActive_) {

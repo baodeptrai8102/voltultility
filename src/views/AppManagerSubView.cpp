@@ -795,8 +795,8 @@ void AppManagerSubView::Render(const UiResources& ui, const D2D1_RECT_F& bounds)
             FillRoundRect(ui, D2D1::RectF(textLeft - 1.0f, lm.searchRect.top + 7.0f, textLeft + qw + 2.0f, lm.searchRect.bottom - 7.0f),
                           4.0f, Theme::HEADER_PILL_BG);
         }
-        DrawTextClipped(ui, searchQuery_, ui.fontSmall, queryRect, Theme::TITLE_GENZ,
-                        DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+        draw::DrawTextEllipsis(ui, searchQuery_, ui.fontSmall, queryRect, Theme::TITLE_GENZ,
+                               DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
 
         // Clear '×'
         const bool clrHov = (hover_.kind == HitKind::SearchClear);
@@ -861,137 +861,156 @@ void AppManagerSubView::Render(const UiResources& ui, const D2D1_RECT_F& bounds)
                    Theme::TURBO_DIVIDER, 1.0f);
 
     // -----------------------------------------------------------------------
-    // 2. Scrollable App List (ALIASED clip + Viewport Culling!)
+    // 2. Scrollable App List (ALIASED clip + ScopedScrollTextMode + Viewport Culling!)
     // -----------------------------------------------------------------------
+    const float scrollY = scroll_.SnappedY(ui.dpiScale);
     ui.rt->PushAxisAlignedClip(lm.listRect, D2D1_ANTIALIAS_MODE_ALIASED);
+    {
+        draw::ScopedScrollTextMode scrollMode(ui, scroll_.IsAnimating());
+        const UiResources scrollUi = scrollMode.MakeUi(ui);
+        const D2D1_DRAW_TEXT_OPTIONS textOpts = scrollUi.isScrolling
+            ? D2D1_DRAW_TEXT_OPTIONS_CLIP
+            : (D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_NO_SNAP);
+        auto snapPt = [&](float x, float y) noexcept -> D2D1_POINT_2F {
+            return scrollUi.isScrolling
+                ? D2D1::Point2F(draw::SnapDip(scrollUi, x), draw::SnapDip(scrollUi, y))
+                : D2D1::Point2F(x, y);
+        };
 
-    if (filteredRows_.empty()) {
-        const D2D1_RECT_F emptyCard = D2D1::RectF(
-            lm.listRect.left,
-            lm.listRect.top + 8.0f,
-            lm.listRect.right,
-            lm.listRect.top + 104.0f);
-        FillRoundRect(ui, emptyCard, 12.0f, Theme::BG_CARD);
-        DrawRoundRect(ui, emptyCard, 12.0f, Theme::BORDER_DEFAULT, 1.0f);
-        const std::wstring msg = scanning_
-                                     ? L"Đang quét danh sách ứng dụng đã cài đặt..."
-                                     : (apps_.empty()
-                                            ? L"Chưa có dữ liệu ứng dụng. Nhấn Làm mới để quét."
-                                            : L"Không tìm thấy ứng dụng phù hợp với từ khóa tìm kiếm.");
-        DrawTextClipped(ui, msg, ui.fontBody, emptyCard, Theme::TEXT_SECONDARY,
-                        DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
-    } else {
-        const float scrollY = scroll_.CurrentY();
-        const int firstIdx = (std::max)(0, static_cast<int>(std::floor(scrollY / kRowStride)) - 1);
-        const int lastIdx = (std::min)(
-            static_cast<int>(filteredRows_.size()) - 1,
-            static_cast<int>(std::ceil((scrollY + (lm.listRect.bottom - lm.listRect.top)) / kRowStride)) + 1);
+        if (filteredRows_.empty()) {
+            const D2D1_RECT_F emptyCard = D2D1::RectF(
+                lm.listRect.left,
+                lm.listRect.top + 8.0f,
+                lm.listRect.right,
+                lm.listRect.top + 104.0f);
+            FillRoundRect(scrollUi, emptyCard, 12.0f, Theme::BG_CARD);
+            DrawRoundRect(scrollUi, emptyCard, 12.0f, Theme::BORDER_DEFAULT, 1.0f);
+            const std::wstring msg = scanning_
+                                         ? L"Đang quét danh sách ứng dụng đã cài đặt..."
+                                         : (apps_.empty()
+                                                ? L"Chưa có dữ liệu ứng dụng. Nhấn Làm mới để quét."
+                                                : L"Không tìm thấy ứng dụng phù hợp với từ khóa tìm kiếm.");
+            draw::DrawTextEllipsis(
+                scrollUi, msg, scrollUi.fontBody,
+                D2D1::RectF(emptyCard.left + 16.0f, emptyCard.top, emptyCard.right - 16.0f, emptyCard.bottom),
+                Theme::TEXT_SECONDARY,
+                DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+        } else {
+            const int firstIdx = (std::max)(0, static_cast<int>(std::floor(scrollY / kRowStride)) - 1);
+            const int lastIdx = (std::min)(
+                static_cast<int>(filteredRows_.size()) - 1,
+                static_cast<int>(std::ceil((scrollY + (lm.listRect.bottom - lm.listRect.top)) / kRowStride)) + 1);
 
-        const float effectiveAlpha = (std::clamp)(ui.contentAlpha, 0.0f, 1.0f);
-        const D2D1_COLOR_F titleCol = draw::ApplyContentAlpha(ui, Theme::CARD_BENTO_TITLE);
-        const D2D1_COLOR_F subCol = draw::ApplyContentAlpha(ui, Theme::TEXT_SECONDARY);
-        const D2D1_COLOR_F sizePosCol = draw::ApplyContentAlpha(ui, Theme::TITLE_GENZ);
-        const D2D1_COLOR_F sizeZeroCol = draw::ApplyContentAlpha(ui, Theme::TEXT_MUTED);
+            const float effectiveAlpha = (std::clamp)(scrollUi.contentAlpha, 0.0f, 1.0f);
+            const D2D1_COLOR_F titleCol = draw::ApplyContentAlpha(scrollUi, Theme::CARD_BENTO_TITLE);
+            const D2D1_COLOR_F subCol = draw::ApplyContentAlpha(scrollUi, Theme::TEXT_SECONDARY);
+            const D2D1_COLOR_F sizePosCol = draw::ApplyContentAlpha(scrollUi, Theme::TITLE_GENZ);
+            const D2D1_COLOR_F sizeZeroCol = draw::ApplyContentAlpha(scrollUi, Theme::TEXT_MUTED);
 
-        for (int i = firstIdx; i <= lastIdx; ++i) {
-            const float rowTop = lm.listRect.top + static_cast<float>(i) * kRowStride - scrollY;
-            const float rowBot = rowTop + kRowHeight;
-            if (rowBot < lm.listRect.top || rowTop > lm.listRect.bottom) {
-                continue;
-            }
-
-            const auto& row = filteredRows_[static_cast<size_t>(i)];
-            const auto& app = apps_[row.appIndex];
-
-            const D2D1_RECT_F cardRect = D2D1::RectF(lm.listRect.left, rowTop, lm.cardRight, rowBot);
-            const bool rowHov = (!modalOpen_ && hover_.rowIndex == i);
-
-            DrawSoftCardShadow(ui, cardRect, 12.0f);
-            FillRoundRect(ui, cardRect, 12.0f, rowHov ? Theme::TURBO_FEAT_HOVER_BG : Theme::BG_CARD);
-            DrawRoundRect(ui, cardRect, 12.0f, rowHov ? Theme::CHECKBOX_BORDER : Theme::BORDER_DEFAULT, 1.0f);
-            DrawTopSpecular(ui, cardRect, 12.0f);
-
-            // Real WIC App Logo Container (36x36px, r=9px) — O(1) RAM-committed bitmap lookup ONLY (ZERO disk I/O!)
-            const float iconTop = rowTop + (kRowHeight - 36.0f) * 0.5f;
-            const D2D1_RECT_F iconBox = D2D1::RectF(cardRect.left + 12.0f, iconTop, cardRect.left + 48.0f, iconTop + 36.0f);
-            FillRoundRect(ui, iconBox, 9.0f, Theme::TURBO_FEAT_ICON_BG);
-            DrawRoundRect(ui, iconBox, 9.0f, Theme::TURBO_DIVIDER, 1.0f);
-
-            ID2D1Bitmap* appBmp = iconCache_ ? iconCache_->GetCachedBitmapOnly(app.id) : nullptr;
-            if (appBmp != nullptr) {
-                const D2D1_RECT_F bmpRect = D2D1::RectF(
-                    iconBox.left + 3.0f, iconBox.top + 3.0f, iconBox.right - 3.0f, iconBox.bottom - 3.0f);
-                ui.rt->DrawBitmap(appBmp, bmpRect, effectiveAlpha, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
-            } else {
-                DrawFallbackCubeIcon(ui, iconBox, Theme::ACCENT_PRIMARY);
-            }
-
-            // Right-side controls
-            D2D1_RECT_F folderBtn{}, uninstallBtn{}, sizeRect{};
-            ComputeRowButtons(cardRect, folderBtn, uninstallBtn, sizeRect);
-
-            // Middle: Pre-cached IDWriteTextLayout* (ZERO CreateTextLayout calls per frame!)
-            const float midLeft = iconBox.right + 12.0f;
-            if (sizeRect.left - 10.0f > midLeft + 8.0f) {
-                if (row.nameLayout) {
-                    ui.brush->SetColor(titleCol);
-                    ui.rt->DrawTextLayout(D2D1::Point2F(midLeft, rowTop + 9.0f), row.nameLayout, ui.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            for (int i = firstIdx; i <= lastIdx; ++i) {
+                const float rowTop = lm.listRect.top + static_cast<float>(i) * kRowStride - scrollY;
+                const float rowBot = rowTop + kRowHeight;
+                if (rowBot < lm.listRect.top || rowTop > lm.listRect.bottom) {
+                    continue;
                 }
-                if (row.subLayout) {
-                    ui.brush->SetColor(subCol);
-                    ui.rt->DrawTextLayout(D2D1::Point2F(midLeft, rowTop + 31.0f), row.subLayout, ui.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+
+                const auto& row = filteredRows_[static_cast<size_t>(i)];
+                const auto& app = apps_[row.appIndex];
+
+                const D2D1_RECT_F cardRect = D2D1::RectF(lm.listRect.left, rowTop, lm.cardRight, rowBot);
+                const bool rowHov = (!modalOpen_ && hover_.rowIndex == i);
+
+                DrawSoftCardShadow(scrollUi, cardRect, 12.0f);
+                FillRoundRect(scrollUi, cardRect, 12.0f, rowHov ? Theme::TURBO_FEAT_HOVER_BG : Theme::BG_CARD);
+                DrawRoundRect(scrollUi, cardRect, 12.0f, rowHov ? Theme::CHECKBOX_BORDER : Theme::BORDER_DEFAULT, 1.0f);
+                DrawTopSpecular(scrollUi, cardRect, 12.0f);
+
+                // Real WIC App Logo Container (36x36px, r=9px) — O(1) RAM-committed bitmap lookup ONLY (ZERO disk I/O!)
+                const float iconTop = rowTop + (kRowHeight - 36.0f) * 0.5f;
+                const D2D1_RECT_F iconBox = D2D1::RectF(cardRect.left + 12.0f, iconTop, cardRect.left + 48.0f, iconTop + 36.0f);
+                FillRoundRect(scrollUi, iconBox, 9.0f, Theme::TURBO_FEAT_ICON_BG);
+                DrawRoundRect(scrollUi, iconBox, 9.0f, Theme::TURBO_DIVIDER, 1.0f);
+
+                ID2D1Bitmap* appBmp = iconCache_ ? iconCache_->GetCachedBitmapOnly(app.id) : nullptr;
+                if (appBmp != nullptr) {
+                    const D2D1_RECT_F bmpRect = D2D1::RectF(
+                        iconBox.left + 3.0f, iconBox.top + 3.0f, iconBox.right - 3.0f, iconBox.bottom - 3.0f);
+                    scrollUi.rt->DrawBitmap(appBmp, bmpRect, effectiveAlpha, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                } else {
+                    DrawFallbackCubeIcon(scrollUi, iconBox, Theme::ACCENT_PRIMARY);
+                }
+
+                // Right-side controls
+                D2D1_RECT_F folderBtn{}, uninstallBtn{}, sizeRect{};
+                ComputeRowButtons(cardRect, folderBtn, uninstallBtn, sizeRect);
+
+                // Middle: Pre-cached IDWriteTextLayout* (ZERO CreateTextLayout calls per frame!)
+                const float midLeft = iconBox.right + 12.0f;
+                if (sizeRect.left - 10.0f > midLeft + 8.0f) {
+                    if (row.nameLayout) {
+                        scrollUi.brush->SetColor(titleCol);
+                        scrollUi.rt->DrawTextLayout(snapPt(midLeft, rowTop + 9.0f), row.nameLayout, scrollUi.brush, textOpts);
+                    }
+                    if (row.subLayout) {
+                        scrollUi.brush->SetColor(subCol);
+                        scrollUi.rt->DrawTextLayout(snapPt(midLeft, rowTop + 31.0f), row.subLayout, scrollUi.brush, textOpts);
+                    }
+                }
+
+                // Size column (pre-cached layout)
+                if (row.sizeLayout) {
+                    scrollUi.brush->SetColor(app.sizeBytes > 0 ? sizePosCol : sizeZeroCol);
+                    scrollUi.rt->DrawTextLayout(snapPt(sizeRect.left, sizeRect.top), row.sizeLayout, scrollUi.brush, textOpts);
+                }
+
+                // Compact Open Folder button
+                const bool fHov = (!modalOpen_ && row.hasFolder && hover_.kind == HitKind::RowFolder && hover_.rowIndex == i);
+                const bool fPress = (!modalOpen_ && row.hasFolder && pressed_.kind == HitKind::RowFolder && pressed_.rowIndex == i);
+                FillRoundRect(scrollUi, folderBtn, 8.0f,
+                              !row.hasFolder ? Theme::TURBO_ICONBOX_OFF_BG
+                                             : (fPress ? Theme::BG_SURFACE_SUBTLE : (fHov ? Theme::TURBO_FEAT_HOVER_BG : Theme::BG_CARD)));
+                DrawRoundRect(scrollUi, folderBtn, 8.0f,
+                              !row.hasFolder ? Theme::TURBO_ICONBOX_OFF_BORDER : (fHov ? Theme::BORDER_ACTIVE : Theme::BORDER_DEFAULT), 1.0f);
+                DrawFolderIcon(scrollUi, folderBtn,
+                               !row.hasFolder ? Theme::WithAlpha(Theme::TEXT_MUTED, 0.55f)
+                                              : (fHov ? Theme::ACCENT_PRIMARY : Theme::TEXT_SECONDARY));
+
+                // Uninstall button (soft coral Danger border/text + cached label layout)
+                const bool uEnabled = !uninstalling_;
+                const bool uHov = (!modalOpen_ && uEnabled && hover_.kind == HitKind::RowUninstall && hover_.rowIndex == i);
+                const bool uPress = (!modalOpen_ && uEnabled && pressed_.kind == HitKind::RowUninstall && pressed_.rowIndex == i);
+                const D2D1_COLOR_F uBg = (uHov || uPress) ? Theme::DANGER_SOFT_BG : Theme::BG_CARD;
+                const D2D1_COLOR_F uBd = uEnabled ? (uHov ? Theme::DANGER_TEXT : Theme::DANGER_SOFT_BORDER) : Theme::TURBO_ICONBOX_OFF_BORDER;
+                const D2D1_COLOR_F uFg = uEnabled ? Theme::DANGER_TEXT : Theme::WithAlpha(Theme::DANGER_TEXT, 0.45f);
+                FillRoundRect(scrollUi, uninstallBtn, 8.0f, uBg);
+                DrawRoundRect(scrollUi, uninstallBtn, 8.0f, uBd, 1.1f);
+                if (uninstallBtnLayout_) {
+                    scrollUi.brush->SetColor(draw::ApplyContentAlpha(scrollUi, uFg));
+                    scrollUi.rt->DrawTextLayout(snapPt(uninstallBtn.left, uninstallBtn.top), uninstallBtnLayout_, scrollUi.brush, textOpts);
                 }
             }
 
-            // Size column (pre-cached layout)
-            if (row.sizeLayout) {
-                ui.brush->SetColor(app.sizeBytes > 0 ? sizePosCol : sizeZeroCol);
-                ui.rt->DrawTextLayout(D2D1::Point2F(sizeRect.left, sizeRect.top), row.sizeLayout, ui.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            // Bottom soft fade when scrolled above bottom
+            if (lm.hasScrollbar && bottomFadeBrush_ && (lm.maxScroll - scrollY) > 2.0f) {
+                const D2D1_RECT_F fadeRect = D2D1::RectF(lm.listRect.left, lm.listRect.bottom - 18.0f, lm.cardRight, lm.listRect.bottom);
+                bottomFadeBrush_->SetStartPoint(D2D1::Point2F(fadeRect.left, fadeRect.top));
+                bottomFadeBrush_->SetEndPoint(D2D1::Point2F(fadeRect.left, fadeRect.bottom));
+                bottomFadeBrush_->SetOpacity(effectiveAlpha);
+                scrollUi.rt->FillRectangle(fadeRect, bottomFadeBrush_);
             }
-
-            // Compact Open Folder button
-            const bool fHov = (!modalOpen_ && row.hasFolder && hover_.kind == HitKind::RowFolder && hover_.rowIndex == i);
-            const bool fPress = (!modalOpen_ && row.hasFolder && pressed_.kind == HitKind::RowFolder && pressed_.rowIndex == i);
-            FillRoundRect(ui, folderBtn, 8.0f,
-                          !row.hasFolder ? Theme::TURBO_ICONBOX_OFF_BG
-                                         : (fPress ? Theme::BG_SURFACE_SUBTLE : (fHov ? Theme::TURBO_FEAT_HOVER_BG : Theme::BG_CARD)));
-            DrawRoundRect(ui, folderBtn, 8.0f,
-                          !row.hasFolder ? Theme::TURBO_ICONBOX_OFF_BORDER : (fHov ? Theme::BORDER_ACTIVE : Theme::BORDER_DEFAULT), 1.0f);
-            DrawFolderIcon(ui, folderBtn,
-                           !row.hasFolder ? Theme::WithAlpha(Theme::TEXT_MUTED, 0.55f)
-                                          : (fHov ? Theme::ACCENT_PRIMARY : Theme::TEXT_SECONDARY));
-
-            // Uninstall button (soft coral Danger border/text + cached label layout)
-            const bool uEnabled = !uninstalling_;
-            const bool uHov = (!modalOpen_ && uEnabled && hover_.kind == HitKind::RowUninstall && hover_.rowIndex == i);
-            const bool uPress = (!modalOpen_ && uEnabled && pressed_.kind == HitKind::RowUninstall && pressed_.rowIndex == i);
-            const D2D1_COLOR_F uBg = (uHov || uPress) ? Theme::DANGER_SOFT_BG : Theme::BG_CARD;
-            const D2D1_COLOR_F uBd = uEnabled ? (uHov ? Theme::DANGER_TEXT : Theme::DANGER_SOFT_BORDER) : Theme::TURBO_ICONBOX_OFF_BORDER;
-            const D2D1_COLOR_F uFg = uEnabled ? Theme::DANGER_TEXT : Theme::WithAlpha(Theme::DANGER_TEXT, 0.45f);
-            FillRoundRect(ui, uninstallBtn, 8.0f, uBg);
-            DrawRoundRect(ui, uninstallBtn, 8.0f, uBd, 1.1f);
-            if (uninstallBtnLayout_) {
-                ui.brush->SetColor(draw::ApplyContentAlpha(ui, uFg));
-                ui.rt->DrawTextLayout(D2D1::Point2F(uninstallBtn.left, uninstallBtn.top), uninstallBtnLayout_, ui.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-            }
-        }
-
-        // Bottom soft fade when scrolled above bottom
-        if (lm.hasScrollbar && bottomFadeBrush_ && (lm.maxScroll - scroll_.CurrentY()) > 2.0f) {
-            const D2D1_RECT_F fadeRect = D2D1::RectF(lm.listRect.left, lm.listRect.bottom - 18.0f, lm.cardRight, lm.listRect.bottom);
-            bottomFadeBrush_->SetStartPoint(D2D1::Point2F(fadeRect.left, fadeRect.top));
-            bottomFadeBrush_->SetEndPoint(D2D1::Point2F(fadeRect.left, fadeRect.bottom));
-            bottomFadeBrush_->SetOpacity(effectiveAlpha);
-            ui.rt->FillRectangle(fadeRect, bottomFadeBrush_);
         }
     }
 
-    // Slim scrollbar (5px idle -> 7px hover/drag)
+    // Slim scrollbar (5px idle -> 7px hover/drag, aligned to snapped scroll offset)
     if (lm.hasScrollbar) {
+        const float trackH = (std::max)(1.0f, lm.scrollTrackRect.bottom - lm.scrollTrackRect.top);
+        const float thumbH = (std::max)(24.0f, lm.scrollThumbRect.bottom - lm.scrollThumbRect.top);
+        const float ratio = (lm.maxScroll > 0.5f) ? (std::clamp)(scrollY / lm.maxScroll, 0.0f, 1.0f) : 0.0f;
+        const float thumbTop = lm.scrollTrackRect.top + (trackH - thumbH) * ratio;
         const bool sbActive = draggingScrollbar_ || hover_.kind == HitKind::ScrollbarThumb;
         const float halfW = sbActive ? 3.5f : 2.5f;
         const float cx = lm.listRect.right - 5.5f;
-        const D2D1_RECT_F thumb = D2D1::RectF(cx - halfW, lm.scrollThumbRect.top, cx + halfW, lm.scrollThumbRect.bottom);
+        const D2D1_RECT_F thumb = D2D1::RectF(cx - halfW, thumbTop, cx + halfW, thumbTop + thumbH);
         FillRoundRect(ui, thumb, halfW,
                       draggingScrollbar_ ? Theme::SCROLL_THUMB_DRAG
                                          : (sbActive ? Theme::SCROLL_THUMB_HOVER : Theme::SCROLL_THUMB));
@@ -1246,11 +1265,18 @@ bool AppManagerSubView::OnMouseWheel(float delta, const D2D1_RECT_F& bounds) {
     }
     ClampScroll(bounds);
     if (scroll_.MaxScroll() <= 0.5f) {
+        if (scroll_.CurrentY() > 0.0f || scroll_.IsAnimating()) {
+            scroll_.ResetToTop();
+            return true;
+        }
         return false;
     }
-    const float notches = (std::fabs(delta) > 20.0f) ? (delta / 120.0f) : delta;
-    scroll_.OnWheelNotches(notches);
-    return true;
+    const float prevTarget = scroll_.TargetY();
+    const float prevCur = scroll_.CurrentY();
+    scroll_.OnWheelDelta(delta);
+    return scroll_.IsAnimating() ||
+           (std::fabs(scroll_.TargetY() - prevTarget) >= 0.05f) ||
+           (std::fabs(scroll_.CurrentY() - prevCur) >= 0.05f);
 }
 
 bool AppManagerSubView::OnChar(wchar_t ch) {

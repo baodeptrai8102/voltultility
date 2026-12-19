@@ -11,6 +11,7 @@
 #include <dwrite.h>
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -24,6 +25,12 @@ enum class ToastKind : int {
     SuccessOff = 2,
     Warn       = 3,
     Error      = 4
+};
+
+struct ToastActionButton {
+    std::wstring label;
+    std::function<void()> onClick;
+    bool isDanger = false;
 };
 
 // Phase 31 Ultra-Minimal Toast Manager (Bottom-Right, 42px / 54px, 18px Balanced Padding)
@@ -55,6 +62,11 @@ public:
     static constexpr float  kIconSize         = 15.0f;
     static constexpr float  kIconTextGap      = 11.0f;
     static constexpr float  kChromeWidth      = kPadX + kIconSize + kIconTextGap + kPadX; // 62.0f
+    static constexpr float  kActionBtnH       = 26.0f;
+    static constexpr float  kActionBtnGap     = 8.0f;
+    static constexpr float  kActionTopGap     = 9.0f;
+    static constexpr float  kActionBtnMinW    = 74.0f;
+    static constexpr float  kActionBtnPadX    = 12.0f;
 
     ToastManager() noexcept = default;
     ~ToastManager() noexcept;
@@ -80,6 +92,13 @@ public:
         std::wstring title,
         std::wstring subtitle = L"",
         ToastKind kind = ToastKind::Info);
+    void ShowOrUpdateStickyActionToast(
+        uint64_t reqId,
+        std::wstring title,
+        std::wstring subtitle,
+        ToastKind kind,
+        std::vector<ToastActionButton> actions);
+    void DismissByReqId(uint64_t reqId) noexcept;
 
     void OnHoldTimerExpired() noexcept;
     void ResetHidden() noexcept;
@@ -92,6 +111,8 @@ public:
     bool NeedsAnimation() const noexcept;
     bool IsVisible() const noexcept;
 
+    bool OnMouseMove(float x, float y, float clientW, float clientH) noexcept;
+    bool WantsHandCursor() const noexcept;
     bool OnMouseDown(float x, float y, float clientW, float clientH) noexcept;
     bool HitTest(float x, float y, float clientW, float clientH) const noexcept;
 
@@ -108,8 +129,10 @@ private:
         State        state           = State::Holding;
         ToastKind    kind            = ToastKind::Info;
         uint64_t     reqId           = 0;
+        bool         sticky          = false;
         std::wstring title;
         std::wstring subtitle;
+        std::vector<ToastActionButton> actions;
 
         float        enterElapsed    = 0.0f;
         float        exitElapsed     = 0.0f;
@@ -131,7 +154,9 @@ private:
         mutable float              cachedBoxW   = 240.0f;
         mutable float              cachedTitleH = 18.0f;
         mutable float              cachedSubH   = 0.0f;
+        mutable float              cachedActionRowH = 0.0f;
         mutable float              cachedBoxH   = kHeight1Line;
+        mutable std::vector<float> cachedActionWidths;
 
         ToastEntry() noexcept = default;
         ~ToastEntry() noexcept { ReleaseLayouts(); }
@@ -152,11 +177,13 @@ private:
     bool EnsureEntryLayouts(const UiResources& ui, const ToastEntry& entry, float maxSafeW) const noexcept;
 
     ToastEntry* FindByReqId(uint64_t reqId) noexcept;
+    void EvictOldestNonStickyIfFull() noexcept;
     void RecalculateStackTargets() noexcept;
     void ScheduleNextHoldTimer() noexcept;
     static float ComputeMaxSafeWidth(float clientW) noexcept;
     bool ShouldLiftAboveDock(float clientW) const noexcept;
     D2D1_RECT_F ComputeEntryRect(const ToastEntry& entry, float clientW, float clientH) const noexcept;
+    std::vector<D2D1_RECT_F> ComputeActionButtonRects(const ToastEntry& entry, const D2D1_RECT_F& card) const noexcept;
     float ComputeEntryAlpha(const ToastEntry& entry) const noexcept;
     D2D1_COLOR_F AccentColorFor(const ToastEntry& entry) const noexcept;
 
@@ -171,6 +198,9 @@ private:
     bool pendingHoldStart_  = false;
     UINT pendingHoldMs_     = kHoldSuccessMs;
     bool pendingHoldCancel_ = false;
+    uint64_t hoverReqId_    = 0;
+    int      hoverActionIdx_ = -1;
+    bool     hoverAnyToast_ = false;
 
     // Cached device-independent D2D / DWrite resources (ZERO per-frame Create* calls during Render!)
     ID2D1Factory*          cachedFactory_       = nullptr;
@@ -184,8 +214,10 @@ private:
     IDWriteFactory*        cachedDw_            = nullptr;
     IDWriteTextFormat*     cachedTitleFmt_      = nullptr;
     IDWriteTextFormat*     cachedSubFmt_        = nullptr;
+    IDWriteTextFormat*     cachedActionFmt_     = nullptr;
     IDWriteInlineObject*   cachedTitleEllipsis_ = nullptr;
     IDWriteInlineObject*   cachedSubEllipsis_   = nullptr;
+    IDWriteInlineObject*   cachedActionEllipsis_ = nullptr;
 };
 
 } // namespace volt

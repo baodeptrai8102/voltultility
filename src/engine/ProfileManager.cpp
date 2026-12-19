@@ -500,9 +500,9 @@ std::string SerializeProfileJson(const VoltProfileBundle& bundle) {
 
 std::optional<std::wstring> ProfileManager::ShowExportDialog(HWND ownerHwnd) {
     static constexpr wchar_t kFilter[] =
-        L"VOLT Profile (*.json)\0*.json\0All Files (*.*)\0*.*\0";
+        L"Sora Profile (*.json)\0*.json\0All Files (*.*)\0*.*\0";
 
-    wchar_t fileBuf[MAX_PATH * 2] = L"VOLT_Profile.json";
+    wchar_t fileBuf[MAX_PATH * 2] = L"Sora_Profile.json";
 
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
@@ -522,7 +522,7 @@ std::optional<std::wstring> ProfileManager::ShowExportDialog(HWND ownerHwnd) {
 
 std::optional<std::wstring> ProfileManager::ShowImportDialog(HWND ownerHwnd) {
     static constexpr wchar_t kFilter[] =
-        L"VOLT Profile (*.json)\0*.json\0All Files (*.*)\0*.*\0";
+        L"Sora Profile (*.json)\0*.json\0All Files (*.*)\0*.*\0";
 
     wchar_t fileBuf[MAX_PATH * 2]{};
 
@@ -672,7 +672,7 @@ bool ProfileManager::LoadProfileFromFileSync(const std::wstring& filePath,
 
     const JsonValue* verVal = root.Find("schemaVersion");
     if (!verVal || verVal->kind != JsonValue::Kind::Number || verVal->numVal < 1.0) {
-        outError = L"Tệp hồ sơ không chứa phiên bản cấu trúc VOLT hợp lệ.";
+        outError = L"Tệp hồ sơ không chứa phiên bản cấu trúc Sora hợp lệ.";
         return false;
     }
     outBundle.schemaVersion = static_cast<int>(verVal->numVal);

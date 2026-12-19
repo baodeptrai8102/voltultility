@@ -14,9 +14,11 @@
 #include <tlhelp32.h>
 #include <winsvc.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <cstdlib>
 #include <cwchar>
 #include <cwctype>
 #include <filesystem>
@@ -51,8 +53,10 @@
 #include "engine/HyperCoreBenchmark.h"
 #include "engine/HyperCoreOrchestrator.h"
 #include "engine/OverdriveMonitors.h"
+#include "engine/PerfAuditEngine.h"
 #include "engine/ProToolsEngine.h"
 #include "engine/SafetyNetEngine.h"
+#include "engine/ShutdownScheduler.h"
 #include "engine/TweakEngine.h"
 #include "engine/VoltHybridVssEngine.h"
 #include "engine/WinRegistry.h"
@@ -112,9 +116,16 @@ struct ParsedCliArgs {
     bool         wave53PartCTest   = false;
     bool         wave54OverdriveTest = false;
     bool         wave54HyperCoreTest = false;
+    bool         waveUpdateFixTest   = false;
+    bool         waveV33SelfTest     = false;
     std::wstring openHyperCoreCapturePng;
     std::wstring captureWave53Dir;
     std::wstring captureWave54Dir;
+    std::wstring captureUpdateModalPng;
+    std::wstring captureV33Dir;
+    int          scrollBenchSec      = 2;
+    int          idleCpuBenchSec     = 0;
+    int          captureOverrideDpi  = 0;
     std::wstring wave48MockBaseUrl;
     std::wstring updatedToVersion;
 };
@@ -174,6 +185,70 @@ ParsedCliArgs ParseCommandLineArgs() {
             out.wave54OverdriveTest = true;
         } else if (low == L"--wave54-hypercore-test") {
             out.wave54HyperCoreTest = true;
+        } else if (low == L"--wave-update-fix-test") {
+            out.waveUpdateFixTest = true;
+        } else if (low == L"--wave-v33-selftest") {
+            out.waveV33SelfTest = true;
+        } else if (low.rfind(L"--capture-v33-views=", 0) == 0) {
+            const std::wstring rawArg(argv[i]);
+            const size_t eqPos = rawArg.find(L'=');
+            if (eqPos != std::wstring::npos && eqPos + 1 < rawArg.size()) {
+                out.captureV33Dir = rawArg.substr(eqPos + 1);
+            }
+        } else if (low == L"--capture-v33-views" && i + 1 < argc) {
+            out.captureV33Dir = argv[++i];
+        } else if (low.rfind(L"--scroll-bench-sec=", 0) == 0) {
+            const std::wstring rawArg(argv[i]);
+            const size_t eqPos = rawArg.find(L'=');
+            if (eqPos != std::wstring::npos && eqPos + 1 < rawArg.size()) {
+                const long parsed = std::wcstol(rawArg.c_str() + eqPos + 1, nullptr, 10);
+                if (parsed > 0L) {
+                    out.scrollBenchSec = static_cast<int>((std::clamp)(parsed, 1L, 10L));
+                }
+            }
+        } else if (low == L"--scroll-bench-sec" && i + 1 < argc) {
+            const long parsed = std::wcstol(argv[++i], nullptr, 10);
+            if (parsed > 0L) {
+                out.scrollBenchSec = static_cast<int>((std::clamp)(parsed, 1L, 10L));
+            }
+        } else if (low.rfind(L"--idle-cpu-bench=", 0) == 0) {
+            const std::wstring rawArg(argv[i]);
+            const size_t eqPos = rawArg.find(L'=');
+            if (eqPos != std::wstring::npos && eqPos + 1 < rawArg.size()) {
+                const long parsed = std::wcstol(rawArg.c_str() + eqPos + 1, nullptr, 10);
+                out.idleCpuBenchSec = (parsed > 0L) ? static_cast<int>((std::clamp)(parsed, 1L, 300L)) : 30;
+            } else {
+                out.idleCpuBenchSec = 30;
+            }
+        } else if (low == L"--idle-cpu-bench") {
+            if (i + 1 < argc && argv[i + 1][0] != L'-') {
+                const long parsed = std::wcstol(argv[++i], nullptr, 10);
+                out.idleCpuBenchSec = (parsed > 0L) ? static_cast<int>((std::clamp)(parsed, 1L, 300L)) : 30;
+            } else {
+                out.idleCpuBenchSec = 30;
+            }
+        } else if (low.rfind(L"--capture-dpi=", 0) == 0) {
+            const std::wstring rawArg(argv[i]);
+            const size_t eqPos = rawArg.find(L'=');
+            if (eqPos != std::wstring::npos && eqPos + 1 < rawArg.size()) {
+                const long parsed = std::wcstol(rawArg.c_str() + eqPos + 1, nullptr, 10);
+                if (parsed == 96L || parsed == 120L || parsed == 144L) {
+                    out.captureOverrideDpi = static_cast<int>(parsed);
+                }
+            }
+        } else if (low == L"--capture-dpi" && i + 1 < argc) {
+            const long parsed = std::wcstol(argv[++i], nullptr, 10);
+            if (parsed == 96L || parsed == 120L || parsed == 144L) {
+                out.captureOverrideDpi = static_cast<int>(parsed);
+            }
+        } else if (low.rfind(L"--capture-update-modal=", 0) == 0) {
+            const std::wstring rawArg(argv[i]);
+            const size_t eqPos = rawArg.find(L'=');
+            if (eqPos != std::wstring::npos && eqPos + 1 < rawArg.size()) {
+                out.captureUpdateModalPng = rawArg.substr(eqPos + 1);
+            }
+        } else if (low == L"--capture-update-modal" && i + 1 < argc) {
+            out.captureUpdateModalPng = argv[++i];
         } else if (low.rfind(L"--capture-wave54-views=", 0) == 0) {
             const std::wstring rawArg(argv[i]);
             const size_t eqPos = rawArg.find(L'=');
@@ -4733,6 +4808,60 @@ bool RunWave54HyperCoreTestSync() {
     return overallPass && wrote;
 }
 
+bool RunWaveV33SelfTestSync() {
+    auto& backup = volt::BackupManager::Instance();
+    std::ostringstream log;
+    log << std::fixed << std::setprecision(4);
+    log << "=== Sora Utility v3.3 Automated Headless Self-Test ===\n";
+
+    // [1] ShutdownScheduler Self-Test (config persist/reconcile/snooze/cancel, ZERO real OS shutdown)
+    std::wstring sdRep;
+    const bool sdOk = volt::ShutdownScheduler::RunSelfTestSync(sdRep);
+    log << "[1] ShutdownScheduler Self-Test: " << (sdOk ? "PASS" : "FAIL") << "\n";
+    if (!sdRep.empty()) {
+        log << "--- ShutdownScheduler Report ---\n" << WideToUtf8(sdRep) << "\n";
+    }
+
+    // [2] PerfAuditEngine Live Stutter Diagnosis ("Lag du CPU thap")
+    const volt::PerfDiagnosisReport perfRep = volt::PerfAuditEngine::RunAuditSync(true);
+    const bool perfOk = !perfRep.measuredAt.empty() &&
+                        !perfRep.primaryCauseVi.empty() &&
+                        !perfRep.recommendedActionId.empty();
+    log << "[2] PerfAuditEngine RunAuditSync: " << (perfOk ? "PASS" : "FAIL")
+        << " (DPC=" << perfRep.dpcTimePct << "%"
+        << ", Int=" << perfRep.interruptTimePct << "%"
+        << ", Commit=" << perfRep.committedPct << "%"
+        << ", PageReads=" << perfRep.pageReadsPerSec << "/s"
+        << ", MemCompMB=" << perfRep.memCompressionMB
+        << ", CpuMHz=" << perfRep.cpuCurrentMHz << "/" << perfRep.cpuMaxMHz
+        << ", DiskQ=" << perfRep.diskQueueLength
+        << ", Action=" << perfRep.recommendedActionId << ")\n";
+
+    // [3] BoostEngine Real OS Timer Resolution Query (> 0.0 ms, ZERO hardcoded constant)
+    const double timerMs = volt::BoostEngine::QueryActualTimerResolutionMs();
+    const bool timerOk = (timerMs > 0.0 && timerMs <= 32.0);
+    log << "[3] BoostEngine QueryActualTimerResolutionMs: " << (timerOk ? "PASS" : "FAIL")
+        << " (ActualTimerMs=" << timerMs << ")\n";
+
+    // [4] HyperCore DriftGuard Zero False-Positive Unreadable Check
+    const volt::DriftReport driftRep = volt::HyperCoreOrchestrator::Instance().RunDriftCheckSync();
+    const bool driftOk = driftRep.driftedItemIds.empty();
+    log << "[4] HyperCore DriftGuard Check: " << (driftOk ? "PASS" : "FAIL")
+        << " (checked=" << (driftRep.checked ? "1" : "0")
+        << ", buildChanged=" << (driftRep.windowsBuildChanged ? "1" : "0")
+        << ", driftedCount=" << driftRep.driftedItemIds.size() << ")\n";
+
+    const bool overallPass = sdOk && perfOk && timerOk && driftOk;
+    log << "WaveV33SelfTestOverall = " << (overallPass ? "PASS" : "FAIL") << "\n";
+
+    std::wstring cfgDir = backup.GetConfigDir();
+    if (!cfgDir.empty() && cfgDir.back() != L'\\' && cfgDir.back() != L'/') {
+        cfgDir.push_back(L'\\');
+    }
+    const bool wrote = volt::AtomicWriteUtf8File(cfgDir + L"wave_v33_audit.log", log.str());
+    return overallPass && wrote;
+}
+
 } // namespace
 
 namespace volt {
@@ -4920,19 +5049,48 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
         return ok ? 0 : 1;
     }
 
+    // 1t. Narrow Fix headless UpdateModal Changelog & Always-Notify audit CLI handler (--wave-update-fix-test)
+    if (cli.waveUpdateFixTest) {
+        ScopedComInit comGuardSelfTest;
+        (void)volt::BackupManager::Instance();
+        std::wstring selfTestReport;
+        const bool ok = volt::AutoUpdateEngine::RunUpdateFixAuditSync(selfTestReport);
+        return ok ? 0 : 1;
+    }
+
+    // 1u. Sora Utility v3.3 headless automated acceptance self-test CLI handler (--wave-v33-selftest)
+    if (cli.waveV33SelfTest) {
+        (void)volt::EnableStartupPrivileges();
+        ScopedComInit comGuardSelfTest;
+        (void)volt::BackupManager::Instance();
+        const bool ok = RunWaveV33SelfTestSync();
+        return ok ? 0 : 1;
+    }
+
     // 2. Single-instance guard BEFORE privilege/COM/D2D init (< 5ms exit on duplicate + UIPI tray wake)
-    const UINT wakeMsg = ::RegisterWindowMessageW(volt::kWakeMessageName);
-    gInstanceMutex.Reset(::CreateMutexW(nullptr, TRUE, volt::kSingleInstanceMutex));
-    if (::GetLastError() == ERROR_ALREADY_EXISTS) {
-        gInstanceMutex.Reset();
-        HWND existing = ::FindWindowW(volt::kMainWindowClass, nullptr);
-        ::AllowSetForegroundWindow(ASFW_ANY);
-        if (existing) {
-            ::PostMessageW(existing, wakeMsg, 0, 0);
-        } else if (wakeMsg != 0) {
-            ::PostMessageW(HWND_BROADCAST, wakeMsg, 0, 0);
+    // Bypass ONLY for headless/automated dev capture modes so capture can run even when VOLT.exe is in the tray.
+    const bool isCaptureCli =
+        !cli.openHyperCoreCapturePng.empty() ||
+        !cli.captureWave53Dir.empty() ||
+        !cli.captureWave54Dir.empty() ||
+        !cli.captureUpdateModalPng.empty() ||
+        !cli.captureV33Dir.empty() ||
+        (cli.idleCpuBenchSec > 0);
+
+    if (!isCaptureCli) {
+        const UINT wakeMsg = ::RegisterWindowMessageW(volt::kWakeMessageName);
+        gInstanceMutex.Reset(::CreateMutexW(nullptr, TRUE, volt::kSingleInstanceMutex));
+        if (::GetLastError() == ERROR_ALREADY_EXISTS) {
+            gInstanceMutex.Reset();
+            HWND existing = ::FindWindowW(volt::kMainWindowClass, nullptr);
+            ::AllowSetForegroundWindow(ASFW_ANY);
+            if (existing) {
+                ::PostMessageW(existing, wakeMsg, 0, 0);
+            } else if (wakeMsg != 0) {
+                ::PostMessageW(HWND_BROADCAST, wakeMsg, 0, 0);
+            }
+            return 0;
         }
-        return 0;
     }
 
     // 3. Enable required startup privileges (SeDebug/Backup/Restore/IncreaseBasePriority)
@@ -4946,10 +5104,22 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
     if (!cli.captureWave54Dir.empty()) {
         window.SetWave54CaptureDir(cli.captureWave54Dir);
     }
+    if (!cli.captureUpdateModalPng.empty()) {
+        window.SetUpdateModalCapturePng(cli.captureUpdateModalPng);
+    }
+    if (!cli.captureV33Dir.empty()) {
+        window.SetV33CaptureDir(cli.captureV33Dir, cli.scrollBenchSec);
+    }
+    if (cli.idleCpuBenchSec > 0) {
+        window.SetIdleCpuBenchSeconds(cli.idleCpuBenchSec);
+    }
+    if (isCaptureCli && cli.captureOverrideDpi != 0) {
+        window.SetCaptureOverrideDpi(cli.captureOverrideDpi);
+    }
     if (!window.Create(
             hInstance,
             nCmdShow,
-            (cli.openHyperCoreCapturePng.empty() && cli.captureWave53Dir.empty() && cli.captureWave54Dir.empty()) ? cli.startMinimized : false,
+            !isCaptureCli ? cli.startMinimized : false,
             cli.forceAuth,
             cli.updatedToVersion,
             cli.openHyperCoreCapturePng,

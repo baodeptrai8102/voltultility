@@ -8364,15 +8364,11 @@ OpResult ExecuteTweakDef(const TweakDef& def, bool enable, const HardwareSnapsho
     }
 
     if (notifyUiChange) {
-        DWORD_PTR res = 0;
-        ::SendMessageTimeoutW(
+        ::SendNotifyMessageW(
             HWND_BROADCAST,
             WM_SETTINGCHANGE,
             0,
-            reinterpret_cast<LPARAM>(L"ImmersiveColorSet"),
-            SMTO_ABORTIFHUNG,
-            400,
-            &res);
+            reinterpret_cast<LPARAM>(L"ImmersiveColorSet"));
     }
 
     if (!anyExecuted) {

@@ -16,7 +16,7 @@ struct UpdateConfig {
     bool autoCheckOnStartup = true;
     std::string githubRepo = kVoltDefaultGithubRepo;
     std::string manifestUrl = kVoltDefaultRawManifestUrl;
-    std::vector<std::string> preferredAssetNames = {"VOLT.exe", "VOLT_Setup.exe"};
+    std::vector<std::string> preferredAssetNames = {"SoraUtility_Setup.exe", "SoraUtility.exe", "VOLT_Setup.exe", "VOLT.exe"};
     std::string skippedVersion;
 };
 
@@ -94,6 +94,9 @@ public:
     static int CompareSemVer(const std::string& a, const std::string& b) noexcept;
     static bool IsAllowedDownloadUrl(const std::string& url) noexcept;
 
+    static std::vector<std::wstring> ParseChangelogFromMarkdown(const std::string& body);
+    static std::wstring SanitizeChangelogLine(const std::wstring& line);
+
     void CheckForUpdatesAsync(bool manualTrigger,
                               std::function<void(const UpdateCheckResult&)> onComplete);
 
@@ -116,6 +119,8 @@ public:
 
     static bool RunGate5SelfTestSync(const std::string& mockBaseUrl,
                                      std::wstring& outReport);
+
+    static bool RunUpdateFixAuditSync(std::wstring& outReport);
 
 private:
     std::mutex threadMutex_;

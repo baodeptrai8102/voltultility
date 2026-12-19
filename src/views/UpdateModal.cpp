@@ -2,20 +2,21 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cwctype>
 #include <string_view>
 #include <utility>
 
 namespace volt {
 namespace {
 
-constexpr float kModalW = 500.0f;
+constexpr float kModalW = 568.0f;
 constexpr float kModalRadius = 18.0f;
 constexpr float kHeaderH = 84.0f;
 constexpr float kBodyPadX = 24.0f;
 constexpr float kBodyPadTop = 18.0f;
 constexpr float kSectionLabelH = 20.0f;
 constexpr float kSectionGap = 8.0f;
-constexpr float kChangelogBoxH = 150.0f;
+constexpr float kChangelogBoxH = 232.0f;
 constexpr float kChangelogRadius = 12.0f;
 constexpr float kProgressGap = 14.0f;
 constexpr float kProgressAreaH = 54.0f;
@@ -345,6 +346,126 @@ void DrawVerticalGradRoundRect(const UiResources& ui,
     }
 }
 
+std::wstring TrimWide(std::wstring_view sv) {
+    size_t b = 0;
+    while (b < sv.size() && std::iswspace(static_cast<wint_t>(sv[b]))) {
+        ++b;
+    }
+    size_t e = sv.size();
+    while (e > b && std::iswspace(static_cast<wint_t>(sv[e - 1]))) {
+        --e;
+    }
+    return std::wstring(sv.substr(b, e - b));
+}
+
+std::wstring ToLowerLocaleWide(std::wstring s) {
+    if (!s.empty()) {
+        ::CharLowerBuffW(s.data(), static_cast<DWORD>(s.size()));
+    }
+    return s;
+}
+
+bool IsDroppedHeadingOrMetaLine(const std::wstring& trimmed) {
+    if (trimmed.empty()) {
+        return true;
+    }
+    if (trimmed[0] == L'#' || trimmed[0] == L'|') {
+        return true;
+    }
+    const std::wstring lower = ToLowerLocaleWide(trimmed);
+    if (lower.find(L"sha256") != std::wstring::npos ||
+        lower.find(L"sha-256") != std::wstring::npos ||
+        lower.find(L"xác minh toàn vẹn") != std::wstring::npos ||
+        lower.find(L"xac minh toan ven") != std::wstring::npos) {
+        return true;
+    }
+    std::wstring bare = lower;
+    while (!bare.empty() && (bare.back() == L':' || std::iswspace(static_cast<wint_t>(bare.back())))) {
+        bare.pop_back();
+    }
+    if (bare == L"có gì mới" || bare == L"co gi moi" ||
+        bare == L"xác minh toàn vẹn" || bare == L"xac minh toan ven") {
+        return true;
+    }
+    return false;
+}
+
+std::wstring SanitizeModalChangelogLine(const std::wstring& raw) {
+    std::wstring s = TrimWide(raw);
+    if (IsDroppedHeadingOrMetaLine(s)) {
+        return {};
+    }
+
+    // Strip leading markdown bullet "- " / "* " / "-\t" / "*\t"
+    if (s.size() >= 2u && (s[0] == L'-' || s[0] == L'*') && (s[1] == L' ' || s[1] == L'\t')) {
+        s = TrimWide(std::wstring_view(s).substr(2u));
+        if (IsDroppedHeadingOrMetaLine(s)) {
+            return {};
+        }
+    }
+
+    // Convert markdown links [text](url) -> text (safe against unclosed brackets)
+    std::wstring noLinks;
+    noLinks.reserve(s.size());
+    for (size_t i = 0; i < s.size();) {
+        if (s[i] == L'[') {
+            const size_t closeBr = s.find(L']', i + 1u);
+            if (closeBr != std::wstring::npos && closeBr + 1u < s.size() && s[closeBr + 1u] == L'(') {
+                const size_t closePar = s.find(L')', closeBr + 2u);
+                if (closePar != std::wstring::npos) {
+                    noLinks.append(s, i + 1u, closeBr - (i + 1u));
+                    i = closePar + 1u;
+                    continue;
+                }
+            }
+        }
+        noLinks.push_back(s[i]);
+        ++i;
+    }
+
+    // Strip inline **, __, and backticks `
+    std::wstring stripped;
+    stripped.reserve(noLinks.size());
+    for (size_t i = 0; i < noLinks.size();) {
+        if (noLinks[i] == L'`') {
+            ++i;
+            continue;
+        }
+        if (i + 1u < noLinks.size() &&
+            ((noLinks[i] == L'*' && noLinks[i + 1u] == L'*') ||
+             (noLinks[i] == L'_' && noLinks[i + 1u] == L'_'))) {
+            i += 2u;
+            continue;
+        }
+        stripped.push_back(noLinks[i]);
+        ++i;
+    }
+
+    // Collapse repeated whitespace to single space and trim
+    std::wstring collapsed;
+    collapsed.reserve(stripped.size());
+    bool prevSpace = false;
+    for (wchar_t ch : stripped) {
+        if (std::iswspace(static_cast<wint_t>(ch))) {
+            if (!collapsed.empty() && !prevSpace) {
+                collapsed.push_back(L' ');
+                prevSpace = true;
+            }
+        } else {
+            collapsed.push_back(ch);
+            prevSpace = false;
+        }
+    }
+    while (!collapsed.empty() && collapsed.back() == L' ') {
+        collapsed.pop_back();
+    }
+
+    if (IsDroppedHeadingOrMetaLine(collapsed)) {
+        return {};
+    }
+    return collapsed;
+}
+
 } // namespace
 
 UpdateModal::~UpdateModal() noexcept {
@@ -401,7 +522,6 @@ void UpdateModal::SetProgress(const UpdateDownloadProgress& progress) noexcept {
         if (IsDownloading() &&
             (pressed_ == HitKind::BtnUpdateNow ||
              pressed_ == HitKind::BtnRemindLater ||
-             pressed_ == HitKind::BtnSkipVersion ||
              pressed_ == HitKind::BtnCloseX)) {
             pressed_ = HitKind::None;
         }
@@ -555,16 +675,27 @@ void UpdateModal::RebuildChangelogLayoutsIfNeeded(IDWriteFactory* dw, float inne
     layoutDirty_ = false;
 
     static const std::wstring kFallbackLine =
-        L"Cải thiện hiệu năng, độ ổn định và bảo mật cho VOLT Engine.";
+        L"Cải thiện hiệu năng, độ ổn định và bảo mật cho Sora Utility.";
 
-    const size_t count = info_.changelog.empty() ? 1u : info_.changelog.size();
     try {
-        changelogLayouts_.reserve(count);
-        float curY = 12.0f;
-        constexpr float kItemGap = 7.0f;
+        std::vector<std::wstring> cleanLines;
+        cleanLines.reserve((std::max)(static_cast<size_t>(1u), info_.changelog.size()));
+        for (const auto& rawLine : info_.changelog) {
+            std::wstring cleaned = SanitizeModalChangelogLine(rawLine);
+            if (!cleaned.empty()) {
+                cleanLines.push_back(std::move(cleaned));
+            }
+        }
+        if (cleanLines.empty()) {
+            cleanLines.push_back(kFallbackLine);
+        }
 
-        for (size_t i = 0; i < count; ++i) {
-            const std::wstring& line = info_.changelog.empty() ? kFallbackLine : info_.changelog[i];
+        changelogLayouts_.reserve(cleanLines.size());
+        float curY = 12.0f;
+        constexpr float kItemGap = 8.0f;
+
+        for (size_t i = 0; i < cleanLines.size(); ++i) {
+            const std::wstring& line = cleanLines[i];
             CachedBulletLayout entry{};
             IDWriteTextLayout* layout = nullptr;
             const HRESULT hr = dw->CreateTextLayout(
@@ -677,13 +808,11 @@ UpdateModal::LayoutMetrics UpdateModal::ComputeLayout(float clientW, float clien
     } else {
         constexpr float kUpdateW = 148.0f;
         constexpr float kRemindW = 92.0f;
-        constexpr float kSkipW = 114.0f;
         m.btnUpdateRect = D2D1::RectF(contentR - kUpdateW, btnT, contentR, btnT + kBtnH);
         if (!info_.mandatory) {
             m.btnRemindRect = D2D1::RectF(
                 m.btnUpdateRect.left - 10.0f - kRemindW, btnT,
                 m.btnUpdateRect.left - 10.0f, btnT + kBtnH);
-            m.btnSkipRect = D2D1::RectF(contentL, btnT + 4.0f, contentL + kSkipW, btnT + kBtnH - 4.0f);
         }
     }
 
@@ -710,9 +839,6 @@ UpdateModal::HitKind UpdateModal::HitTest(float x, float y, const LayoutMetrics&
         }
         if (!info_.mandatory && draw::PointInRect(x, y, m.btnRemindRect)) {
             return HitKind::BtnRemindLater;
-        }
-        if (!info_.mandatory && draw::PointInRect(x, y, m.btnSkipRect)) {
-            return HitKind::BtnSkipVersion;
         }
     }
 
@@ -948,7 +1074,7 @@ void UpdateModal::Render(const UiResources& ui, float clientW, float clientH) {
                     D2D1::Point2F(textX, top),
                     item.layout,
                     ui.brush,
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    D2D1_DRAW_TEXT_OPTIONS_NO_SNAP | D2D1_DRAW_TEXT_OPTIONS_CLIP);
             }
         }
     }
@@ -1073,7 +1199,7 @@ void UpdateModal::Render(const UiResources& ui, float clientW, float clientH) {
             m.footerRect.bottom);
         draw::DrawTextEllipsis(
             ui,
-            L"Đang cập nhật VOLT Engine, vui lòng chờ giây lát...",
+            L"Đang cập nhật Sora Utility, vui lòng chờ giây lát...",
             fmtMeta115_ ? fmtMeta115_ : ui.fontSmall,
             noteR,
             Theme::TEXT_MUTED,
@@ -1109,29 +1235,7 @@ void UpdateModal::Render(const UiResources& ui, float clientW, float clientH) {
             DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     } else {
         if (!info_.mandatory) {
-            // Left subtle link: "Bỏ qua bản này"
-            const bool skipHov = (hover_ == HitKind::BtnSkipVersion);
-            const D2D1_COLOR_F skipCol = skipHov ? Theme::TEXT_PRIMARY : Theme::TEXT_MUTED;
-            draw::DrawTextClipped(
-                ui,
-                L"Bỏ qua bản này",
-                fmtMeta115_ ? fmtMeta115_ : ui.fontSmall,
-                m.btnSkipRect,
-                skipCol,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            if (skipHov) {
-                draw::DrawLine(
-                    ui,
-                    m.btnSkipRect.left,
-                    m.btnSkipRect.bottom - 4.0f,
-                    m.btnSkipRect.left + 84.0f,
-                    m.btnSkipRect.bottom - 4.0f,
-                    Theme::TEXT_PRIMARY,
-                    1.0f);
-            }
-
-            // Secondary button: "Để sau"
+            // Secondary button: "Để sau" (closes modal for this run only)
             const bool remHov = (hover_ == HitKind::BtnRemindLater);
             const bool remPrs = (pressed_ == HitKind::BtnRemindLater);
             draw::FillRoundRect(
@@ -1266,16 +1370,6 @@ bool UpdateModal::OnMouseUp(float x, float y, float clientW, float clientH) {
         }
         return true;
 
-    case HitKind::BtnSkipVersion:
-        if (CanDismiss()) {
-            const std::string ver = info_.version;
-            Close();
-            if (cb_.onSkipVersion) {
-                cb_.onSkipVersion(ver);
-            }
-        }
-        return true;
-
     case HitKind::BtnUpdateNow:
         if (!IsDownloading()) {
             const UpdateReleaseInfo infoCopy = info_;
@@ -1358,7 +1452,6 @@ bool UpdateModal::WantsHandCursor() const noexcept {
     }
     switch (hover_) {
     case HitKind::BtnCloseX:
-    case HitKind::BtnSkipVersion:
     case HitKind::BtnRemindLater:
         return CanDismiss();
     case HitKind::BtnUpdateNow:

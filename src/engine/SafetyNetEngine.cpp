@@ -1319,7 +1319,7 @@ CrashGuardReport SafetyNetEngine::AnalyzeCrashRecordsForTest(
     if (rep.consecutiveCrashCount >= 2) {
         rep.action = CrashGuardAction::AutoRestoreLastLayer;
         rep.bannerTextVi =
-            L"Phát hiện sự cố lặp lại lần 2 sau khi tối ưu — VOLT tự động khôi phục lớp trước đó để giữ máy ổn định.";
+            L"Phát hiện sự cố lặp lại lần 2 sau khi tối ưu — Sora tự động khôi phục lớp trước đó để giữ máy ổn định.";
     } else {
         rep.action = CrashGuardAction::WarnAndOfferRestore;
         rep.bannerTextVi =
@@ -1436,11 +1436,11 @@ OfflineRecoveryPackResult SafetyNetEngine::WriteOfflineRecoveryPackSync(const st
     // 3. Build HUONG_DAN.txt (Vietnamese Safe Mode / WinRE recovery guide)
     std::string guide;
     guide.reserve(1024);
-    guide += "VOLT — HUONG DAN KHOI PHUC NGOAI TUYEN (SAFE MODE / WINRE)\n";
-    guide += "===========================================================\n\n";
+    guide += "SORA UTILITY — HUONG DAN KHOI PHUC NGOAI TUYEN (SAFE MODE / WINRE)\n";
+    guide += "===================================================================\n\n";
     guide += "Cach 1 (Nhanh nhat — tu dong 100%):\n";
     guide += "  Mo Command Prompt (Run as Administrator) va chay lenh:\n";
-    guide += "  VOLT.exe --restore-all\n\n";
+    guide += "  SoraUtility.exe --restore-all\n\n";
     guide += "Cach 2 (Chay truc tiep goi khoi phuc nay trong Safe Mode):\n";
     guide += "  1. Bam chuot phai vao tep undo.cmd -> Run as administrator.\n";
     guide += "  2. Cho hoan tat va khoi dong lai Windows.\n\n";

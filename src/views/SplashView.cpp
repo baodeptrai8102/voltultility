@@ -1010,7 +1010,7 @@ void SplashView::Render(const UiResources& ui, const D2D1_RECT_F& bounds) {
                     pills[0].label = L"✓ Môi trường hệ thống sẵn sàng";
                     pills[0].status = MsPackageStatus::Ready;
                 } else {
-                    pills[0].label = L"Đang khởi tạo bộ máy VOLT Engine";
+                    pills[0].label = L"Đang khởi tạo bộ máy Sora Utility";
                     pills[0].status = MsPackageStatus::Downloading;
                 }
             }
