@@ -1,16 +1,16 @@
 {
-  "version": "3.1.0",
+  "version": "3.1.1",
   "releaseDate": "2026-12-19",
-  "downloadUrl": "https://github.com/baodeptrai8102/voltultility/releases/download/v3.1.0/VOLT.exe",
-  "sha256": "81a60fac36e3aa19fc681c146106dd714ca0ad9b911f812aacc01cc6de13df0e",
-  "assetName": "VOLT.exe",
-  "sizeBytes": 6302720,
+  "downloadUrl": "https://github.com/baodeptrai8102/voltultility/releases/download/v3.1.1/VOLT_Setup.exe",
+  "sha256": "baf33e9372530c77f8c983c70ccc895fb79f9a90b4063c3cb87dc47f1e2fa074",
+  "assetName": "VOLT_Setup.exe",
+  "sizeBytes": 7210496,
   "mandatory": false,
-  "isSetupPackage": false,
+  "isSetupPackage": true,
   "changelog": [
-    "Nâng cấp HYPERCORE với kiểm tra sức khỏe hệ thống, chống trôi tinh chỉnh (DriftGuard) và đo hiệu năng thực tế.",
-    "Hỗ trợ đăng nhập Google & Discord OAuth 2.0 + PKCE trực tiếp trong ứng dụng.",
-    "Sửa lỗi cuộn và rung chữ ở danh sách mô-đun Overdrive cho thao tác mượt mà hơn.",
-    "Kích hoạt hệ thống tự động kiểm tra và cập nhật phiên bản mới với xác minh SHA-256."
+    "Sửa triệt để lỗi hiện cửa sổ đen find và không tự mở lại app khi cập nhật trên Windows 11 (nâng cấp ngầm native không cần CMD).",
+    "Hoàn thiện giao diện HYPERCORE 9-Zone Machine Map, kiểm tra sức khỏe hệ thống (HealthGate), chống trôi tinh chỉnh (DriftGuard) và xuất báo cáo hiệu năng trước/sau.",
+    "Vá lỗi kiểm tra SHA-256 cho bản sao lưu Hybrid VSS BCD và nâng tổng số tinh chỉnh lên 267 mục an toàn.",
+    "Hỗ trợ đăng nhập Google & Discord OAuth 2.0 + PKCE trực tiếp và sửa mượt thanh cuộn Overdrive."
   ]
 }

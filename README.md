@@ -5,8 +5,8 @@ Công cụ tối ưu Windows viết bằng C++20 thuần Win32 + Direct2D / Dire
 ## Tải xuống (GitHub Releases)
 
 - **Bản phát hành mới nhất (khuyên dùng):** [Tải VOLT Engine từ GitHub Releases](https://github.com/baodeptrai8102/voltultility/releases/latest)
-- **Tải trực tiếp `VOLT.exe` (v3.1.0):** [VOLT.exe (6.01 MB)](https://github.com/baodeptrai8102/voltultility/releases/download/v3.1.0/VOLT.exe)
-- **Tự động cập nhật:** Khi mở `VOLT.exe`, ứng dụng tự kiểm tra bản mới nhất từ GitHub Releases (kèm xác minh `SHA-256`) và hiển thị thông báo cập nhật 1-click.
+- **Tải trực tiếp bộ cài `VOLT_Setup.exe` (v3.1.1):** [VOLT_Setup.exe (6.88 MB)](https://github.com/baodeptrai8102/voltultility/releases/download/v3.1.1/VOLT_Setup.exe)
+- **Tự động cập nhật:** Khi mở `VOLT.exe`, ứng dụng tự kiểm tra bản mới nhất từ GitHub Releases (kèm xác minh `SHA-256`) và nâng cấp ngầm 1-click không hiện cửa sổ đen.
 
 ## Build
 
@@ -18,7 +18,7 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ```
 
-Kết quả: `build\VOLT.exe` (và bản sao `release\VOLT.exe`).
+Kết quả: `build\VOLT.exe`, `release\VOLT.exe` và `release\VOLT_Setup.exe`.
 
 ## Đăng nhập Google (tùy chọn)
 
