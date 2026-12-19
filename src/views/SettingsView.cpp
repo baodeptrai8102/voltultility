@@ -1,0 +1,4632 @@
+#include "views/SettingsView.h"
+
+#include <windows.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cwctype>
+#include <string_view>
+#include <utility>
+
+#include "core/AppBrand.h"
+#include "core/AppVersion.h"
+#include "core/Win32Guards.h"
+#include "ui/IconRenderer.h"
+
+namespace volt {
+namespace {
+
+constexpr float kMarginX = 22.0f;
+constexpr float kColGap = 16.0f;
+constexpr float kCardRadius = 16.0f;
+constexpr float kViewportBottomMargin = 100.0f; // >= 100px clearance above 8-tab Floating Bottom Dock
+
+constexpr float kBadgeW = 54.0f;
+constexpr float kBadgeH = 26.0f;
+constexpr float kBadgeRadius = 7.0f;
+constexpr float kSettingCardGap = 7.0f;
+constexpr float kSettingCardMinH = 44.0f;
+constexpr float kSettingCardMaxH = 56.0f;
+
+constexpr float kTableHeaderH = 38.0f;
+constexpr float kTableRowH = 52.0f;
+constexpr float kLogLineH = 20.0f;
+constexpr float kCheckboxSize = 16.0f;
+constexpr float kScrollbarLaneW = 10.0f;
+constexpr float kScrollbarW = 5.0f;
+constexpr float kScrollbarHoverW = 7.0f;
+constexpr float kBottomFadeH = 18.0f;
+constexpr float kCaretBlinkPeriodSec = 0.53f;
+constexpr size_t kMaxSearchLen = 64u;
+
+constexpr std::array<std::wstring_view, 4> kLeftSubTabLabels = {
+    L"Ứng dụng",
+    L"Hồ sơ & Hệ thống",
+    L"Nhật ký",
+    L"Cập nhật"
+};
+
+struct SettingCardMeta {
+    std::wstring_view title;
+    std::wstring_view subtitle;
+};
+
+constexpr std::array<SettingCardMeta, 7> kSettingItems = {{
+    {L"Khởi động cùng Windows",
+     L"Tự bật VOLT Engine khi vào màn hình chính"},
+    {L"Khởi chạy ở chế độ thu nhỏ",
+     L"Mở âm thầm dưới khay hệ thống khi khởi động"},
+    {L"Thu gọn xuống khay khi đóng (X) / thu nhỏ",
+     L"Bấm X hoặc thu nhỏ sẽ ẩn gọn xuống khay (0% CPU)"},
+    {L"Hiển thị thông báo Toast",
+     L"Báo trạng thái gọn nhẹ ở góc dưới-phải"},
+    {L"Tự động kiểm tra an toàn khi khởi động",
+     L"Khôi phục phiên Overdrive nếu tắt nguồn đột ngột"},
+    {L"Tự động tối ưu RAM nền cho VOLT Engine",
+     L"Thu gọn bộ nhớ đệm khi ẩn ứng dụng"},
+    {L"Nhắc tạo khôi phục trước khi bật mục Rủi ro",
+     L"Cảnh báo bảo vệ trước tinh chỉnh hệ thống sâu"}
+}};
+
+constexpr std::array<std::wstring_view, 6> kTelemetryLabels = {
+    L"Hệ điều hành",
+    L"CPU",
+    L"GPU",
+    L"Bộ nhớ RAM",
+    L"Ổ đĩa C:",
+    L"Bộ nhớ VSS:"
+};
+
+template <typename T>
+struct ComScoped {
+    T* ptr = nullptr;
+    ~ComScoped() noexcept {
+        if (ptr) {
+            ptr->Release();
+        }
+    }
+    ComScoped() noexcept = default;
+    ComScoped(const ComScoped&) = delete;
+    ComScoped& operator=(const ComScoped&) = delete;
+};
+
+template <typename T>
+void SafeRelease(T*& ptr) noexcept {
+    if (ptr) {
+        ptr->Release();
+        ptr = nullptr;
+    }
+}
+
+std::wstring ToLowerVi(std::wstring s) {
+    if (!s.empty()) {
+        ::CharLowerBuffW(s.data(), static_cast<DWORD>(s.size()));
+    }
+    return s;
+}
+
+std::wstring TrimSpaces(const std::wstring& s) {
+    size_t start = 0;
+    while (start < s.size() && std::iswspace(static_cast<wint_t>(s[start]))) {
+        ++start;
+    }
+    size_t end = s.size();
+    while (end > start && std::iswspace(static_cast<wint_t>(s[end - 1]))) {
+        --end;
+    }
+    return s.substr(start, end - start);
+}
+
+std::wstring FormatOneDecimal(double val) {
+    if (!std::isfinite(val) || val < 0.0) {
+        val = 0.0;
+    }
+    const long long tenths = std::llround(val * 10.0);
+    return std::to_wstring(tenths / 10) + L"." + std::to_wstring(tenths % 10);
+}
+
+class ScopedClipboard {
+public:
+    explicit ScopedClipboard(HWND owner = nullptr) noexcept : open_(::OpenClipboard(owner) != FALSE) {}
+    ~ScopedClipboard() noexcept {
+        if (open_) {
+            ::CloseClipboard();
+        }
+    }
+    ScopedClipboard(const ScopedClipboard&) = delete;
+    ScopedClipboard& operator=(const ScopedClipboard&) = delete;
+    explicit operator bool() const noexcept { return open_; }
+
+private:
+    bool open_ = false;
+};
+
+class ScopedGlobalLock {
+public:
+    explicit ScopedGlobalLock(HGLOBAL hMem) noexcept
+        : handle_(hMem), ptr_(hMem ? ::GlobalLock(hMem) : nullptr) {}
+    ~ScopedGlobalLock() noexcept {
+        if (handle_ && ptr_) {
+            ::GlobalUnlock(handle_);
+        }
+    }
+    ScopedGlobalLock(const ScopedGlobalLock&) = delete;
+    ScopedGlobalLock& operator=(const ScopedGlobalLock&) = delete;
+    const void* Get() const noexcept { return ptr_; }
+    explicit operator bool() const noexcept { return ptr_ != nullptr; }
+
+private:
+    HGLOBAL handle_ = nullptr;
+    void* ptr_ = nullptr;
+};
+
+std::wstring ReadWindowsBuildOnce() {
+    ScopedRegKey hKey;
+    if (::RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
+            0,
+            KEY_QUERY_VALUE | KEY_WOW64_64KEY,
+            hKey.Put()) != ERROR_SUCCESS || !hKey) {
+        return L"";
+    }
+    wchar_t buildBuf[64]{};
+    DWORD buildBytes = sizeof(buildBuf);
+    DWORD type = 0;
+    std::wstring result;
+    if (::RegQueryValueExW(
+            hKey.Get(),
+            L"CurrentBuildNumber",
+            nullptr,
+            &type,
+            reinterpret_cast<BYTE*>(buildBuf),
+            &buildBytes) == ERROR_SUCCESS &&
+        (type == REG_SZ || type == REG_EXPAND_SZ)) {
+        buildBuf[(std::size(buildBuf)) - 1] = L'\0';
+        result = buildBuf;
+    }
+    DWORD ubr = 0;
+    DWORD ubrSize = sizeof(ubr);
+    if (!result.empty() &&
+        ::RegQueryValueExW(
+            hKey.Get(),
+            L"UBR",
+            nullptr,
+            &type,
+            reinterpret_cast<BYTE*>(&ubr),
+            &ubrSize) == ERROR_SUCCESS &&
+        type == REG_DWORD) {
+        result += L"." + std::to_wstring(ubr);
+    }
+    return result;
+}
+
+bool GetSettingField(const AppSettingsRecord& s, int index) noexcept {
+    switch (index) {
+        case 0: return s.startWithWindows;
+        case 1: return s.startMinimizedWithWindows;
+        case 2: return s.minimizeToTray;
+        case 3: return s.showToasts;
+        case 4: return s.autoSafetyCheckOnStartup;
+        case 5: return s.autoTrimRamInBackground;
+        case 6: return s.warnRestorePointBeforeRisky;
+        default: return false;
+    }
+}
+
+void SetSettingField(AppSettingsRecord& s, int index, bool value) noexcept {
+    switch (index) {
+        case 0: s.startWithWindows = value; break;
+        case 1: s.startMinimizedWithWindows = value; break;
+        case 2: s.minimizeToTray = value; break;
+        case 3: s.showToasts = value; break;
+        case 4: s.autoSafetyCheckOnStartup = value; break;
+        case 5: s.autoTrimRamInBackground = value; break;
+        case 6: s.warnRestorePointBeforeRisky = value; break;
+        default: break;
+    }
+}
+
+bool ContainsAsciiInsensitive(std::wstring_view haystack, std::wstring_view needleUpper) noexcept {
+    if (needleUpper.empty() || haystack.size() < needleUpper.size()) {
+        return false;
+    }
+    for (size_t i = 0; i + needleUpper.size() <= haystack.size(); ++i) {
+        bool match = true;
+        for (size_t j = 0; j < needleUpper.size(); ++j) {
+            wchar_t c = haystack[i + j];
+            if (c >= L'a' && c <= L'z') {
+                c = static_cast<wchar_t>(c - L'a' + L'A');
+            }
+            if (c != needleUpper[j]) {
+                match = false;
+                break;
+            }
+        }
+        if (match) {
+            return true;
+        }
+    }
+    return false;
+}
+
+D2D1_COLOR_F ClassifyLogLineColor(std::wstring_view line) noexcept {
+    if (ContainsAsciiInsensitive(line, L"[ERROR]") ||
+        ContainsAsciiInsensitive(line, L"FAIL") ||
+        ContainsAsciiInsensitive(line, L"= FALSE") ||
+        ContainsAsciiInsensitive(line, L"ERROR:")) {
+        return Theme::LOG_ERR_TEXT;
+    }
+    if (ContainsAsciiInsensitive(line, L"= TRUE") ||
+        ContainsAsciiInsensitive(line, L"[OK]") ||
+        ContainsAsciiInsensitive(line, L"PASS") ||
+        ContainsAsciiInsensitive(line, L"SUCCESS") ||
+        ContainsAsciiInsensitive(line, L" OK")) {
+        return Theme::LOG_OK_TEXT;
+    }
+    return Theme::LOG_TEXT;
+}
+
+ID2D1LinearGradientBrush* CreateVerticalLinearBrush(ID2D1RenderTarget* rt,
+                                                    const D2D1_COLOR_F& topCol,
+                                                    const D2D1_COLOR_F& botCol) noexcept {
+    if (!rt) {
+        return nullptr;
+    }
+    const D2D1_GRADIENT_STOP stops[2] = {
+        {0.0f, topCol},
+        {1.0f, botCol}
+    };
+    ComScoped<ID2D1GradientStopCollection> stopCol;
+    if (FAILED(rt->CreateGradientStopCollection(stops, 2, &stopCol.ptr)) || !stopCol.ptr) {
+        return nullptr;
+    }
+    ID2D1LinearGradientBrush* br = nullptr;
+    const D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES props = D2D1::LinearGradientBrushProperties(
+        D2D1::Point2F(0.0f, 0.0f),
+        D2D1::Point2F(0.0f, 1.0f));
+    if (FAILED(rt->CreateLinearGradientBrush(props, stopCol.ptr, &br))) {
+        return nullptr;
+    }
+    return br;
+}
+
+ID2D1LinearGradientBrush* CreateHorizontalLinearBrush(ID2D1RenderTarget* rt,
+                                                      const D2D1_COLOR_F& leftCol,
+                                                      const D2D1_COLOR_F& rightCol) noexcept {
+    if (!rt) {
+        return nullptr;
+    }
+    const D2D1_GRADIENT_STOP stops[2] = {
+        {0.0f, leftCol},
+        {1.0f, rightCol}
+    };
+    ComScoped<ID2D1GradientStopCollection> stopCol;
+    if (FAILED(rt->CreateGradientStopCollection(stops, 2, &stopCol.ptr)) || !stopCol.ptr) {
+        return nullptr;
+    }
+    ID2D1LinearGradientBrush* br = nullptr;
+    const D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES props = D2D1::LinearGradientBrushProperties(
+        D2D1::Point2F(0.0f, 0.0f),
+        D2D1::Point2F(1.0f, 0.0f));
+    if (FAILED(rt->CreateLinearGradientBrush(props, stopCol.ptr, &br))) {
+        return nullptr;
+    }
+    return br;
+}
+
+IDWriteTextFormat* CreateFormat(IDWriteFactory* dw,
+                                DWRITE_FONT_WEIGHT weight,
+                                float sizeDip,
+                                const wchar_t* preferredFamily = Theme::FONT_FAMILY) noexcept {
+    if (!dw) {
+        return nullptr;
+    }
+    IDWriteTextFormat* fmt = nullptr;
+    HRESULT hr = dw->CreateTextFormat(
+        preferredFamily,
+        nullptr,
+        weight,
+        DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_FONT_STRETCH_NORMAL,
+        sizeDip,
+        L"vi-VN",
+        &fmt);
+    if (FAILED(hr) || !fmt) {
+        hr = dw->CreateTextFormat(
+            Theme::FONT_FAMILY_FALLBACK,
+            nullptr,
+            weight,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            sizeDip,
+            L"vi-VN",
+            &fmt);
+    }
+    if (SUCCEEDED(hr) && fmt) {
+        fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        DWRITE_TRIMMING trim{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0u, 0u};
+        ComScoped<IDWriteInlineObject> ellipsis;
+        if (SUCCEEDED(dw->CreateEllipsisTrimmingSign(fmt, &ellipsis.ptr)) && ellipsis.ptr) {
+            fmt->SetTrimming(&trim, ellipsis.ptr);
+        } else {
+            fmt->SetTrimming(&trim, nullptr);
+        }
+    }
+    return fmt;
+}
+
+void FillRoundRectCachedVert(const UiResources& ui,
+                             ID2D1LinearGradientBrush* br,
+                             const D2D1_RECT_F& rect,
+                             float radius,
+                             const D2D1_COLOR_F& fallbackCol,
+                             float extraOpacity = 1.0f) noexcept {
+    if (!ui.rt || rect.right <= rect.left || rect.bottom <= rect.top) {
+        return;
+    }
+    const float op = (std::clamp)(ui.contentAlpha * extraOpacity, 0.0f, 1.0f);
+    if (op <= 0.001f) {
+        return;
+    }
+    if (br) {
+        br->SetStartPoint(D2D1::Point2F(rect.left, rect.top));
+        br->SetEndPoint(D2D1::Point2F(rect.left, rect.bottom));
+        br->SetOpacity(op);
+        ui.rt->FillRoundedRectangle(D2D1::RoundedRect(rect, radius, radius), br);
+    } else {
+        draw::FillRoundRect(ui, rect, radius, Theme::WithAlpha(fallbackCol, fallbackCol.a * extraOpacity));
+    }
+}
+
+void FillRoundRectCachedHoriz(const UiResources& ui,
+                              ID2D1LinearGradientBrush* br,
+                              const D2D1_RECT_F& rect,
+                              float radius,
+                              const D2D1_COLOR_F& fallbackCol,
+                              float extraOpacity = 1.0f) noexcept {
+    if (!ui.rt || rect.right <= rect.left || rect.bottom <= rect.top) {
+        return;
+    }
+    const float op = (std::clamp)(ui.contentAlpha * extraOpacity, 0.0f, 1.0f);
+    if (op <= 0.001f) {
+        return;
+    }
+    if (br) {
+        br->SetStartPoint(D2D1::Point2F(rect.left, rect.top));
+        br->SetEndPoint(D2D1::Point2F(rect.right, rect.top));
+        br->SetOpacity(op);
+        ui.rt->FillRoundedRectangle(D2D1::RoundedRect(rect, radius, radius), br);
+    } else {
+        draw::FillRoundRect(ui, rect, radius, Theme::WithAlpha(fallbackCol, fallbackCol.a * extraOpacity));
+    }
+}
+
+// 7 distinct thin cached vector icons (15x15 centered around (0,0), ZERO lightning icons)
+ID2D1PathGeometry* BuildSettingIconGeometry(ID2D1Factory* factory, int index) noexcept {
+    if (!factory) {
+        return nullptr;
+    }
+    ID2D1PathGeometry* geo = nullptr;
+    if (FAILED(factory->CreatePathGeometry(&geo)) || !geo) {
+        return nullptr;
+    }
+    ComScoped<ID2D1GeometrySink> sink;
+    if (FAILED(geo->Open(&sink.ptr)) || !sink.ptr) {
+        geo->Release();
+        return nullptr;
+    }
+
+    constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+
+    switch (index) {
+        case 0: {
+            // 0: Power / Startup symbol (open top arc + vertical stem)
+            constexpr float r = 5.8f;
+            const float a0 = -45.0f * kDegToRad;
+            const float a1 = 225.0f * kDegToRad;
+            sink.ptr->BeginFigure(D2D1::Point2F(r * std::cos(a0), 0.6f + r * std::sin(a0)), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.ptr->AddArc(D2D1::ArcSegment(
+                D2D1::Point2F(r * std::cos(a1), 0.6f + r * std::sin(a1)),
+                D2D1::SizeF(r, r), 0.0f,
+                D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_LARGE));
+            sink.ptr->EndFigure(D2D1_FIGURE_END_OPEN);
+
+            sink.ptr->BeginFigure(D2D1::Point2F(0.0f, -6.4f), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.ptr->AddLine(D2D1::Point2F(0.0f, -0.6f));
+            sink.ptr->EndFigure(D2D1_FIGURE_END_OPEN);
+            break;
+        }
+        case 1: {
+            // 1: Start minimized window + bottom bar
+            sink.ptr->BeginFigure(D2D1::Point2F(-6.0f, -5.2f), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.ptr->AddLine(D2D1::Point2F(6.0f, -5.2f));
+            sink.ptr->AddLine(D2D1::Point2F(6.0f, 3.2f));
+            sink.ptr->AddLine(D2D1::Point2F(-6.0f, 3.2f));
+            sink.ptr->EndFigure(D2D1_FIGURE_END_CLOSED);
+
+            sink.ptr->BeginFigure(D2D1::Point2F(-3.4f, 6.0f), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.ptr->AddLine(D2D1::Point2F(3.4f, 6.0f));
+            sink.ptr->EndFigure(D2D1_FIGURE_END_OPEN);
+
+            sink.ptr->BeginFigure(D2D1::Point2F(-2.2f, -1.0f), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.ptr->AddLine(D2D1::Point2F(2.2f, -1.0f));
+            sink.ptr->EndFigure(D2D1_FIGURE_END_OPEN);
+            break;
+        }
+        case 2: {
+            // 2: Tray-down dock basket + centered downward arrow
+            sink.ptr->BeginFigure(D2D1::Point2F(-6.2f, 1.4f), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.ptr->AddLine(D2D1::Point2F(-6.2f, 5.6f));
+            sink.ptr->AddLine(D2D1::Point2F(6.2f, 5.6f));
+            sink.ptr->AddLine(D2D1::Point2F(6.2f, 1.4f));
+            sink.ptr->EndFigure(D2D1_FIGURE_END_OPEN);
+
+            sink.ptr->BeginFigure(D2D1::Point2F(0.0f, -6.0f), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.ptr->AddLine(D2D1::Point2F(0.0f, 1.8f));
+            sink.ptr->EndFigure(D2D1_FIGURE_END_OPEN);
+
+            sink.ptr->BeginFigure(D2D1::Point2F(-3.0f, -0.8f), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.ptr->AddLine(D2D1::Point2F(0.0f, 2.2f));
+            sink.ptr->AddLine(D2D1::Point2F(3.0f, -0.8f));
+            sink.ptr->EndFigure(D2D1_FIGURE_END_OPEN);
+            break;
+        }
+        case 3: {
+            // 3: Notification bell + clapper bar
+            sink.ptr->BeginFigure(D2D1::Point2F(-4.2f, 3.0f), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.ptr->AddLine(D2D1::Point2F(-4.2f, -1.2f));
+            sink.ptr->AddArc(D2D1::ArcSegment(
+                D2D1::Point2F(4.2f, -1.2f),
+                D2D1::SizeF(4.2f, 4.2f), 0.0f,
+                D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+            sink.ptr->AddLine(D2D1::Point2F(4.2f, 3.0f));
+            sink.ptr->AddLine(D2D1::Point2F(5.8f, 3.8f));
+            sink.ptr->AddLine(D2D1::Point2F(-5.8f, 3.8f));
+            sink.ptr->EndFigure(D2D1_FIGURE_END_CLOSED);
+
+            sink.ptr->BeginFigure(D2D1::Point2F(-1.4f, 6.0f), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.ptr->AddLine(D2D1::Point2F(1.4f, 6.0f));
+            sink.ptr->EndFigure(D2D1_FIGURE_END_OPEN);
+            break;
+        }
+        case 4: {
+            // 4: Shield with centered checkmark
+            sink.ptr->BeginFigure(D2D1::Point2F(0.0f, -6.6f), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.ptr->AddLine(D2D1::Point2F(5.6f, -4.4f));
+            sink.ptr->AddLine(D2D1::Point2F(5.6f, 0.2f));
+            sink.ptr->AddBezier(D2D1::BezierSegment(
+                D2D1::Point2F(5.6f, 3.8f),
+                D2D1::Point2F(2.8f, 5.8f),
+                D2D1::Point2F(0.0f, 6.8f)));
+            sink.ptr->AddBezier(D2D1::BezierSegment(
+                D2D1::Point2F(-2.8f, 5.8f),
+                D2D1::Point2F(-5.6f, 3.8f),
+                D2D1::Point2F(-5.6f, 0.2f)));
+            sink.ptr->AddLine(D2D1::Point2F(-5.6f, -4.4f));
+            sink.ptr->EndFigure(D2D1_FIGURE_END_CLOSED);
+
+            sink.ptr->BeginFigure(D2D1::Point2F(-2.4f, 0.1f), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.ptr->AddLine(D2D1::Point2F(-0.5f, 2.0f));
+            sink.ptr->AddLine(D2D1::Point2F(2.7f, -1.6f));
+            sink.ptr->EndFigure(D2D1_FIGURE_END_OPEN);
+            break;
+        }
+        case 5: {
+            // 5: RAM / Memory chip with pins
+            sink.ptr->BeginFigure(D2D1::Point2F(-4.2f, -4.2f), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.ptr->AddLine(D2D1::Point2F(4.2f, -4.2f));
+            sink.ptr->AddLine(D2D1::Point2F(4.2f, 4.2f));
+            sink.ptr->AddLine(D2D1::Point2F(-4.2f, 4.2f));
+            sink.ptr->EndFigure(D2D1_FIGURE_END_CLOSED);
+
+            sink.ptr->BeginFigure(D2D1::Point2F(-1.6f, -1.6f), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.ptr->AddLine(D2D1::Point2F(1.6f, -1.6f));
+            sink.ptr->AddLine(D2D1::Point2F(1.6f, 1.6f));
+            sink.ptr->AddLine(D2D1::Point2F(-1.6f, 1.6f));
+            sink.ptr->EndFigure(D2D1_FIGURE_END_CLOSED);
+
+            // Top & bottom pins
+            for (float px : {-1.8f, 1.8f}) {
+                sink.ptr->BeginFigure(D2D1::Point2F(px, -6.5f), D2D1_FIGURE_BEGIN_HOLLOW);
+                sink.ptr->AddLine(D2D1::Point2F(px, -4.2f));
+                sink.ptr->EndFigure(D2D1_FIGURE_END_OPEN);
+
+                sink.ptr->BeginFigure(D2D1::Point2F(px, 4.2f), D2D1_FIGURE_BEGIN_HOLLOW);
+                sink.ptr->AddLine(D2D1::Point2F(px, 6.5f));
+                sink.ptr->EndFigure(D2D1_FIGURE_END_OPEN);
+
+                sink.ptr->BeginFigure(D2D1::Point2F(-6.5f, px), D2D1_FIGURE_BEGIN_HOLLOW);
+                sink.ptr->AddLine(D2D1::Point2F(-4.2f, px));
+                sink.ptr->EndFigure(D2D1_FIGURE_END_OPEN);
+
+                sink.ptr->BeginFigure(D2D1::Point2F(4.2f, px), D2D1_FIGURE_BEGIN_HOLLOW);
+                sink.ptr->AddLine(D2D1::Point2F(6.5f, px));
+                sink.ptr->EndFigure(D2D1_FIGURE_END_OPEN);
+            }
+            break;
+        }
+        default: {
+            // 6: Restore / Backup history clock (CCW arc + arrowhead + clock hands)
+            constexpr float r = 5.8f;
+            const float aStart = 150.0f * kDegToRad;
+            const float aEnd = -140.0f * kDegToRad;
+            const D2D1_POINT_2F pStart = D2D1::Point2F(r * std::cos(aStart), r * std::sin(aStart));
+            const D2D1_POINT_2F pEnd = D2D1::Point2F(r * std::cos(aEnd), r * std::sin(aEnd));
+            sink.ptr->BeginFigure(pStart, D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.ptr->AddArc(D2D1::ArcSegment(
+                pEnd,
+                D2D1::SizeF(r, r), 0.0f,
+                D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, D2D1_ARC_SIZE_LARGE));
+            sink.ptr->EndFigure(D2D1_FIGURE_END_OPEN);
+
+            // Arrowhead at pEnd
+            sink.ptr->BeginFigure(D2D1::Point2F(pEnd.x - 0.6f, pEnd.y - 2.6f), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.ptr->AddLine(pEnd);
+            sink.ptr->AddLine(D2D1::Point2F(pEnd.x + 2.6f, pEnd.y + 0.5f));
+            sink.ptr->EndFigure(D2D1_FIGURE_END_OPEN);
+
+            // Clock hands
+            sink.ptr->BeginFigure(D2D1::Point2F(0.0f, -3.0f), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.ptr->AddLine(D2D1::Point2F(0.0f, 0.2f));
+            sink.ptr->AddLine(D2D1::Point2F(2.4f, 1.6f));
+            sink.ptr->EndFigure(D2D1_FIGURE_END_OPEN);
+            break;
+        }
+    }
+
+    if (FAILED(sink.ptr->Close())) {
+        geo->Release();
+        return nullptr;
+    }
+    return geo;
+}
+
+void DrawTranslatedSettingIcon(const UiResources& ui,
+                               ID2D1PathGeometry* geo,
+                               float cx,
+                               float cy,
+                               const D2D1_COLOR_F& color,
+                               ID2D1StrokeStyle* strokeStyle) noexcept {
+    if (!ui.rt || !ui.brush || !geo) {
+        return;
+    }
+    const D2D1_COLOR_F col = draw::ApplyContentAlpha(ui, color);
+    if (col.a <= 0.001f) {
+        return;
+    }
+    D2D1_MATRIX_3X2_F savedXf{};
+    ui.rt->GetTransform(&savedXf);
+    ui.rt->SetTransform(D2D1::Matrix3x2F::Translation(cx, cy) * savedXf);
+    ui.brush->SetColor(col);
+    ui.rt->DrawGeometry(geo, ui.brush, 1.45f, strokeStyle);
+    ui.rt->SetTransform(savedXf);
+}
+
+void DrawCloseCross(const UiResources& ui,
+                    float cx,
+                    float cy,
+                    const D2D1_COLOR_F& color,
+                    ID2D1StrokeStyle* strokeStyle) noexcept {
+    if (!ui.rt || !ui.brush) {
+        return;
+    }
+    const D2D1_COLOR_F col = draw::ApplyContentAlpha(ui, color);
+    if (col.a <= 0.001f) {
+        return;
+    }
+    ui.brush->SetColor(col);
+    ui.rt->DrawLine(D2D1::Point2F(cx - 3.2f, cy - 3.2f), D2D1::Point2F(cx + 3.2f, cy + 3.2f),
+                    ui.brush, 1.5f, strokeStyle);
+    ui.rt->DrawLine(D2D1::Point2F(cx + 3.2f, cy - 3.2f), D2D1::Point2F(cx - 3.2f, cy + 3.2f),
+                    ui.brush, 1.5f, strokeStyle);
+}
+
+ID2D1PathGeometry* BuildRefreshArrowGeometry(ID2D1Factory* factory) noexcept {
+    if (!factory) {
+        return nullptr;
+    }
+    ID2D1PathGeometry* geo = nullptr;
+    if (FAILED(factory->CreatePathGeometry(&geo)) || !geo) {
+        return nullptr;
+    }
+    ComScoped<ID2D1GeometrySink> sink;
+    if (FAILED(geo->Open(&sink.ptr)) || !sink.ptr) {
+        geo->Release();
+        return nullptr;
+    }
+
+    constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+    const float startRad = 30.0f * kDegToRad;
+    const float endRad = 315.0f * kDegToRad;
+    const D2D1_POINT_2F pStart = D2D1::Point2F(std::cos(startRad), std::sin(startRad));
+    const D2D1_POINT_2F pEnd = D2D1::Point2F(std::cos(endRad), std::sin(endRad));
+
+    sink.ptr->BeginFigure(pStart, D2D1_FIGURE_BEGIN_HOLLOW);
+    sink.ptr->AddArc(D2D1::ArcSegment(
+        pEnd,
+        D2D1::SizeF(1.0f, 1.0f),
+        0.0f,
+        D2D1_SWEEP_DIRECTION_CLOCKWISE,
+        D2D1_ARC_SIZE_LARGE));
+    sink.ptr->EndFigure(D2D1_FIGURE_END_OPEN);
+
+    sink.ptr->BeginFigure(D2D1::Point2F(pEnd.x - 0.52f, pEnd.y + 0.04f), D2D1_FIGURE_BEGIN_HOLLOW);
+    sink.ptr->AddLine(pEnd);
+    sink.ptr->AddLine(D2D1::Point2F(pEnd.x + 0.06f, pEnd.y - 0.52f));
+    sink.ptr->EndFigure(D2D1_FIGURE_END_OPEN);
+
+    if (FAILED(sink.ptr->Close())) {
+        geo->Release();
+        return nullptr;
+    }
+    return geo;
+}
+
+ID2D1PathGeometry* BuildMiniTagGeometry(ID2D1Factory* factory) noexcept {
+    if (!factory) {
+        return nullptr;
+    }
+    ID2D1PathGeometry* geo = nullptr;
+    if (FAILED(factory->CreatePathGeometry(&geo)) || !geo) {
+        return nullptr;
+    }
+    ComScoped<ID2D1GeometrySink> sink;
+    if (FAILED(geo->Open(&sink.ptr)) || !sink.ptr) {
+        geo->Release();
+        return nullptr;
+    }
+
+    sink.ptr->BeginFigure(D2D1::Point2F(-4.8f, -4.5f), D2D1_FIGURE_BEGIN_HOLLOW);
+    sink.ptr->AddLine(D2D1::Point2F(0.0f, -4.5f));
+    sink.ptr->AddLine(D2D1::Point2F(5.0f, 0.5f));
+    sink.ptr->AddLine(D2D1::Point2F(0.5f, 5.0f));
+    sink.ptr->AddLine(D2D1::Point2F(-4.8f, -0.2f));
+    sink.ptr->EndFigure(D2D1_FIGURE_END_CLOSED);
+
+    if (FAILED(sink.ptr->Close())) {
+        geo->Release();
+        return nullptr;
+    }
+    return geo;
+}
+
+void DrawCachedRefreshArrow(const UiResources& ui,
+                            ID2D1PathGeometry* unitGeo,
+                            float cx,
+                            float cy,
+                            float radius,
+                            float strokeWidth,
+                            const D2D1_COLOR_F& color,
+                            ID2D1StrokeStyle* strokeStyle) noexcept {
+    if (!ui.rt || !ui.brush || !unitGeo || radius <= 0.1f) {
+        return;
+    }
+    const D2D1_COLOR_F col = draw::ApplyContentAlpha(ui, color);
+    if (col.a <= 0.001f) {
+        return;
+    }
+    D2D1_MATRIX_3X2_F savedXf{};
+    ui.rt->GetTransform(&savedXf);
+    const D2D1_MATRIX_3X2_F xf =
+        D2D1::Matrix3x2F::Scale(radius, radius) *
+        D2D1::Matrix3x2F::Translation(cx, cy) *
+        savedXf;
+    ui.rt->SetTransform(xf);
+    ui.brush->SetColor(col);
+    ui.rt->DrawGeometry(unitGeo, ui.brush, strokeWidth / radius, strokeStyle);
+    ui.rt->SetTransform(savedXf);
+}
+
+void DrawCachedMiniTag(const UiResources& ui,
+                       ID2D1PathGeometry* tagGeo,
+                       float cx,
+                       float cy,
+                       const D2D1_COLOR_F& color,
+                       ID2D1StrokeStyle* strokeStyle) noexcept {
+    if (!ui.rt || !ui.brush || !tagGeo) {
+        return;
+    }
+    const D2D1_COLOR_F col = draw::ApplyContentAlpha(ui, color);
+    if (col.a <= 0.001f) {
+        return;
+    }
+    D2D1_MATRIX_3X2_F savedXf{};
+    ui.rt->GetTransform(&savedXf);
+    ui.rt->SetTransform(D2D1::Matrix3x2F::Translation(cx, cy) * savedXf);
+    ui.brush->SetColor(col);
+    ui.rt->DrawGeometry(tagGeo, ui.brush, 1.2f, strokeStyle);
+    ui.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(-2.1f, -2.0f), 1.0f, 1.0f), ui.brush);
+    ui.rt->SetTransform(savedXf);
+}
+
+void DrawPlusIcon(const UiResources& ui,
+                  float cx,
+                  float cy,
+                  float halfLen,
+                  const D2D1_COLOR_F& color,
+                  ID2D1StrokeStyle* strokeStyle) noexcept {
+    if (!ui.rt || !ui.brush) {
+        return;
+    }
+    const D2D1_COLOR_F col = draw::ApplyContentAlpha(ui, color);
+    if (col.a <= 0.001f) {
+        return;
+    }
+    ui.brush->SetColor(col);
+    ui.rt->DrawLine(D2D1::Point2F(cx - halfLen, cy), D2D1::Point2F(cx + halfLen, cy),
+                    ui.brush, 1.7f, strokeStyle);
+    ui.rt->DrawLine(D2D1::Point2F(cx, cy - halfLen), D2D1::Point2F(cx, cy + halfLen),
+                    ui.brush, 1.7f, strokeStyle);
+}
+
+enum class CheckboxState {
+    Unchecked = 0,
+    Checked,
+    Indeterminate
+};
+
+void DrawCheckbox(const UiResources& ui,
+                  const D2D1_RECT_F& rect,
+                  CheckboxState state,
+                  bool hovered,
+                  ID2D1StrokeStyle* strokeStyle) noexcept {
+    if (!ui.rt || !ui.brush) {
+        return;
+    }
+    const float r = 4.0f;
+    if (state == CheckboxState::Unchecked) {
+        draw::FillRoundRect(ui, rect, r, hovered ? Theme::ROW_HOVER : Theme::BG_CARD);
+        draw::DrawRoundRect(ui, rect, r, hovered ? Theme::CHECKBOX_CHECKED_BG : Theme::CHECKBOX_BORDER, 1.2f);
+        return;
+    }
+
+    draw::FillRoundRect(ui, rect, r, Theme::CHECKBOX_CHECKED_BG);
+    const D2D1_COLOR_F glyphCol = draw::ApplyContentAlpha(ui, Theme::TEXT_ON_ACCENT);
+    if (glyphCol.a <= 0.001f) {
+        return;
+    }
+    ui.brush->SetColor(glyphCol);
+
+    const float cx = (rect.left + rect.right) * 0.5f;
+    const float cy = (rect.top + rect.bottom) * 0.5f;
+    if (state == CheckboxState::Indeterminate) {
+        ui.rt->DrawLine(
+            D2D1::Point2F(cx - 3.8f, cy),
+            D2D1::Point2F(cx + 3.8f, cy),
+            ui.brush, 1.8f, strokeStyle);
+    } else {
+        ui.rt->DrawLine(
+            D2D1::Point2F(cx - 3.6f, cy + 0.1f),
+            D2D1::Point2F(cx - 1.0f, cy + 2.8f),
+            ui.brush, 1.8f, strokeStyle);
+        ui.rt->DrawLine(
+            D2D1::Point2F(cx - 1.0f, cy + 2.8f),
+            D2D1::Point2F(cx + 3.8f, cy - 2.6f),
+            ui.brush, 1.8f, strokeStyle);
+    }
+}
+
+void DrawTactileIceButton(const UiResources& ui,
+                          const D2D1_RECT_F& rect,
+                          float radius,
+                          bool hovered,
+                          bool pressed,
+                          bool disabled,
+                          ID2D1LinearGradientBrush* brNormal,
+                          ID2D1LinearGradientBrush* brHover) noexcept {
+    if (disabled) {
+        draw::FillRoundRect(ui, rect, radius, Theme::BG_SURFACE_SUBTLE);
+        draw::DrawRoundRect(ui, rect, radius, Theme::BORDER_DEFAULT, 1.0f);
+        return;
+    }
+    if (pressed) {
+        draw::FillRoundRect(ui, rect, radius, Theme::TURBO_PURGE_ICE_PRESSED_BG);
+        draw::DrawRoundRect(ui, rect, radius, Theme::TURBO_PURGE_ICE_PRESSED_BORDER, 1.2f);
+        return;
+    }
+    if (hovered) {
+        FillRoundRectCachedVert(ui, brHover, rect, radius, Theme::TURBO_PURGE_ICE_HOVER_TOP);
+        draw::DrawRoundRect(ui, rect, radius, Theme::TURBO_PURGE_ICE_HOVER_BORDER, 1.2f);
+        draw::DrawLine(ui, rect.left + radius, rect.top + 1.0f, rect.right - radius, rect.top + 1.0f,
+                       Theme::TURBO_PURGE_ICE_SHEEN, 1.0f);
+        return;
+    }
+    FillRoundRectCachedVert(ui, brNormal, rect, radius, Theme::TURBO_PURGE_ICE_TOP);
+    draw::DrawRoundRect(ui, rect, radius, Theme::TURBO_PURGE_ICE_BORDER, 1.2f);
+    draw::DrawLine(ui, rect.left + radius, rect.top + 1.0f, rect.right - radius, rect.top + 1.0f,
+                   Theme::TURBO_PURGE_ICE_SHEEN, 1.0f);
+}
+
+void DrawSoftDangerButton(const UiResources& ui,
+                          const D2D1_RECT_F& rect,
+                          float radius,
+                          bool hovered,
+                          bool pressed,
+                          bool enabled,
+                          std::wstring_view text,
+                          IDWriteTextFormat* fmt) noexcept {
+    if (!enabled) {
+        draw::FillRoundRect(ui, rect, radius, Theme::BG_SURFACE_SUBTLE);
+        draw::DrawRoundRect(ui, rect, radius, Theme::BORDER_DEFAULT, 1.0f);
+        draw::DrawTextClipped(ui, text, fmt, rect, Theme::TEXT_MUTED,
+                              DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        return;
+    }
+    const D2D1_COLOR_F bg = pressed
+        ? Theme::DANGER_BTN_BG
+        : (hovered ? Theme::WithAlpha(Theme::DANGER_BTN_BG, 0.72f) : Theme::RISK_DANGER_BG);
+    const D2D1_COLOR_F bd = (hovered || pressed) ? Theme::DANGER_BTN_BORDER : Theme::RISK_DANGER_BORDER;
+    draw::FillRoundRect(ui, rect, radius, bg);
+    draw::DrawRoundRect(ui, rect, radius, bd, 1.0f);
+    draw::DrawTextClipped(ui, text, fmt, rect, Theme::RISK_DANGER_TEXT,
+                          DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+}
+
+void DrawWhiteSecondaryButton(const UiResources& ui,
+                              const D2D1_RECT_F& rect,
+                              float radius,
+                              bool hovered,
+                              bool pressed,
+                              bool enabled,
+                              std::wstring_view text,
+                              IDWriteTextFormat* fmt) noexcept {
+    if (!enabled) {
+        draw::FillRoundRect(ui, rect, radius, Theme::BG_SURFACE_SUBTLE);
+        draw::DrawRoundRect(ui, rect, radius, Theme::BORDER_DEFAULT, 1.0f);
+        draw::DrawTextClipped(ui, text, fmt, rect, Theme::TEXT_MUTED,
+                              DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        return;
+    }
+    const D2D1_COLOR_F bg = pressed
+        ? Theme::ACCENT_SOFT_BG
+        : (hovered ? Theme::BG_SURFACE_HOVER : Theme::BG_CARD);
+    const D2D1_COLOR_F bd = (hovered || pressed) ? Theme::BORDER_ACTIVE : Theme::BORDER_DEFAULT;
+    const D2D1_COLOR_F fg = (hovered || pressed) ? Theme::ACCENT_TEXT : Theme::TEXT_PRIMARY;
+    draw::FillRoundRect(ui, rect, radius, bg);
+    draw::DrawRoundRect(ui, rect, radius, bd, 1.0f);
+    draw::DrawTextClipped(ui, text, fmt, rect, fg,
+                          DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+}
+
+void DrawMiniCalendarIcon(const UiResources& ui,
+                          float x,
+                          float cy,
+                          const D2D1_COLOR_F& color,
+                          ID2D1StrokeStyle* strokeStyle) noexcept {
+    if (!ui.rt || !ui.brush) {
+        return;
+    }
+    const D2D1_COLOR_F col = draw::ApplyContentAlpha(ui, color);
+    if (col.a <= 0.001f) {
+        return;
+    }
+    ui.brush->SetColor(col);
+    const D2D1_RECT_F box = D2D1::RectF(x, cy - 4.5f, x + 10.0f, cy + 5.0f);
+    ui.rt->DrawRoundedRectangle(D2D1::RoundedRect(box, 2.0f, 2.0f), ui.brush, 1.2f, strokeStyle);
+    ui.rt->DrawLine(D2D1::Point2F(x + 0.5f, cy - 1.5f), D2D1::Point2F(x + 9.5f, cy - 1.5f), ui.brush, 1.1f);
+    ui.rt->DrawLine(D2D1::Point2F(x + 3.0f, cy - 6.0f), D2D1::Point2F(x + 3.0f, cy - 3.6f), ui.brush, 1.2f, strokeStyle);
+    ui.rt->DrawLine(D2D1::Point2F(x + 7.0f, cy - 6.0f), D2D1::Point2F(x + 7.0f, cy - 3.6f), ui.brush, 1.2f, strokeStyle);
+}
+
+void DrawTextSingleLineTrimmed(const UiResources& ui,
+                               std::wstring_view text,
+                               IDWriteTextFormat* format,
+                               const D2D1_RECT_F& rect,
+                               const D2D1_COLOR_F& color,
+                               DWRITE_TEXT_ALIGNMENT hAlign = DWRITE_TEXT_ALIGNMENT_LEADING,
+                               DWRITE_PARAGRAPH_ALIGNMENT vAlign = DWRITE_PARAGRAPH_ALIGNMENT_CENTER) noexcept {
+    if (!ui.rt || !ui.brush || !format || text.empty() ||
+        rect.right <= rect.left || rect.bottom <= rect.top) {
+        return;
+    }
+    const D2D1_COLOR_F effective = draw::ApplyContentAlpha(ui, color);
+    if (effective.a <= 0.001f) {
+        return;
+    }
+    const DWRITE_TEXT_ALIGNMENT prevH = format->GetTextAlignment();
+    const DWRITE_PARAGRAPH_ALIGNMENT prevV = format->GetParagraphAlignment();
+    format->SetTextAlignment(hAlign);
+    format->SetParagraphAlignment(vAlign);
+    ui.brush->SetColor(effective);
+    ui.rt->DrawText(
+        text.data(),
+        static_cast<UINT32>(text.size()),
+        format,
+        rect,
+        ui.brush,
+        D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    format->SetTextAlignment(prevH);
+    format->SetParagraphAlignment(prevV);
+}
+
+} // namespace
+
+SettingsView::SettingsView() {
+    osBuildNumber_ = ReadWindowsBuildOnce();
+    RebuildTelemetryStrings();
+}
+
+SettingsView::~SettingsView() {
+    ReleaseCachedResources();
+}
+
+void SettingsView::SetAppSettings(const AppSettingsRecord& settings) {
+    settings_ = settings;
+}
+
+AppSettingsRecord SettingsView::GetAppSettings() const noexcept {
+    return settings_;
+}
+
+void SettingsView::SetAuthSession(const AuthSession& session) {
+    authSession_ = session;
+}
+
+void SettingsView::SetHardwareInfo(const HardwareSnapshot& snap, const SystemDriveSpace& drive) {
+    hw_ = snap;
+    drive_ = drive;
+    RebuildTelemetryStrings();
+}
+
+void SettingsView::SetRestorePoints(std::vector<RestorePointEntry> entries) {
+    restorePoints_ = std::move(entries);
+
+    std::unordered_set<uint32_t> validSeqs;
+    validSeqs.reserve(restorePoints_.size());
+    lowerDescriptions_.clear();
+    lowerTimes_.clear();
+    lowerDescriptions_.reserve(restorePoints_.size());
+    lowerTimes_.reserve(restorePoints_.size());
+
+    for (const auto& entry : restorePoints_) {
+        validSeqs.insert(entry.sequenceNumber);
+        lowerDescriptions_.push_back(ToLowerVi(entry.description));
+        lowerTimes_.push_back(ToLowerVi(entry.creationTimeFormatted));
+    }
+
+    for (auto it = selectedSeqs_.begin(); it != selectedSeqs_.end();) {
+        if (validSeqs.find(*it) == validSeqs.end()) {
+            it = selectedSeqs_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    RebuildFilter();
+}
+
+void SettingsView::SetVssStorageSummary(const std::wstring& summary) {
+    vssStorageSummary_ = summary.empty() ? L"Chưa cấp dung lượng VSS" : summary;
+    RebuildTelemetryStrings();
+}
+
+void SettingsView::SetLogLines(std::vector<std::wstring> lines) {
+    logLines_ = std::move(lines);
+    if (hasLastBounds_) {
+        const LayoutMetrics m = ComputeLayout(lastBounds_);
+        logScroll_.SetMaxScroll(m.logMaxScroll);
+    }
+}
+
+void SettingsView::SetBusyStates(bool loadingList,
+                                 bool creatingPoint,
+                                 bool deletingPoints,
+                                 bool cleaningTemp,
+                                 bool repairingVss,
+                                 bool profileBusy) {
+    loadingList_ = loadingList;
+    creatingPoint_ = creatingPoint;
+    deletingPoints_ = deletingPoints;
+    cleaningTemp_ = cleaningTemp;
+    repairingVss_ = repairingVss;
+    profileBusy_ = profileBusy;
+}
+
+void SettingsView::SetLeftSubTab(int idx) {
+    const int clamped = (std::clamp)(idx, 0, kLeftSubTabCount - 1);
+    if (clamped != leftSubTab_) {
+        leftSubTab_ = clamped;
+        draggingLogScrollbar_ = false;
+        if (leftSubTab_ == 2 && logLines_.empty() && onRefreshLogs_) {
+            onRefreshLogs_();
+        }
+    }
+}
+
+int SettingsView::GetLeftSubTab() const noexcept {
+    return leftSubTab_;
+}
+
+bool SettingsView::IsModalOpen() const noexcept {
+    return activeModal_ != ActiveModal::None;
+}
+
+void SettingsView::OpenCreateRestoreModal() {
+    activeModal_ = ActiveModal::CreateRestore;
+    createNameInput_ = RestorePointManager::GenerateDefaultBackupName();
+    createSelectAll_ = false;
+    caretBlinkElapsed_ = 0.0f;
+    caretVisible_ = true;
+    searchFocused_ = false;
+    pressed_ = {};
+}
+
+void SettingsView::SetOnSettingsChanged(std::function<void(const AppSettingsRecord&)> cb) {
+    onSettingsChanged_ = std::move(cb);
+}
+
+void SettingsView::SetOnQuickCleanTemp(std::function<void()> cb) {
+    onQuickCleanTemp_ = std::move(cb);
+}
+
+void SettingsView::SetOnOpenConfigFolder(std::function<void()> cb) {
+    onOpenConfigFolder_ = std::move(cb);
+}
+
+void SettingsView::SetOnRestoreAllDefaults(std::function<void()> cb) {
+    onRestoreAllDefaults_ = std::move(cb);
+}
+
+void SettingsView::SetOnCreateRestorePoint(std::function<void(const std::wstring& asciiName)> cb) {
+    onCreateRestorePoint_ = std::move(cb);
+}
+
+void SettingsView::SetOnRepairVss(std::function<void()> cb) {
+    onRepairVss_ = std::move(cb);
+}
+
+void SettingsView::SetOnRestoreToSequence(std::function<void(uint32_t seqNum, const std::wstring& desc)> cb) {
+    onRestoreToSequence_ = std::move(cb);
+}
+
+void SettingsView::SetOnDeleteRestorePoints(std::function<void(const std::vector<uint32_t>&)> cb) {
+    onDeleteRestorePoints_ = std::move(cb);
+}
+
+void SettingsView::SetOnLaunchRestoreUi(std::function<void()> cb) {
+    onLaunchRestoreUi_ = std::move(cb);
+}
+
+void SettingsView::SetOnRefreshRestorePoints(std::function<void()> cb) {
+    onRefreshRestorePoints_ = std::move(cb);
+}
+
+void SettingsView::SetOnExportProfile(std::function<void()> cb) {
+    onExportProfile_ = std::move(cb);
+}
+
+void SettingsView::SetOnImportProfile(std::function<void()> cb) {
+    onImportProfile_ = std::move(cb);
+}
+
+void SettingsView::SetOnAllocateVss10(std::function<void()> cb) {
+    onAllocateVss10_ = std::move(cb);
+}
+
+void SettingsView::SetOnRefreshLogs(std::function<void()> cb) {
+    onRefreshLogs_ = std::move(cb);
+}
+
+void SettingsView::SetOnClearLogsAndCache(std::function<void()> cb) {
+    onClearLogsAndCache_ = std::move(cb);
+}
+
+void SettingsView::SetCallbacks(const SettingsViewCallbacks& callbacks) {
+    onSignOut_ = callbacks.onSignOut;
+    onOpenLegal_ = callbacks.onOpenLegal;
+    onShowInfoToast_ = callbacks.onShowInfoToast;
+}
+
+void SettingsView::SetOnSignOut(std::function<void()> cb) {
+    onSignOut_ = std::move(cb);
+}
+
+void SettingsView::SetOnOpenLegal(std::function<void()> cb) {
+    onOpenLegal_ = std::move(cb);
+}
+
+void SettingsView::SetOnShowInfoToast(std::function<void(const std::wstring& message)> cb) {
+    onShowInfoToast_ = std::move(cb);
+}
+
+void SettingsView::SetUpdateUiState(bool autoCheckOnStartup,
+                                    const std::wstring& statusText,
+                                    bool hasUpdateAvailable,
+                                    bool checkingNow,
+                                    bool unconfigured) {
+    updateAutoCheck_ = autoCheckOnStartup;
+    updateAvailable_ = hasUpdateAvailable;
+    updateChecking_ = checkingNow;
+    updateUnconfigured_ = unconfigured;
+    if (!statusText.empty()) {
+        updateStatusText_ = statusText;
+    } else if (checkingNow) {
+        updateStatusText_ = L"Đang kiểm tra...";
+    } else if (unconfigured) {
+        updateStatusText_ = L"Chưa cấu hình nguồn cập nhật";
+    } else if (hasUpdateAvailable) {
+        updateStatusText_ = L"Có phiên bản mới sẵn sàng cập nhật";
+    } else {
+        updateStatusText_ = L"Đang ở phiên bản mới nhất";
+    }
+}
+
+void SettingsView::SetOnCheckUpdatesNow(std::function<void()> cb) {
+    onCheckUpdatesNow_ = std::move(cb);
+}
+
+void SettingsView::SetOnToggleAutoUpdate(std::function<void(bool enabled)> cb) {
+    onToggleAutoUpdate_ = std::move(cb);
+}
+
+void SettingsView::SetOnOpenUpdateConfig(std::function<void()> cb) {
+    onOpenUpdateConfig_ = std::move(cb);
+}
+
+void SettingsView::RebuildTelemetryStrings() {
+    // 0. Hệ điều hành + Build
+    std::wstring osBase = L"Windows";
+    if (!hw_.windowsVersionLabel.empty()) {
+        if (hw_.windowsVersionLabel == L"Win 11") {
+            osBase = L"Windows 11";
+        } else if (hw_.windowsVersionLabel == L"Win 10") {
+            osBase = L"Windows 10";
+        } else {
+            osBase = hw_.windowsVersionLabel;
+        }
+    }
+    if (!osBuildNumber_.empty()) {
+        telemetryValues_[0] = osBase + L" (Build " + osBuildNumber_ + L")";
+    } else {
+        telemetryValues_[0] = osBase + L" (64-bit)";
+    }
+
+    // 1. CPU
+    telemetryValues_[1] = !hw_.cpuName.empty() ? hw_.cpuName : L"Đang nhận diện...";
+
+    // 2. GPU
+    telemetryValues_[2] = !hw_.gpuName.empty() ? hw_.gpuName : L"Đang nhận diện...";
+
+    // 3. Bộ nhớ RAM
+    if (hw_.ramTotalGB > 0.1) {
+        std::wstring ramStr = FormatOneDecimal(hw_.ramTotalGB) + L" GB";
+        if (!hw_.ramChannelLabel.empty() && hw_.ramChannelLabel != L"Không rõ") {
+            ramStr += L" (" + hw_.ramChannelLabel + L")";
+        }
+        telemetryValues_[3] = std::move(ramStr);
+    } else {
+        telemetryValues_[3] = L"Đang kiểm tra...";
+    }
+
+    // 4. Ổ đĩa C:
+    if (drive_.valid && drive_.totalGB > 0.1) {
+        telemetryValues_[4] = L"Còn trống " + FormatOneDecimal(drive_.freeGB) +
+                              L" / " + FormatOneDecimal(drive_.totalGB) + L" GB";
+    } else if (hw_.cDriveFreeGB > 0.1) {
+        telemetryValues_[4] = L"Còn trống " + FormatOneDecimal(hw_.cDriveFreeGB) + L" GB";
+    } else {
+        telemetryValues_[4] = L"Đang kiểm tra...";
+    }
+
+    // 5. Bộ nhớ VSS
+    telemetryValues_[5] = vssStorageSummary_.empty() ? L"Đang kiểm tra..." : vssStorageSummary_;
+}
+
+void SettingsView::RebuildFilter() {
+    filteredIndices_.clear();
+    filteredIndices_.reserve(restorePoints_.size());
+
+    const std::wstring qLower = ToLowerVi(searchQuery_);
+    for (size_t i = 0; i < restorePoints_.size(); ++i) {
+        if (qLower.empty() ||
+            lowerDescriptions_[i].find(qLower) != std::wstring::npos ||
+            lowerTimes_[i].find(qLower) != std::wstring::npos) {
+            filteredIndices_.push_back(i);
+        }
+    }
+
+    if (hasLastBounds_) {
+        const LayoutMetrics m = ComputeLayout(lastBounds_);
+        scroll_.SetMaxScroll(m.maxScroll);
+    }
+}
+
+void SettingsView::ToggleSettingAt(int index) {
+    if (index < 0 || index >= kSettingCount) {
+        return;
+    }
+    const bool nextVal = !GetSettingField(settings_, index);
+    SetSettingField(settings_, index, nextVal);
+    if (onSettingsChanged_) {
+        onSettingsChanged_(settings_);
+    }
+}
+
+void SettingsView::EnsureCachedResources(const UiResources& ui) const noexcept {
+    if (!ui.rt || !ui.factory) {
+        return;
+    }
+    if (cachedRt_ != ui.rt) {
+        SafeRelease(brCardBg_);
+        SafeRelease(brIceBtn_);
+        SafeRelease(brIceBtnHover_);
+        SafeRelease(brPrimaryCyan_);
+        SafeRelease(brPrimaryCyanHover_);
+        SafeRelease(brBottomFade_);
+        SafeRelease(brLogBottomFade_);
+        cachedRt_ = ui.rt;
+    }
+
+    if (!roundStrokeStyle_) {
+        const D2D1_STROKE_STYLE_PROPERTIES props = D2D1::StrokeStyleProperties(
+            D2D1_CAP_STYLE_ROUND,
+            D2D1_CAP_STYLE_ROUND,
+            D2D1_CAP_STYLE_ROUND,
+            D2D1_LINE_JOIN_ROUND);
+        ui.factory->CreateStrokeStyle(props, nullptr, 0, &roundStrokeStyle_);
+    }
+    if (!refreshGeo_) {
+        refreshGeo_ = BuildRefreshArrowGeometry(ui.factory);
+    }
+    if (!tagGeo_) {
+        tagGeo_ = BuildMiniTagGeometry(ui.factory);
+    }
+    for (int i = 0; i < kSettingCount; ++i) {
+        if (!settingIconGeos_[static_cast<size_t>(i)]) {
+            settingIconGeos_[static_cast<size_t>(i)] = BuildSettingIconGeometry(ui.factory, i);
+        }
+    }
+
+    if (!brCardBg_) {
+        brCardBg_ = CreateVerticalLinearBrush(ui.rt, Theme::TURBO_PRO_CARD_TOP, Theme::TURBO_PRO_CARD_BOT);
+    }
+    if (!brIceBtn_) {
+        brIceBtn_ = CreateVerticalLinearBrush(ui.rt, Theme::TURBO_PURGE_ICE_TOP, Theme::TURBO_PURGE_ICE_BOT);
+    }
+    if (!brIceBtnHover_) {
+        brIceBtnHover_ = CreateVerticalLinearBrush(ui.rt, Theme::TURBO_PURGE_ICE_HOVER_TOP, Theme::TURBO_PURGE_ICE_HOVER_BOT);
+    }
+    if (!brPrimaryCyan_) {
+        brPrimaryCyan_ = CreateHorizontalLinearBrush(ui.rt, Theme::ACCENT_PRIMARY, Theme::PRIMARY_BTN_END_CYAN);
+    }
+    if (!brPrimaryCyanHover_) {
+        brPrimaryCyanHover_ = CreateHorizontalLinearBrush(ui.rt, Theme::ACCENT_HOVER, Theme::PRIMARY_BTN_END_CYAN);
+    }
+    if (!brBottomFade_) {
+        brBottomFade_ = CreateVerticalLinearBrush(
+            ui.rt,
+            Theme::WithAlpha(Theme::BG_CARD, 0.0f),
+            Theme::WithAlpha(Theme::BG_CARD, 0.94f));
+    }
+    if (!brLogBottomFade_) {
+        brLogBottomFade_ = CreateVerticalLinearBrush(
+            ui.rt,
+            Theme::WithAlpha(Theme::LOG_BG, 0.0f),
+            Theme::WithAlpha(Theme::LOG_BG, 0.94f));
+    }
+
+    if (ui.dw) {
+        if (!fontTitle18Bold_) {
+            fontTitle18Bold_ = CreateFormat(ui.dw, DWRITE_FONT_WEIGHT_BOLD, 18.0f);
+        }
+        if (!fontModalTitle16Bold_) {
+            fontModalTitle16Bold_ = CreateFormat(ui.dw, DWRITE_FONT_WEIGHT_BOLD, 16.0f);
+        }
+        if (!fontCardHeader15Bold_) {
+            fontCardHeader15Bold_ = CreateFormat(ui.dw, DWRITE_FONT_WEIGHT_BOLD, 15.0f);
+        }
+        if (!fontSection135Semi_) {
+            fontSection135Semi_ = CreateFormat(ui.dw, DWRITE_FONT_WEIGHT_SEMI_BOLD, 13.5f);
+        }
+        if (!fontRow13Semi_) {
+            fontRow13Semi_ = CreateFormat(ui.dw, DWRITE_FONT_WEIGHT_SEMI_BOLD, 13.0f);
+        }
+        if (!fontCardTitle125Semi_) {
+            fontCardTitle125Semi_ = CreateFormat(ui.dw, DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.5f);
+        }
+        if (!fontBtn12Semi_) {
+            fontBtn12Semi_ = CreateFormat(ui.dw, DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.0f);
+        }
+        if (!fontTblHeader115Semi_) {
+            fontTblHeader115Semi_ = CreateFormat(ui.dw, DWRITE_FONT_WEIGHT_SEMI_BOLD, 11.5f);
+        }
+        if (!fontBadge11Bold_) {
+            fontBadge11Bold_ = CreateFormat(ui.dw, DWRITE_FONT_WEIGHT_BOLD, 11.0f);
+        }
+        if (!fontCardSub105_) {
+            fontCardSub105_ = CreateFormat(ui.dw, DWRITE_FONT_WEIGHT_REGULAR, 10.5f);
+        }
+        if (!fontLogMono115_) {
+            fontLogMono115_ = CreateFormat(ui.dw, DWRITE_FONT_WEIGHT_REGULAR, 11.5f, L"Consolas");
+        }
+    }
+}
+
+void SettingsView::ReleaseCachedResources() noexcept {
+    cachedRt_ = nullptr;
+    SafeRelease(roundStrokeStyle_);
+    SafeRelease(refreshGeo_);
+    SafeRelease(tagGeo_);
+    for (auto*& g : settingIconGeos_) {
+        SafeRelease(g);
+    }
+    SafeRelease(brCardBg_);
+    SafeRelease(brIceBtn_);
+    SafeRelease(brIceBtnHover_);
+    SafeRelease(brPrimaryCyan_);
+    SafeRelease(brPrimaryCyanHover_);
+    SafeRelease(brBottomFade_);
+    SafeRelease(brLogBottomFade_);
+    SafeRelease(fontTitle18Bold_);
+    SafeRelease(fontModalTitle16Bold_);
+    SafeRelease(fontCardHeader15Bold_);
+    SafeRelease(fontSection135Semi_);
+    SafeRelease(fontRow13Semi_);
+    SafeRelease(fontCardTitle125Semi_);
+    SafeRelease(fontBtn12Semi_);
+    SafeRelease(fontTblHeader115Semi_);
+    SafeRelease(fontBadge11Bold_);
+    SafeRelease(fontCardSub105_);
+    SafeRelease(fontLogMono115_);
+}
+
+SettingsView::LayoutMetrics SettingsView::ComputeLayout(const D2D1_RECT_F& bounds) const noexcept {
+    LayoutMetrics m{};
+
+    const float extraPadX = (bounds.left < kMarginX) ? (kMarginX - bounds.left) : 0.0f;
+    const float x0 = bounds.left + extraPadX;
+    const float x1 = (std::max)(x0 + 600.0f, bounds.right - extraPadX);
+    const float innerW = x1 - x0;
+    const float bodyTop = bounds.top;
+    const float bodyBottom = (std::max)(bodyTop + 340.0f, bounds.bottom - kViewportBottomMargin);
+
+    // 1. Unified Left Column Card (dynamic w = clamp(innerW * 0.39, 430, 476), y = bodyTop..bodyBottom)
+    const float leftColW = (std::clamp)(std::round(innerW * 0.39f), 430.0f, 476.0f);
+    const float lx0 = x0;
+    const float lx1 = (std::min)(x1 - 380.0f, lx0 + leftColW);
+    m.leftCard = D2D1::RectF(lx0, bodyTop, lx1, bodyBottom);
+
+    const float lPadX = 16.0f;
+    const float lix0 = m.leftCard.left + lPadX;
+    const float lix1 = m.leftCard.right - lPadX;
+    const float lInnerW = (std::max)(220.0f, lix1 - lix0);
+
+    // Top 4-Segment Obsidian Switcher inside Left Card (h = 38px)
+    m.segWrapRect = D2D1::RectF(m.leftCard.left + 14.0f, m.leftCard.top + 12.0f,
+                                m.leftCard.right - 14.0f, m.leftCard.top + 50.0f);
+    {
+        const float segPad = 3.0f;
+        const float segGap = 3.0f;
+        const float availW = (std::max)(160.0f, (m.segWrapRect.right - m.segWrapRect.left) - 2.0f * segPad - 3.0f * segGap);
+        const float w0 = std::round(availW * 0.225f);
+        const float w1 = std::round(availW * 0.365f);
+        const float w2 = std::round(availW * 0.185f);
+        const float w3 = availW - w0 - w1 - w2;
+        const float stTop = m.segWrapRect.top + segPad;
+        const float stBot = m.segWrapRect.bottom - segPad;
+        float cx = m.segWrapRect.left + segPad;
+        m.subTabRects[0] = D2D1::RectF(cx, stTop, cx + w0, stBot);
+        cx += w0 + segGap;
+        m.subTabRects[1] = D2D1::RectF(cx, stTop, cx + w1, stBot);
+        cx += w1 + segGap;
+        m.subTabRects[2] = D2D1::RectF(cx, stTop, cx + w2, stBot);
+        cx += w2 + segGap;
+        m.subTabRects[3] = D2D1::RectF(cx, stTop, cx + w3, stBot);
+    }
+    m.leftHeaderDividerY = m.segWrapRect.bottom + 8.0f;
+
+    // Sub-tab 0: Ứng dụng — 7 crisp BẬT/TẮT tech cards + bottom Obsidian keycap strip (ZERO scroll!)
+    {
+        const float stripH = 42.0f;
+        const float stripBot = m.leftCard.bottom - 12.0f;
+        const float stripTop = stripBot - stripH;
+        m.shortcutStripRect = D2D1::RectF(lix0, stripTop, lix1, stripBot);
+
+        const float areaTop = m.leftHeaderDividerY + 8.0f;
+        const float areaBot = stripTop - 8.0f;
+        const float availH = (std::max)(310.0f, areaBot - areaTop);
+        const float cardGap = (availH < 388.0f) ? 5.0f : kSettingCardGap;
+        const float totalGapH = cardGap * static_cast<float>(kSettingCount - 1);
+        const float cardH = (std::clamp)(
+            std::floor((availH - totalGapH) / static_cast<float>(kSettingCount)),
+            kSettingCardMinH,
+            kSettingCardMaxH);
+        const float totalStackH = cardH * static_cast<float>(kSettingCount) + totalGapH;
+        const float startY = areaTop + (std::max)(0.0f, (availH - totalStackH) * 0.5f);
+
+        for (int i = 0; i < kSettingCount; ++i) {
+            const float ct = startY + static_cast<float>(i) * (cardH + cardGap);
+            const float cb = ct + cardH;
+            m.settingCards[static_cast<size_t>(i)] = D2D1::RectF(lix0, ct, lix1, cb);
+            const float cy = (ct + cb) * 0.5f;
+            m.settingBadges[static_cast<size_t>(i)] = D2D1::RectF(
+                lix1 - 12.0f - kBadgeW,
+                cy - kBadgeH * 0.5f,
+                lix1 - 12.0f,
+                cy + kBadgeH * 0.5f);
+        }
+    }
+
+    // Sub-tab 1: Hồ sơ & Hệ thống (Tài khoản + Hồ sơ + Thông tin máy & VSS + Công cụ nhanh — ZERO scroll!)
+    {
+        const float areaTop = m.leftHeaderDividerY + 10.0f;
+        const float areaBot = m.leftCard.bottom - 12.0f;
+        const float availH = (std::max)(340.0f, areaBot - areaTop);
+        const bool compact = (availH < 500.0f);
+
+        const float accH = compact ? 82.0f : 88.0f;
+        const float secGap = compact ? 6.0f : 8.0f;
+        const float profH = compact ? 78.0f : 86.0f;
+        const float qBtnH = compact ? 30.0f : 32.0f;
+        const float allocH = compact ? 28.0f : 30.0f;
+        const float btnInCardH = compact ? 26.0f : 28.0f;
+        const float btnInCardPad = compact ? 8.0f : 9.0f;
+
+        // 1) Tài khoản & Phiên đăng nhập card
+        const float aTop = areaTop;
+        const float aBot = aTop + accH;
+        m.accountBoxRect = D2D1::RectF(lix0, aTop, lix1, aBot);
+        {
+            const float aBtnGap = 8.0f;
+            const float aInnerW = (std::max)(180.0f, (m.accountBoxRect.right - m.accountBoxRect.left) - 24.0f - aBtnGap);
+            const float wLegal = std::round(aInnerW * 0.58f);
+            const float aBtnBot = aBot - btnInCardPad;
+            const float aBtnTop = aBtnBot - btnInCardH;
+            m.btnOpenLegal = D2D1::RectF(
+                m.accountBoxRect.left + 12.0f, aBtnTop,
+                m.accountBoxRect.left + 12.0f + wLegal, aBtnBot);
+            m.btnSignOut = D2D1::RectF(
+                m.btnOpenLegal.right + aBtnGap, aBtnTop,
+                m.accountBoxRect.right - 12.0f, aBtnBot);
+        }
+
+        // 2) Quản lý Hồ sơ Cấu hình card
+        const float pTop = aBot + secGap;
+        const float pBot = pTop + profH;
+        m.profileBoxRect = D2D1::RectF(lix0, pTop, lix1, pBot);
+        {
+            const float pBtnGap = 8.0f;
+            const float pBtnW = ((m.profileBoxRect.right - m.profileBoxRect.left) - 24.0f - pBtnGap) * 0.5f;
+            const float pBtnBot = pBot - btnInCardPad;
+            const float pBtnTop = pBtnBot - btnInCardH;
+            m.btnExportProfile = D2D1::RectF(m.profileBoxRect.left + 12.0f, pBtnTop,
+                                             m.profileBoxRect.left + 12.0f + pBtnW, pBtnBot);
+            m.btnImportProfile = D2D1::RectF(m.btnExportProfile.right + pBtnGap, pBtnTop,
+                                             m.profileBoxRect.right - 12.0f, pBtnBot);
+        }
+
+        // 3) Bottom 3 quick action buttons
+        const float qBtnBot = areaBot;
+        const float qBtnTop = qBtnBot - qBtnH;
+        const float qGap = 8.0f;
+        const float qAvailW = (std::max)(220.0f, lInnerW - 2.0f * qGap);
+        const float wClean = std::round(qAvailW * 0.340f);
+        const float wConfig = std::round(qAvailW * 0.285f);
+        const float wReset = qAvailW - wClean - wConfig;
+
+        m.btnQuickClean = D2D1::RectF(lix0, qBtnTop, lix0 + wClean, qBtnBot);
+        m.btnOpenConfig = D2D1::RectF(m.btnQuickClean.right + qGap, qBtnTop,
+                                      m.btnQuickClean.right + qGap + wConfig, qBtnBot);
+        m.btnRestoreDefaults = D2D1::RectF(m.btnOpenConfig.right + qGap, qBtnTop,
+                                           m.btnOpenConfig.right + qGap + wReset, qBtnBot);
+        m.toolsDividerY = qBtnTop - (compact ? 8.0f : 10.0f);
+
+        // 4) Allocate 10% VSS compact button above bottom divider
+        const float allocBot = m.toolsDividerY - (compact ? 7.0f : 9.0f);
+        const float allocTop = allocBot - allocH;
+        m.btnAllocateVss10 = D2D1::RectF(lix0, allocTop, lix1, allocBot);
+
+        // 5) Telemetry heading + 6 rows
+        m.infoHeadingY = pBot + (compact ? 7.0f : 10.0f);
+        const float rowsTop = m.infoHeadingY + (compact ? 21.0f : 23.0f);
+        const float rowsBot = allocTop - (compact ? 5.0f : 7.0f);
+        const float availRowsH = (std::max)(108.0f, rowsBot - rowsTop);
+        const float rowStep = (std::clamp)(availRowsH / static_cast<float>(kTelemetryCount), 18.0f, 26.0f);
+        const float totalRowsH = rowStep * static_cast<float>(kTelemetryCount);
+        const float rowStartY = rowsTop + (std::max)(0.0f, (availRowsH - totalRowsH) * 0.5f);
+        for (int i = 0; i < kTelemetryCount; ++i) {
+            const float rt = rowStartY + static_cast<float>(i) * rowStep;
+            m.infoRows[static_cast<size_t>(i)] = D2D1::RectF(lix0, rt, lix1, rt + rowStep);
+        }
+    }
+
+    // Sub-tab 2: Nhật ký & Chẩn đoán
+    {
+        m.logHeaderRect = D2D1::RectF(lix0, m.leftHeaderDividerY + 10.0f, lix1, m.leftHeaderDividerY + 34.0f);
+
+        const float lbH = 34.0f;
+        const float lbBot = m.leftCard.bottom - 14.0f;
+        const float lbTop = lbBot - lbH;
+        const float lbGap = 8.0f;
+        const float lbAvailW = (std::max)(220.0f, lInnerW - 2.0f * lbGap);
+        const float wRef = std::round(lbAvailW * 0.285f);
+        const float wOpen = std::round(lbAvailW * 0.330f);
+        const float wClr = lbAvailW - wRef - wOpen;
+
+        m.btnRefreshLogs = D2D1::RectF(lix0, lbTop, lix0 + wRef, lbBot);
+        m.btnOpenLogsFolder = D2D1::RectF(m.btnRefreshLogs.right + lbGap, lbTop,
+                                          m.btnRefreshLogs.right + lbGap + wOpen, lbBot);
+        m.btnClearLogsAndCache = D2D1::RectF(m.btnOpenLogsFolder.right + lbGap, lbTop,
+                                             m.btnOpenLogsFolder.right + lbGap + wClr, lbBot);
+
+        m.logBoxFrame = D2D1::RectF(lix0, m.logHeaderRect.bottom + 8.0f, lix1, lbTop - 12.0f);
+        m.logViewport = D2D1::RectF(m.logBoxFrame.left + 8.0f, m.logBoxFrame.top + 8.0f,
+                                    m.logBoxFrame.right - kScrollbarLaneW - 2.0f, m.logBoxFrame.bottom - 8.0f);
+
+        const float vpH = (std::max)(1.0f, m.logViewport.bottom - m.logViewport.top);
+        m.logContentHeight = static_cast<float>(logLines_.size()) * kLogLineH;
+        m.logMaxScroll = (std::max)(0.0f, m.logContentHeight - vpH);
+
+        m.logScrollTrack = D2D1::RectF(
+            m.logBoxFrame.right - kScrollbarLaneW,
+            m.logBoxFrame.top + 6.0f,
+            m.logBoxFrame.right - 3.0f,
+            m.logBoxFrame.bottom - 6.0f);
+        if (m.logMaxScroll > 0.5f) {
+            const float trackH = (std::max)(16.0f, m.logScrollTrack.bottom - m.logScrollTrack.top);
+            const float visRatio = (std::clamp)(vpH / (std::max)(vpH, m.logContentHeight), 0.14f, 1.0f);
+            const float thumbH = (std::max)(26.0f, trackH * visRatio);
+            const float ratio = (std::clamp)(logScroll_.CurrentY() / m.logMaxScroll, 0.0f, 1.0f);
+            const float thumbTop = m.logScrollTrack.top + (trackH - thumbH) * ratio;
+            m.logScrollThumb = D2D1::RectF(m.logScrollTrack.left, thumbTop, m.logScrollTrack.right, thumbTop + thumbH);
+        }
+    }
+
+    // Sub-tab 3: Cập nhật ứng dụng (Auto-Update Wave 48 — ZERO scroll, >= 100px Dock clearance)
+    {
+        const float uTop = m.leftHeaderDividerY + 12.0f;
+        const float uBotLimit = m.leftCard.bottom - 14.0f;
+        const float uAvailH = (std::max)(320.0f, uBotLimit - uTop);
+        const bool compact = (uAvailH < 460.0f);
+
+        const float heroH = updateUnconfigured_
+            ? (compact ? 140.0f : 152.0f)
+            : (compact ? 124.0f : 134.0f);
+        const float gap1 = compact ? 8.0f : 10.0f;
+        const float toggleH = compact ? 52.0f : 58.0f;
+        const float btnH = compact ? 34.0f : 36.0f;
+
+        m.updateHeroCard = D2D1::RectF(lix0, uTop, lix1, uTop + heroH);
+
+        const float togTop = m.updateHeroCard.bottom + gap1;
+        const float togBot = togTop + toggleH;
+        m.updateAutoToggleCard = D2D1::RectF(lix0, togTop, lix1, togBot);
+        const float togCy = (togTop + togBot) * 0.5f;
+        m.updateAutoToggleBadge = D2D1::RectF(
+            lix1 - 12.0f - kBadgeW,
+            togCy - kBadgeH * 0.5f,
+            lix1 - 12.0f,
+            togCy + kBadgeH * 0.5f);
+
+        const float actTop = togBot + gap1;
+        const float actBot = actTop + btnH;
+        const float actGap = 8.0f;
+        const float actAvailW = (std::max)(220.0f, lInnerW - actGap);
+        const float wCheck = std::round(actAvailW * 0.54f);
+        m.btnCheckUpdatesNow = D2D1::RectF(lix0, actTop, lix0 + wCheck, actBot);
+        m.btnOpenUpdateConfig = D2D1::RectF(m.btnCheckUpdatesNow.right + actGap, actTop, lix1, actBot);
+
+        const float infoTop = actBot + (compact ? 10.0f : 12.0f);
+        const float infoMaxH = (std::max)(96.0f, uBotLimit - infoTop);
+        const float infoH = (std::min)(compact ? 116.0f : 132.0f, infoMaxH);
+        m.updateInfoCard = D2D1::RectF(lix0, infoTop, lix1, infoTop + infoH);
+    }
+
+    // 2. Right Column (Tạo khôi phục — fills remaining width cleanly, flush top & bottom with Left Card)
+    const float rx0 = lx1 + kColGap;
+    const float rx1 = (std::max)(rx0 + 380.0f, x1);
+    m.vssCard = D2D1::RectF(rx0, bodyTop, rx1, bodyBottom);
+
+    const float padX = 18.0f;
+    const float vx0 = m.vssCard.left + padX;
+    const float vx1 = m.vssCard.right - padX;
+
+    m.vssTitleRect = D2D1::RectF(vx0, m.vssCard.top + 14.0f, vx1, m.vssCard.top + 38.0f);
+    m.vssSubtitleRect = D2D1::RectF(vx0, m.vssCard.top + 40.0f, vx1, m.vssCard.top + 58.0f);
+
+    // Toolbar (h = 36px, gap = 6px — zero text clipping at 120% DPI)
+    const float toolTop = m.vssCard.top + 68.0f;
+    const float toolBot = toolTop + 36.0f;
+    const float toolGap = 6.0f;
+    const float refreshW = 34.0f;
+    const float repairW = 84.0f;
+    const float createW = 128.0f;
+    const float deleteW = 118.0f;
+
+    m.btnRefreshList = D2D1::RectF(vx1 - refreshW, toolTop, vx1, toolBot);
+    m.btnRepairVss = D2D1::RectF(m.btnRefreshList.left - toolGap - repairW, toolTop,
+                                 m.btnRefreshList.left - toolGap, toolBot);
+    m.btnCreatePoint = D2D1::RectF(m.btnRepairVss.left - toolGap - createW, toolTop,
+                                   m.btnRepairVss.left - toolGap, toolBot);
+    m.btnDeleteSelected = D2D1::RectF(m.btnCreatePoint.left - toolGap - deleteW, toolTop,
+                                      m.btnCreatePoint.left - toolGap, toolBot);
+    m.searchBox = D2D1::RectF(vx0, toolTop,
+                              (std::max)(vx0 + 120.0f, m.btnDeleteSelected.left - toolGap), toolBot);
+    m.searchClearBtn = D2D1::RectF(m.searchBox.right - 26.0f, toolTop + 6.0f, m.searchBox.right - 4.0f, toolBot - 6.0f);
+
+    // VSS Table Frame
+    m.tableFrame = D2D1::RectF(vx0, toolBot + 14.0f, vx1, m.vssCard.bottom - 16.0f);
+    m.tableHeader = D2D1::RectF(m.tableFrame.left, m.tableFrame.top, m.tableFrame.right,
+                                m.tableFrame.top + kTableHeaderH);
+    m.tableBodyViewport = D2D1::RectF(m.tableFrame.left + 1.0f, m.tableHeader.bottom,
+                                      m.tableFrame.right - 1.0f, m.tableFrame.bottom - 1.0f);
+
+    const float colBaseX = m.tableFrame.left;
+    const float usableW = (std::max)(340.0f, (m.tableFrame.right - m.tableFrame.left) - kScrollbarLaneW);
+    const float checkW = 36.0f;
+    const float actionW = 94.0f;
+    const float typeW = 132.0f;
+    const float timeW = 116.0f;
+    const float nameW = (std::max)(120.0f, usableW - checkW - actionW - typeW - timeW);
+
+    m.colCheckX = colBaseX;
+    m.colNameX = m.colCheckX + checkW;
+    m.colNameW = nameW;
+    m.colTimeX = m.colNameX + m.colNameW;
+    m.colTimeW = timeW;
+    m.colTypeX = m.colTimeX + m.colTimeW;
+    m.colTypeW = typeW;
+    m.colActionX = m.colTypeX + m.colTypeW;
+    m.colActionW = actionW;
+
+    const float hdrCy = (m.tableHeader.top + m.tableHeader.bottom) * 0.5f;
+    const float chkCx = m.colCheckX + checkW * 0.5f;
+    m.selectAllCheck = D2D1::RectF(
+        chkCx - kCheckboxSize * 0.5f,
+        hdrCy - kCheckboxSize * 0.5f,
+        chkCx + kCheckboxSize * 0.5f,
+        hdrCy + kCheckboxSize * 0.5f);
+
+    const float vpH = (std::max)(1.0f, m.tableBodyViewport.bottom - m.tableBodyViewport.top);
+    m.contentHeight = static_cast<float>(filteredIndices_.size()) * kTableRowH;
+    m.maxScroll = (std::max)(0.0f, m.contentHeight - vpH);
+
+    m.scrollTrackRect = D2D1::RectF(
+        m.tableFrame.right - kScrollbarLaneW,
+        m.tableBodyViewport.top + 6.0f,
+        m.tableFrame.right - 3.0f,
+        m.tableBodyViewport.bottom - 6.0f);
+
+    if (m.maxScroll > 0.5f) {
+        const float trackH = (std::max)(16.0f, m.scrollTrackRect.bottom - m.scrollTrackRect.top);
+        const float visibleRatio = (std::clamp)(vpH / (std::max)(vpH, m.contentHeight), 0.14f, 1.0f);
+        const float thumbH = (std::max)(28.0f, trackH * visibleRatio);
+        const float ratio = (std::clamp)(scroll_.CurrentY() / m.maxScroll, 0.0f, 1.0f);
+        const float thumbTop = m.scrollTrackRect.top + (trackH - thumbH) * ratio;
+        m.scrollThumbRect = D2D1::RectF(
+            m.scrollTrackRect.left,
+            thumbTop,
+            m.scrollTrackRect.right,
+            thumbTop + thumbH);
+    }
+
+    // 3. Centered Modal geometry (centered dynamically in bounds & clamped safely for smaller screens)
+    const float mcx = (bounds.left + bounds.right) * 0.5f;
+    const float mcy = (bodyTop + bodyBottom) * 0.5f;
+    float modalW = 446.0f;
+    float modalH = 216.0f;
+    float confirmBtnW = 148.0f;
+    float cancelBtnW = 94.0f;
+
+    if (activeModal_ == ActiveModal::CreateRestore) {
+        modalW = 472.0f;
+        modalH = 246.0f;
+        confirmBtnW = 166.0f;
+        cancelBtnW = 88.0f;
+    } else if (activeModal_ == ActiveModal::ConfirmRestore) {
+        modalW = 472.0f;
+        modalH = 266.0f;
+        confirmBtnW = 196.0f;
+        cancelBtnW = 88.0f;
+    } else if (activeModal_ == ActiveModal::VssOrphanInfo) {
+        modalW = 486.0f;
+        modalH = 276.0f;
+        confirmBtnW = 166.0f;
+        cancelBtnW = 88.0f;
+    }
+
+    modalW = (std::min)(modalW, (std::max)(320.0f, innerW - 40.0f));
+    modalH = (std::min)(modalH, (std::max)(190.0f, (bodyBottom - bodyTop) - 24.0f));
+
+    m.modalRect = D2D1::RectF(mcx - modalW * 0.5f, mcy - modalH * 0.5f,
+                              mcx + modalW * 0.5f, mcy + modalH * 0.5f);
+    m.modalInputRect = D2D1::RectF(m.modalRect.left + 22.0f, m.modalRect.top + 96.0f,
+                                   m.modalRect.right - 22.0f, m.modalRect.top + 136.0f);
+
+    const float mBtnH = 36.0f;
+    const float mBtnBot = m.modalRect.bottom - 20.0f;
+    const float mBtnTop = mBtnBot - mBtnH;
+    m.modalConfirmRect = D2D1::RectF(m.modalRect.right - 22.0f - confirmBtnW, mBtnTop,
+                                     m.modalRect.right - 22.0f, mBtnBot);
+    m.modalCancelRect = D2D1::RectF(m.modalConfirmRect.left - 10.0f - cancelBtnW, mBtnTop,
+                                    m.modalConfirmRect.left - 10.0f, mBtnBot);
+
+    return m;
+}
+
+D2D1_RECT_F SettingsView::ComputeTableRowRect(const LayoutMetrics& m, size_t visiblePos) const noexcept {
+    const float top = m.tableBodyViewport.top + static_cast<float>(visiblePos) * kTableRowH - scroll_.CurrentY();
+    return D2D1::RectF(m.tableBodyViewport.left, top, m.tableBodyViewport.right, top + kTableRowH);
+}
+
+D2D1_RECT_F SettingsView::ComputeRowCheckboxRect(const LayoutMetrics& m, const D2D1_RECT_F& rowRect) const noexcept {
+    const float cx = (m.selectAllCheck.left + m.selectAllCheck.right) * 0.5f;
+    const float cy = (rowRect.top + rowRect.bottom) * 0.5f;
+    return D2D1::RectF(cx - kCheckboxSize * 0.5f, cy - kCheckboxSize * 0.5f,
+                       cx + kCheckboxSize * 0.5f, cy + kCheckboxSize * 0.5f);
+}
+
+D2D1_RECT_F SettingsView::ComputeRowRestoreBtnRect(const LayoutMetrics& m, const D2D1_RECT_F& rowRect) const noexcept {
+    constexpr float kBtnW = 82.0f;
+    constexpr float kBtnH = 28.0f;
+    const float cx = m.colActionX + m.colActionW * 0.5f;
+    const float cy = (rowRect.top + rowRect.bottom) * 0.5f;
+    return D2D1::RectF(cx - kBtnW * 0.5f, cy - kBtnH * 0.5f, cx + kBtnW * 0.5f, cy + kBtnH * 0.5f);
+}
+
+SettingsView::HitResult SettingsView::HitTest(float x, float y, const LayoutMetrics& m) const noexcept {
+    if (activeModal_ != ActiveModal::None) {
+        if (activeModal_ == ActiveModal::CreateRestore && draw::PointInRect(x, y, m.modalInputRect)) {
+            return {HitKind::ModalInput, 0};
+        }
+        if (draw::PointInRect(x, y, m.modalConfirmRect)) {
+            const bool canSubmit = (activeModal_ != ActiveModal::CreateRestore) ||
+                                   (!creatingPoint_ && !TrimSpaces(createNameInput_).empty());
+            if (canSubmit) {
+                return {HitKind::ModalConfirm, 0};
+            }
+            return {};
+        }
+        if (draw::PointInRect(x, y, m.modalCancelRect)) {
+            return {HitKind::ModalCancel, 0};
+        }
+        if (!draw::PointInRect(x, y, m.modalRect)) {
+            return {HitKind::ModalBackdrop, 0};
+        }
+        return {};
+    }
+
+    // Left Sub-Tabs
+    for (int i = 0; i < kLeftSubTabCount; ++i) {
+        if (draw::PointInRect(x, y, m.subTabRects[static_cast<size_t>(i)])) {
+            return {HitKind::LeftSubTab, i};
+        }
+    }
+
+    // Active Left Sub-Tab controls
+    if (leftSubTab_ == 0) {
+        for (int i = 0; i < kSettingCount; ++i) {
+            if (draw::PointInRect(x, y, m.settingCards[static_cast<size_t>(i)])) {
+                return {HitKind::SettingRow, i};
+            }
+        }
+    } else if (leftSubTab_ == 1) {
+        if (draw::PointInRect(x, y, m.btnOpenLegal)) {
+            return {HitKind::BtnOpenLegal, 0};
+        }
+        if (draw::PointInRect(x, y, m.btnSignOut)) {
+            return {HitKind::BtnSignOut, 0};
+        }
+        if (!profileBusy_ && draw::PointInRect(x, y, m.btnExportProfile)) {
+            return {HitKind::BtnExportProfile, 0};
+        }
+        if (!profileBusy_ && draw::PointInRect(x, y, m.btnImportProfile)) {
+            return {HitKind::BtnImportProfile, 0};
+        }
+        if (!repairingVss_ && !creatingPoint_ && !deletingPoints_ && draw::PointInRect(x, y, m.btnAllocateVss10)) {
+            return {HitKind::BtnAllocateVss10, 0};
+        }
+        if (!cleaningTemp_ && draw::PointInRect(x, y, m.btnQuickClean)) {
+            return {HitKind::BtnQuickClean, 0};
+        }
+        if (draw::PointInRect(x, y, m.btnOpenConfig)) {
+            return {HitKind::BtnOpenConfig, 0};
+        }
+        if (draw::PointInRect(x, y, m.btnRestoreDefaults)) {
+            return {HitKind::BtnRestoreDefaults, 0};
+        }
+    } else if (leftSubTab_ == 2) {
+        if (m.logMaxScroll > 0.5f) {
+            const D2D1_RECT_F thumbHit = D2D1::RectF(
+                m.logScrollThumb.left - 4.0f, m.logScrollThumb.top,
+                m.logScrollThumb.right + 3.0f, m.logScrollThumb.bottom);
+            if (draw::PointInRect(x, y, thumbHit)) {
+                return {HitKind::LogScrollbarThumb, 0};
+            }
+            const D2D1_RECT_F trackHit = D2D1::RectF(
+                m.logScrollTrack.left - 4.0f, m.logScrollTrack.top,
+                m.logScrollTrack.right + 3.0f, m.logScrollTrack.bottom);
+            if (draw::PointInRect(x, y, trackHit)) {
+                return {HitKind::LogScrollbarTrack, 0};
+            }
+        }
+        if (draw::PointInRect(x, y, m.btnRefreshLogs)) {
+            return {HitKind::BtnRefreshLogs, 0};
+        }
+        if (draw::PointInRect(x, y, m.btnOpenLogsFolder)) {
+            return {HitKind::BtnOpenLogsFolder, 0};
+        }
+        if (draw::PointInRect(x, y, m.btnClearLogsAndCache)) {
+            return {HitKind::BtnClearLogsAndCache, 0};
+        }
+    } else if (leftSubTab_ == 3) {
+        if (draw::PointInRect(x, y, m.updateAutoToggleCard)) {
+            return {HitKind::UpdateAutoToggle, 0};
+        }
+        if (!updateChecking_ && draw::PointInRect(x, y, m.btnCheckUpdatesNow)) {
+            return {HitKind::BtnCheckUpdatesNow, 0};
+        }
+        if (draw::PointInRect(x, y, m.btnOpenUpdateConfig)) {
+            return {HitKind::BtnOpenUpdateConfig, 0};
+        }
+    }
+
+    // Right Column Toolbar
+    if (!searchQuery_.empty() && draw::PointInRect(x, y, m.searchClearBtn)) {
+        return {HitKind::SearchClear, 0};
+    }
+    if (draw::PointInRect(x, y, m.searchBox)) {
+        return {HitKind::SearchBox, 0};
+    }
+    const bool vssBusy = creatingPoint_ || deletingPoints_ || repairingVss_;
+    if (!vssBusy && !selectedSeqs_.empty() && draw::PointInRect(x, y, m.btnDeleteSelected)) {
+        return {HitKind::BtnDeleteSelected, 0};
+    }
+    if (!vssBusy && draw::PointInRect(x, y, m.btnCreatePoint)) {
+        return {HitKind::BtnCreatePoint, 0};
+    }
+    if (!vssBusy && draw::PointInRect(x, y, m.btnRepairVss)) {
+        return {HitKind::BtnRepairVss, 0};
+    }
+    if (!loadingList_ && !vssBusy && draw::PointInRect(x, y, m.btnRefreshList)) {
+        return {HitKind::BtnRefreshList, 0};
+    }
+
+    // Table Header Select-All Checkbox
+    if (!filteredIndices_.empty()) {
+        const D2D1_RECT_F selectAllHit = D2D1::RectF(
+            m.selectAllCheck.left - 6.0f,
+            m.selectAllCheck.top - 6.0f,
+            m.selectAllCheck.right + 6.0f,
+            m.selectAllCheck.bottom + 6.0f);
+        if (draw::PointInRect(x, y, selectAllHit)) {
+            return {HitKind::SelectAllCheckbox, 0};
+        }
+    }
+
+    // Table Scrollbar
+    if (m.maxScroll > 0.5f) {
+        const D2D1_RECT_F thumbHit = D2D1::RectF(
+            m.scrollThumbRect.left - 4.0f,
+            m.scrollThumbRect.top,
+            m.scrollThumbRect.right + 3.0f,
+            m.scrollThumbRect.bottom);
+        if (draw::PointInRect(x, y, thumbHit)) {
+            return {HitKind::ScrollbarThumb, 0};
+        }
+        const D2D1_RECT_F trackHit = D2D1::RectF(
+            m.scrollTrackRect.left - 4.0f,
+            m.scrollTrackRect.top,
+            m.scrollTrackRect.right + 3.0f,
+            m.scrollTrackRect.bottom);
+        if (draw::PointInRect(x, y, trackHit)) {
+            return {HitKind::ScrollbarTrack, 0};
+        }
+    }
+
+    // Table Body Rows
+    if (draw::PointInRect(x, y, m.tableBodyViewport) && !filteredIndices_.empty()) {
+        for (size_t pos = 0; pos < filteredIndices_.size(); ++pos) {
+            const D2D1_RECT_F rowR = ComputeTableRowRect(m, pos);
+            if (rowR.bottom < m.tableBodyViewport.top || rowR.top > m.tableBodyViewport.bottom) {
+                continue;
+            }
+            if (!draw::PointInRect(x, y, rowR)) {
+                continue;
+            }
+            const D2D1_RECT_F restoreBtn = ComputeRowRestoreBtnRect(m, rowR);
+            if (!vssBusy && draw::PointInRect(x, y, restoreBtn)) {
+                return {HitKind::RowRestoreBtn, static_cast<int>(pos)};
+            }
+            const D2D1_RECT_F chkR = ComputeRowCheckboxRect(m, rowR);
+            const D2D1_RECT_F chkHit = D2D1::RectF(
+                chkR.left - 6.0f, chkR.top - 6.0f, chkR.right + 6.0f, chkR.bottom + 6.0f);
+            if (draw::PointInRect(x, y, chkHit)) {
+                return {HitKind::RowCheckbox, static_cast<int>(pos)};
+            }
+            return {HitKind::RowBody, static_cast<int>(pos)};
+        }
+    }
+
+    return {};
+}
+
+void SettingsView::Render(const UiResources& ui, const D2D1_RECT_F& bounds) {
+    if (!ui.rt || !ui.brush) {
+        return;
+    }
+
+    lastBounds_ = bounds;
+    hasLastBounds_ = true;
+
+    EnsureCachedResources(ui);
+    icons::EnsureResources(ui.factory);
+
+    const LayoutMetrics m = ComputeLayout(bounds);
+    scroll_.SetMaxScroll(m.maxScroll);
+    logScroll_.SetMaxScroll(m.logMaxScroll);
+
+    ui.rt->PushAxisAlignedClip(bounds, D2D1_ANTIALIAS_MODE_ALIASED);
+
+    RenderLeftColumnCard(ui, m);
+    RenderRestorePointsCard(ui, m);
+
+    if (activeModal_ != ActiveModal::None) {
+        RenderActiveModal(ui, bounds, m);
+    }
+
+    ui.rt->PopAxisAlignedClip();
+}
+
+void SettingsView::RenderElevatedCard(const UiResources& ui,
+                                      const D2D1_RECT_F& rect,
+                                      float radius) const noexcept {
+    // 2-layer ultra-soft elevation shadow (ZERO PushLayer!)
+    draw::FillRoundRect(
+        ui,
+        D2D1::RectF(rect.left - 1.0f, rect.top + 4.0f, rect.right + 1.0f, rect.bottom + 7.0f),
+        radius + 2.0f,
+        Theme::TURBO_ELEV_SHADOW_2);
+    draw::FillRoundRect(
+        ui,
+        D2D1::RectF(rect.left, rect.top + 2.0f, rect.right, rect.bottom + 4.0f),
+        radius + 1.0f,
+        Theme::TURBO_ELEV_SHADOW_1);
+
+    FillRoundRectCachedVert(ui, brCardBg_, rect, radius, Theme::TURBO_PRO_CARD_TOP);
+    draw::DrawRoundRect(ui, rect, radius, Theme::BORDER_DEFAULT, 1.0f);
+    draw::DrawLine(
+        ui,
+        rect.left + radius,
+        rect.top + 1.0f,
+        rect.right - radius,
+        rect.top + 1.0f,
+        Theme::TURBO_CARD_TOP_HIGHLIGHT,
+        1.0f);
+}
+
+void SettingsView::RenderLeftColumnCard(const UiResources& ui, const LayoutMetrics& m) const {
+    RenderElevatedCard(ui, m.leftCard, kCardRadius);
+
+    // 3-Segment Obsidian Control at top (SET32_SEG_WRAP_BG + SET32_SEG_ACTIVE_BG)
+    draw::FillRoundRect(ui, m.segWrapRect, 11.0f, Theme::SET32_SEG_WRAP_BG);
+    draw::DrawRoundRect(ui, m.segWrapRect, 11.0f, Theme::BORDER_DEFAULT, 1.0f);
+
+    IDWriteTextFormat* tabFmt = fontBtn12Semi_ ? fontBtn12Semi_ : ui.fontSmall;
+    for (int i = 0; i < kLeftSubTabCount; ++i) {
+        const size_t idx = static_cast<size_t>(i);
+        const D2D1_RECT_F& r = m.subTabRects[idx];
+        const bool active = (leftSubTab_ == i);
+        const bool hov = (activeModal_ == ActiveModal::None && hover_.kind == HitKind::LeftSubTab && hover_.index == i);
+
+        if (active) {
+            draw::FillRoundRect(ui, r, 8.5f, Theme::SET32_SEG_ACTIVE_BG);
+        } else if (hov) {
+            draw::FillRoundRect(ui, r, 8.5f, Theme::BG_SURFACE_HOVER);
+        }
+
+        const D2D1_COLOR_F txtCol = active
+            ? Theme::SET32_SEG_ACTIVE_TEXT
+            : (hov ? Theme::TEXT_PRIMARY : Theme::TEXT_SECONDARY);
+        DrawTextSingleLineTrimmed(
+            ui,
+            kLeftSubTabLabels[idx],
+            tabFmt,
+            r,
+            txtCol,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+        if (i == 3 && updateAvailable_) {
+            draw::FillCircle(ui, r.right - 8.0f, r.top + 8.0f, 3.2f, Theme::VSS36_OK_DOT);
+        }
+    }
+
+    draw::DrawLine(
+        ui,
+        m.leftCard.left + 1.0f,
+        m.leftHeaderDividerY,
+        m.leftCard.right - 1.0f,
+        m.leftHeaderDividerY,
+        Theme::ROW_DIVIDER,
+        1.0f);
+
+    if (leftSubTab_ == 0) {
+        RenderLeftSubTabApp(ui, m);
+    } else if (leftSubTab_ == 1) {
+        RenderLeftSubTabProfileSystem(ui, m);
+    } else if (leftSubTab_ == 2) {
+        RenderLeftSubTabLogs(ui, m);
+    } else {
+        RenderLeftSubTabUpdates(ui, m);
+    }
+}
+
+void SettingsView::RenderLeftSubTabApp(const UiResources& ui, const LayoutMetrics& m) const {
+    IDWriteTextFormat* titleFmt = fontCardTitle125Semi_ ? fontCardTitle125Semi_ : ui.fontBody;
+    IDWriteTextFormat* subFmt = fontCardSub105_ ? fontCardSub105_ : ui.fontBadge;
+    IDWriteTextFormat* badgeFmt = fontBadge11Bold_ ? fontBadge11Bold_ : ui.fontBadge;
+
+    for (int i = 0; i < kSettingCount; ++i) {
+        const size_t idx = static_cast<size_t>(i);
+        const D2D1_RECT_F& cardR = m.settingCards[idx];
+        const D2D1_RECT_F& badgeR = m.settingBadges[idx];
+        const bool isOn = GetSettingField(settings_, i);
+        const bool hovered = (activeModal_ == ActiveModal::None &&
+                              hover_.kind == HitKind::SettingRow && hover_.index == i);
+
+        // Distinct individual tech card (r = 11px) — ZERO pill toggle sliders!
+        const D2D1_COLOR_F cardBg = isOn ? Theme::SET32_CARD_ON_BG : Theme::SET32_CARD_OFF_BG;
+        const D2D1_COLOR_F cardBd = hovered
+            ? Theme::BORDER_ACTIVE
+            : (isOn ? Theme::SET32_CARD_ON_BORDER : Theme::BORDER_DEFAULT);
+        draw::FillRoundRect(ui, cardR, 11.0f, cardBg);
+        draw::DrawRoundRect(ui, cardR, 11.0f, cardBd, 1.0f);
+
+        // Left 3.0px vertical active indicator bar (#2563EB) when ON
+        if (isOn) {
+            const float barPadY = (std::min)(9.0f, (cardR.bottom - cardR.top) * 0.18f);
+            draw::FillRoundRect(
+                ui,
+                D2D1::RectF(cardR.left + 2.0f, cardR.top + barPadY,
+                            cardR.left + 5.0f, cardR.bottom - barPadY),
+                1.5f,
+                Theme::VERTICAL_BAR_ACTIVE);
+        }
+
+        // Left 30x30px rounded icon box (r = 8px) with distinct cached thin vector icon
+        const float cy = (cardR.top + cardR.bottom) * 0.5f;
+        const D2D1_RECT_F icoBox = D2D1::RectF(
+            cardR.left + 12.0f,
+            cy - 15.0f,
+            cardR.left + 42.0f,
+            cy + 15.0f);
+        draw::FillRoundRect(ui, icoBox, 8.0f, isOn ? Theme::ICON_BOX_BG : Theme::BG_SURFACE_SUBTLE);
+        draw::DrawRoundRect(ui, icoBox, 8.0f, isOn ? Theme::ICON_BOX_BORDER : Theme::BORDER_DEFAULT, 1.0f);
+
+        DrawTranslatedSettingIcon(
+            ui,
+            settingIconGeos_[idx],
+            (icoBox.left + icoBox.right) * 0.5f,
+            (icoBox.top + icoBox.bottom) * 0.5f,
+            isOn ? Theme::VERTICAL_BAR_ACTIVE : Theme::TEXT_SECONDARY,
+            roundStrokeStyle_);
+
+        // Title (12.5px SemiBold) + 1-line Subtitle (10.5px Regular, ellipsis-trimmed)
+        const float textLeft = icoBox.right + 10.0f;
+        const float textRight = badgeR.left - 10.0f;
+        const float cardH = cardR.bottom - cardR.top;
+        const float titleH = 18.0f;
+        const float subH = 15.0f;
+        const float gapY = (cardH >= 50.0f) ? 2.0f : 1.0f;
+        const float blockTop = cy - (titleH + gapY + subH) * 0.5f;
+
+        DrawTextSingleLineTrimmed(
+            ui,
+            kSettingItems[idx].title,
+            titleFmt,
+            D2D1::RectF(textLeft, blockTop, textRight, blockTop + titleH),
+            Theme::TEXT_PRIMARY);
+        DrawTextSingleLineTrimmed(
+            ui,
+            kSettingItems[idx].subtitle,
+            subFmt,
+            D2D1::RectF(textLeft, blockTop + titleH + gapY, textRight, blockTop + titleH + gapY + subH),
+            Theme::TEXT_SECONDARY);
+
+        // Right Square-Cut Status Badge (54x26px, r = 7px): BẬT (#2563EB) / TẮT (#EBF1F8)
+        if (isOn) {
+            draw::FillRoundRect(ui, badgeR, kBadgeRadius, Theme::SET32_BADGE_ON_BG);
+            DrawTextSingleLineTrimmed(
+                ui,
+                L"BẬT",
+                badgeFmt,
+                badgeR,
+                Theme::SET32_BADGE_ON_TEXT,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        } else {
+            draw::FillRoundRect(ui, badgeR, kBadgeRadius, Theme::SET32_BADGE_OFF_BG);
+            draw::DrawRoundRect(ui, badgeR, kBadgeRadius, Theme::SET32_BADGE_OFF_BORDER, 1.0f);
+            DrawTextSingleLineTrimmed(
+                ui,
+                L"TẮT",
+                badgeFmt,
+                badgeR,
+                Theme::SET32_BADGE_OFF_TEXT,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        }
+    }
+
+    // Bottom global shortcut tech card with crisp Obsidian keycap (SET32_KEYCAP_BG)
+    draw::FillRoundRect(ui, m.shortcutStripRect, 10.0f, Theme::BG_CARD_TINT);
+    draw::DrawRoundRect(ui, m.shortcutStripRect, 10.0f, Theme::BORDER_DEFAULT, 1.0f);
+
+    const float scy = (m.shortcutStripRect.top + m.shortcutStripRect.bottom) * 0.5f;
+    const D2D1_RECT_F keycapR = D2D1::RectF(
+        m.shortcutStripRect.left + 10.0f,
+        scy - 12.0f,
+        m.shortcutStripRect.left + 120.0f,
+        scy + 12.0f);
+    draw::FillRoundRect(ui, keycapR, 6.0f, Theme::SET32_KEYCAP_BG);
+    DrawTextSingleLineTrimmed(
+        ui,
+        L"Ctrl + Shift + T",
+        badgeFmt,
+        keycapR,
+        Theme::SET32_KEYCAP_TEXT,
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+    DrawTextSingleLineTrimmed(
+        ui,
+        L"Khôi phục Siêu nhẹ / Dừng Overdrive",
+        ui.fontSmall,
+        D2D1::RectF(keycapR.right + 10.0f, m.shortcutStripRect.top,
+                    m.shortcutStripRect.right - 10.0f, m.shortcutStripRect.bottom),
+        Theme::TEXT_SECONDARY);
+}
+
+void SettingsView::RenderLeftSubTabProfileSystem(const UiResources& ui, const LayoutMetrics& m) const {
+    IDWriteTextFormat* secFmt = fontSection135Semi_ ? fontSection135Semi_ : ui.fontCardTitle;
+    IDWriteTextFormat* cardTitleFmt = fontCardTitle125Semi_ ? fontCardTitle125Semi_ : ui.fontCardTitle;
+    IDWriteTextFormat* subFmt = fontCardSub105_ ? fontCardSub105_ : ui.fontSmall;
+    IDWriteTextFormat* btnFmt = fontBtn12Semi_ ? fontBtn12Semi_ : ui.fontSmall;
+
+    // 0. Tài khoản & Phiên đăng nhập card
+    {
+        const D2D1_RECT_F& ab = m.accountBoxRect;
+        draw::FillRoundRect(ui, ab, 12.0f, Theme::BG_CARD_TINT);
+        draw::DrawRoundRect(ui, ab, 12.0f, Theme::BORDER_DEFAULT, 1.0f);
+
+        const std::wstring providerLabel = AuthManager::ProviderDisplayName(authSession_.provider);
+        const float provW = (std::clamp)(
+            draw::MeasureTextWidth(ui, providerLabel, ui.fontBadge, 140.0f) + 18.0f,
+            58.0f,
+            134.0f);
+        const D2D1_RECT_F provPill = D2D1::RectF(
+            ab.right - 12.0f - provW,
+            ab.top + 6.0f,
+            ab.right - 12.0f,
+            ab.top + 24.0f);
+
+        D2D1_COLOR_F provBg = Theme::LOCK36_PILL_BG;
+        D2D1_COLOR_F provBd = Theme::BORDER_DEFAULT;
+        D2D1_COLOR_F provTx = Theme::LOCK36_PILL_TEXT;
+        if (authSession_.provider == AuthProvider::Local) {
+            provBg = Theme::HEADER_PILL_BG;
+            provBd = Theme::HEADER_PILL_BORDER;
+            provTx = Theme::HEADER_PILL_TEXT;
+        } else if (authSession_.provider == AuthProvider::Discord) {
+            provBg = Theme::WithAlpha(Theme::AUTH36_DISCORD_BG, 0.12f);
+            provBd = Theme::WithAlpha(Theme::AUTH36_DISCORD_BG, 0.35f);
+            provTx = Theme::AUTH36_DISCORD_BG;
+        } else if (authSession_.provider == AuthProvider::Google) {
+            provBg = Theme::DNS_GG_BG;
+            provBd = Theme::BORDER_ACTIVE;
+            provTx = Theme::AUTH36_GOOGLE_BLUE;
+        }
+
+        draw::DrawTextEllipsis(
+            ui,
+            L"Tài khoản & Phiên đăng nhập",
+            cardTitleFmt,
+            D2D1::RectF(ab.left + 12.0f, ab.top + 5.0f, provPill.left - 8.0f, ab.top + 25.0f),
+            Theme::TITLE_GENZ,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false);
+
+        draw::FillRoundRect(ui, provPill, Theme::RADIUS_BADGE, provBg);
+        draw::DrawRoundRect(ui, provPill, Theme::RADIUS_BADGE, provBd, 1.0f);
+        draw::DrawTextEllipsis(
+            ui,
+            providerLabel,
+            ui.fontBadge,
+            D2D1::RectF(provPill.left + 4.0f, provPill.top, provPill.right - 4.0f, provPill.bottom),
+            provTx,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false);
+
+        const float userRowTop = ab.top + 25.0f;
+        const float userRowBot = (std::max)(userRowTop + 16.0f, m.btnOpenLegal.top - 4.0f);
+        const float userCy = (userRowTop + userRowBot) * 0.5f;
+        const bool isSignedAccount = authSession_.loggedIn &&
+                                     authSession_.provider != AuthProvider::Guest &&
+                                     authSession_.provider != AuthProvider::None;
+        draw::FillCircle(
+            ui,
+            ab.left + 16.0f,
+            userCy,
+            3.5f,
+            isSignedAccount ? Theme::VSS36_OK_DOT : Theme::LOCK36_PILL_TEXT);
+
+        std::wstring userLine = !authSession_.displayName.empty()
+            ? authSession_.displayName
+            : (!authSession_.username.empty() ? authSession_.username : std::wstring(L"Chế độ Khách"));
+        if (isSignedAccount &&
+            !authSession_.username.empty() &&
+            authSession_.username != userLine) {
+            userLine += L"  (" + authSession_.username + L")";
+        }
+        draw::DrawTextEllipsis(
+            ui,
+            userLine,
+            btnFmt,
+            D2D1::RectF(ab.left + 26.0f, userRowTop, ab.right - 12.0f, userRowBot),
+            Theme::TEXT_PRIMARY,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false);
+
+        DrawWhiteSecondaryButton(
+            ui,
+            m.btnOpenLegal,
+            8.0f,
+            hover_.kind == HitKind::BtnOpenLegal,
+            pressed_.kind == HitKind::BtnOpenLegal,
+            true,
+            L"Điều khoản & Chính sách",
+            btnFmt);
+
+        DrawSoftDangerButton(
+            ui,
+            m.btnSignOut,
+            8.0f,
+            hover_.kind == HitKind::BtnSignOut,
+            pressed_.kind == HitKind::BtnSignOut,
+            true,
+            L"Đăng xuất",
+            btnFmt);
+    }
+
+    // 1. Quản lý Hồ sơ Cấu hình box
+    draw::FillRoundRect(ui, m.profileBoxRect, 12.0f, Theme::BG_CARD_TINT);
+    draw::DrawRoundRect(ui, m.profileBoxRect, 12.0f, Theme::BORDER_DEFAULT, 1.0f);
+
+    draw::DrawTextEllipsis(
+        ui,
+        L"Quản lý Hồ sơ Cấu hình",
+        cardTitleFmt,
+        D2D1::RectF(m.profileBoxRect.left + 12.0f, m.profileBoxRect.top + 6.0f,
+                    m.profileBoxRect.right - 12.0f, m.profileBoxRect.top + 24.0f),
+        Theme::TITLE_GENZ,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false);
+
+    draw::DrawTextEllipsis(
+        ui,
+        L"Xuất hoặc nhập nhanh toàn bộ thiết lập Tối ưu, Overdrive & DNS.",
+        subFmt,
+        D2D1::RectF(m.profileBoxRect.left + 12.0f, m.profileBoxRect.top + 24.0f,
+                    m.profileBoxRect.right - 12.0f, m.btnExportProfile.top - 4.0f),
+        Theme::TEXT_SECONDARY,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false);
+
+    // Export button (Tactile Ice-Blue)
+    {
+        const bool hov = !profileBusy_ && hover_.kind == HitKind::BtnExportProfile;
+        const bool prs = !profileBusy_ && pressed_.kind == HitKind::BtnExportProfile;
+        DrawTactileIceButton(ui, m.btnExportProfile, 9.0f, hov, prs, profileBusy_, brIceBtn_, brIceBtnHover_);
+        const D2D1_COLOR_F txtCol = profileBusy_
+            ? Theme::TEXT_MUTED
+            : ((hov || prs) ? Theme::TURBO_PURGE_ICE_HOVER_TEXT : Theme::TURBO_PURGE_ICE_TEXT);
+        DrawTextSingleLineTrimmed(
+            ui,
+            profileBusy_ ? L"Đang xử lý..." : L"Xuất hồ sơ (.json)",
+            btnFmt,
+            m.btnExportProfile,
+            txtCol,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    }
+
+    // Import button (White secondary)
+    DrawWhiteSecondaryButton(
+        ui,
+        m.btnImportProfile,
+        9.0f,
+        !profileBusy_ && hover_.kind == HitKind::BtnImportProfile,
+        !profileBusy_ && pressed_.kind == HitKind::BtnImportProfile,
+        !profileBusy_,
+        L"Nhập hồ sơ (.json)",
+        btnFmt);
+
+    // 2. Thông tin Máy tính & Bộ nhớ VSS
+    DrawTextSingleLineTrimmed(
+        ui,
+        L"Thông tin Máy tính & Bộ nhớ VSS",
+        secFmt,
+        D2D1::RectF(m.leftCard.left + 16.0f, m.infoHeadingY,
+                    m.leftCard.right - 16.0f, m.infoHeadingY + 22.0f),
+        Theme::TITLE_GENZ);
+
+    for (int i = 0; i < kTelemetryCount; ++i) {
+        const size_t idx = static_cast<size_t>(i);
+        const D2D1_RECT_F& r = m.infoRows[idx];
+        const float labelW = 92.0f;
+
+        DrawTextSingleLineTrimmed(
+            ui,
+            kTelemetryLabels[idx],
+            ui.fontSmall,
+            D2D1::RectF(r.left, r.top, r.left + labelW, r.bottom),
+            Theme::TEXT_SECONDARY);
+
+        D2D1_COLOR_F valCol = Theme::TEXT_PRIMARY;
+        if (i == 4 && drive_.valid && drive_.freeGB < 10.0) {
+            valCol = Theme::RISK_WARN_TEXT;
+        } else if (i == 5 && vssStorageSummary_.find(L"Chưa cấp") != std::wstring::npos) {
+            valCol = Theme::RISK_WARN_TEXT;
+        }
+
+        draw::DrawTextEllipsis(
+            ui,
+            telemetryValues_[idx],
+            btnFmt,
+            D2D1::RectF(r.left + labelW + 6.0f, r.top, r.right, r.bottom),
+            valCol,
+            DWRITE_TEXT_ALIGNMENT_TRAILING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false);
+    }
+
+    // Compact button: Cấp 10% ổ C cho VSS
+    {
+        const bool canAlloc = !repairingVss_ && !creatingPoint_ && !deletingPoints_;
+        const bool hov = canAlloc && hover_.kind == HitKind::BtnAllocateVss10;
+        const bool prs = canAlloc && pressed_.kind == HitKind::BtnAllocateVss10;
+        DrawWhiteSecondaryButton(
+            ui,
+            m.btnAllocateVss10,
+            8.0f,
+            hov,
+            prs,
+            canAlloc,
+            repairingVss_ ? L"Đang cấu hình VSS..." : L"Cấp 10% ổ C cho VSS",
+            btnFmt);
+    }
+
+    // 3. Cụm công cụ nhanh (bottom 3 buttons)
+    draw::DrawLine(
+        ui,
+        m.leftCard.left + 16.0f,
+        m.toolsDividerY,
+        m.leftCard.right - 16.0f,
+        m.toolsDividerY,
+        Theme::ROW_DIVIDER,
+        1.0f);
+
+    // Dọn rác nhanh (Tactile Ice-Blue)
+    {
+        const bool hov = !cleaningTemp_ && hover_.kind == HitKind::BtnQuickClean;
+        const bool prs = !cleaningTemp_ && pressed_.kind == HitKind::BtnQuickClean;
+        DrawTactileIceButton(ui, m.btnQuickClean, 9.0f, hov, prs, cleaningTemp_, brIceBtn_, brIceBtnHover_);
+
+        const std::wstring_view lbl = cleaningTemp_ ? L"Đang dọn..." : L"Dọn rác nhanh";
+        const D2D1_COLOR_F txtCol = cleaningTemp_
+            ? Theme::TEXT_MUTED
+            : ((hov || prs) ? Theme::TURBO_PURGE_ICE_HOVER_TEXT : Theme::TURBO_PURGE_ICE_TEXT);
+        const float cy = (m.btnQuickClean.top + m.btnQuickClean.bottom) * 0.5f;
+        const D2D1_RECT_F icoR = D2D1::RectF(m.btnQuickClean.left + 8.0f, cy - 6.0f,
+                                             m.btnQuickClean.left + 20.0f, cy + 6.0f);
+        icons::DrawSparkleMini(ui, icoR, cleaningTemp_ ? Theme::TEXT_MUTED : Theme::TURBO_PURGE_ICE_ICON);
+        DrawTextSingleLineTrimmed(
+            ui,
+            lbl,
+            btnFmt,
+            D2D1::RectF(icoR.right + 3.0f, m.btnQuickClean.top, m.btnQuickClean.right - 6.0f, m.btnQuickClean.bottom),
+            txtCol,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    }
+
+    DrawWhiteSecondaryButton(
+        ui,
+        m.btnOpenConfig,
+        9.0f,
+        hover_.kind == HitKind::BtnOpenConfig,
+        pressed_.kind == HitKind::BtnOpenConfig,
+        true,
+        L"Mở cấu hình",
+        btnFmt);
+
+    DrawSoftDangerButton(
+        ui,
+        m.btnRestoreDefaults,
+        9.0f,
+        hover_.kind == HitKind::BtnRestoreDefaults,
+        pressed_.kind == HitKind::BtnRestoreDefaults,
+        true,
+        L"Khôi phục mặc định",
+        btnFmt);
+}
+
+void SettingsView::RenderLeftSubTabLogs(const UiResources& ui, const LayoutMetrics& m) const {
+    IDWriteTextFormat* secFmt = fontSection135Semi_ ? fontSection135Semi_ : ui.fontCardTitle;
+    IDWriteTextFormat* btnFmt = fontBtn12Semi_ ? fontBtn12Semi_ : ui.fontSmall;
+
+    DrawTextSingleLineTrimmed(
+        ui,
+        L"Nhật ký & Chẩn đoán",
+        secFmt,
+        D2D1::RectF(m.logHeaderRect.left, m.logHeaderRect.top, m.logHeaderRect.right - 76.0f, m.logHeaderRect.bottom),
+        Theme::TITLE_GENZ);
+
+    const std::wstring countStr = std::to_wstring(logLines_.size()) + L" dòng";
+    const D2D1_RECT_F badgeR = D2D1::RectF(m.logHeaderRect.right - 72.0f, m.logHeaderRect.top + 1.0f,
+                                           m.logHeaderRect.right, m.logHeaderRect.bottom - 1.0f);
+    draw::DrawPastelBadge(
+        ui,
+        badgeR,
+        countStr,
+        Theme::HEADER_PILL_BG,
+        Theme::HEADER_PILL_BORDER,
+        Theme::HEADER_PILL_TEXT,
+        Theme::RADIUS_BADGE);
+
+    // Scrollable Log Box (#F7FAFE LOG_BG, 1px LOG_BORDER)
+    draw::FillRoundRect(ui, m.logBoxFrame, 12.0f, Theme::LOG_BG);
+
+    ui.rt->PushAxisAlignedClip(m.logViewport, D2D1_ANTIALIAS_MODE_ALIASED);
+
+    if (logLines_.empty()) {
+        const float cy = (m.logViewport.top + m.logViewport.bottom) * 0.5f;
+        DrawTextSingleLineTrimmed(
+            ui,
+            L"Chưa có dữ liệu nhật ký hệ thống.",
+            fontRow13Semi_ ? fontRow13Semi_ : ui.fontBody,
+            D2D1::RectF(m.logViewport.left + 8.0f, cy - 16.0f, m.logViewport.right - 8.0f, cy + 4.0f),
+            Theme::TEXT_SECONDARY,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        DrawTextSingleLineTrimmed(
+            ui,
+            L"Nhấn \"Làm mới log\" để nạp nhật ký mới nhất.",
+            ui.fontSmall,
+            D2D1::RectF(m.logViewport.left + 8.0f, cy + 6.0f, m.logViewport.right - 8.0f, cy + 24.0f),
+            Theme::TEXT_MUTED,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    } else {
+        IDWriteTextFormat* logFmt = fontLogMono115_ ? fontLogMono115_ : ui.fontSmall;
+        const float scrollY = logScroll_.CurrentY();
+        for (size_t i = 0; i < logLines_.size(); ++i) {
+            const float top = m.logViewport.top + static_cast<float>(i) * kLogLineH - scrollY;
+            const float bot = top + kLogLineH;
+            if (bot < m.logViewport.top || top > m.logViewport.bottom) {
+                continue;
+            }
+            const D2D1_COLOR_F lineCol = ClassifyLogLineColor(logLines_[i]);
+            DrawTextSingleLineTrimmed(
+                ui,
+                logLines_[i],
+                logFmt,
+                D2D1::RectF(m.logViewport.left + 2.0f, top, m.logViewport.right - 2.0f, bot),
+                lineCol);
+        }
+    }
+
+    if (brLogBottomFade_ && m.logMaxScroll > 0.5f) {
+        const float rem = m.logMaxScroll - logScroll_.CurrentY();
+        if (rem > 1.0f) {
+            const float strength = (std::clamp)(rem / kBottomFadeH, 0.0f, 1.0f) *
+                                   (std::clamp)(ui.contentAlpha, 0.0f, 1.0f);
+            if (strength > 0.005f) {
+                const D2D1_RECT_F fadeR = D2D1::RectF(
+                    m.logViewport.left,
+                    (std::max)(m.logViewport.top, m.logViewport.bottom - kBottomFadeH),
+                    m.logViewport.right,
+                    m.logViewport.bottom);
+                brLogBottomFade_->SetStartPoint(D2D1::Point2F(fadeR.left, fadeR.top));
+                brLogBottomFade_->SetEndPoint(D2D1::Point2F(fadeR.left, fadeR.bottom));
+                brLogBottomFade_->SetOpacity(strength);
+                ui.rt->FillRectangle(fadeR, brLogBottomFade_);
+            }
+        }
+    }
+
+    ui.rt->PopAxisAlignedClip();
+
+    RenderScrollbar(ui, m.logScrollThumb, m.logMaxScroll, draggingLogScrollbar_,
+                    hover_.kind == HitKind::LogScrollbarThumb);
+    draw::DrawRoundRect(ui, m.logBoxFrame, 12.0f, Theme::LOG_BORDER, 1.0f);
+
+    // Bottom 3 Log Buttons
+    {
+        const bool hov = hover_.kind == HitKind::BtnRefreshLogs;
+        const bool prs = pressed_.kind == HitKind::BtnRefreshLogs;
+        DrawTactileIceButton(ui, m.btnRefreshLogs, 9.0f, hov, prs, false, brIceBtn_, brIceBtnHover_);
+        DrawTextSingleLineTrimmed(
+            ui,
+            L"Làm mới log",
+            btnFmt,
+            m.btnRefreshLogs,
+            (hov || prs) ? Theme::TURBO_PURGE_ICE_HOVER_TEXT : Theme::TURBO_PURGE_ICE_TEXT,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    }
+
+    DrawWhiteSecondaryButton(
+        ui,
+        m.btnOpenLogsFolder,
+        9.0f,
+        hover_.kind == HitKind::BtnOpenLogsFolder,
+        pressed_.kind == HitKind::BtnOpenLogsFolder,
+        true,
+        L"Mở thư mục log",
+        btnFmt);
+
+    DrawSoftDangerButton(
+        ui,
+        m.btnClearLogsAndCache,
+        9.0f,
+        hover_.kind == HitKind::BtnClearLogsAndCache,
+        pressed_.kind == HitKind::BtnClearLogsAndCache,
+        true,
+        L"Xóa sạch log & cache",
+        btnFmt);
+}
+
+void SettingsView::RenderLeftSubTabUpdates(const UiResources& ui, const LayoutMetrics& m) const {
+    IDWriteTextFormat* hdrFmt = fontCardHeader15Bold_ ? fontCardHeader15Bold_ : ui.fontCardTitle;
+    IDWriteTextFormat* titleFmt = fontCardTitle125Semi_ ? fontCardTitle125Semi_ : ui.fontBody;
+    IDWriteTextFormat* subFmt = fontCardSub105_ ? fontCardSub105_ : ui.fontBadge;
+    IDWriteTextFormat* btnFmt = fontBtn12Semi_ ? fontBtn12Semi_ : ui.fontSmall;
+    IDWriteTextFormat* badgeFmt = fontBadge11Bold_ ? fontBadge11Bold_ : ui.fontBadge;
+
+    // 1. Hero Card: Cập nhật ứng dụng + VOLT Engine v3.0.0 + Live Status
+    {
+        const D2D1_RECT_F& hc = m.updateHeroCard;
+        draw::FillRoundRect(ui, hc, 12.0f, Theme::BG_CARD_TINT);
+        draw::DrawRoundRect(ui, hc, 12.0f, Theme::BORDER_DEFAULT, 1.0f);
+
+        const D2D1_RECT_F icoBox = D2D1::RectF(
+            hc.left + 14.0f, hc.top + 14.0f,
+            hc.left + 48.0f, hc.top + 48.0f);
+        draw::FillRoundRect(ui, icoBox, 9.0f, Theme::ICON_BOX_BG);
+        draw::DrawRoundRect(ui, icoBox, 9.0f, Theme::ICON_BOX_BORDER, 1.0f);
+        DrawCachedRefreshArrow(
+            ui,
+            refreshGeo_,
+            (icoBox.left + icoBox.right) * 0.5f,
+            (icoBox.top + icoBox.bottom) * 0.5f,
+            7.0f,
+            1.65f,
+            Theme::VERTICAL_BAR_ACTIVE,
+            roundStrokeStyle_);
+
+        // Live status pill (top-right)
+        std::wstring_view pillLbl = L"Bản mới nhất";
+        D2D1_COLOR_F pillBg = Theme::STATUS_OK_BG;
+        D2D1_COLOR_F pillBd = Theme::BTN_OK_BORDER;
+        D2D1_COLOR_F pillTx = Theme::STATUS_OK;
+        D2D1_COLOR_F pillDot = Theme::VSS36_OK_DOT;
+
+        if (updateChecking_) {
+            pillLbl = L"Đang kiểm tra...";
+            pillBg = Theme::HEADER_PILL_BG;
+            pillBd = Theme::HEADER_PILL_BORDER;
+            pillTx = Theme::HEADER_PILL_TEXT;
+            pillDot = Theme::ACCENT_PRIMARY;
+        } else if (updateAvailable_) {
+            pillLbl = L"Có bản mới";
+            pillBg = Theme::STATUS_OK_BG;
+            pillBd = Theme::BTN_OK_BORDER;
+            pillTx = Theme::STATUS_OK;
+            pillDot = Theme::VSS36_OK_DOT;
+        } else if (updateUnconfigured_) {
+            pillLbl = L"Chưa cấu hình";
+            pillBg = Theme::RISK_WARN_BG;
+            pillBd = Theme::VSS_BADGE_BORDER;
+            pillTx = Theme::VSS36_MISSING_TEXT;
+            pillDot = Theme::VSS36_MISSING_TEXT;
+        }
+
+        const float pillW = (std::clamp)(
+            draw::MeasureTextWidth(ui, pillLbl, ui.fontBadge, 140.0f) + 26.0f,
+            82.0f,
+            138.0f);
+        const D2D1_RECT_F statusPill = D2D1::RectF(
+            hc.right - 14.0f - pillW,
+            hc.top + 14.0f,
+            hc.right - 14.0f,
+            hc.top + 36.0f);
+
+        draw::FillRoundRect(ui, statusPill, Theme::RADIUS_BADGE, pillBg);
+        draw::DrawRoundRect(ui, statusPill, Theme::RADIUS_BADGE, pillBd, 1.0f);
+        const float pillCy = (statusPill.top + statusPill.bottom) * 0.5f;
+        draw::FillCircle(ui, statusPill.left + 9.0f, pillCy, 3.0f, pillDot);
+        draw::DrawTextEllipsis(
+            ui,
+            pillLbl,
+            ui.fontBadge,
+            D2D1::RectF(statusPill.left + 15.0f, statusPill.top, statusPill.right - 5.0f, statusPill.bottom),
+            pillTx,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false);
+
+        draw::DrawTextEllipsis(
+            ui,
+            L"Cập nhật ứng dụng",
+            hdrFmt,
+            D2D1::RectF(icoBox.right + 10.0f, hc.top + 12.0f, statusPill.left - 8.0f, hc.top + 32.0f),
+            Theme::TITLE_GENZ,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false);
+
+        const std::wstring versionLine =
+            std::wstring(kAppBrandName) + L" " + std::wstring(kVoltVersionDisplay);
+        draw::DrawTextEllipsis(
+            ui,
+            versionLine,
+            btnFmt,
+            D2D1::RectF(icoBox.right + 10.0f, hc.top + 32.0f, hc.right - 14.0f, hc.top + 50.0f),
+            Theme::ACCENT_TEXT,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false);
+
+        const float divY = hc.top + 60.0f;
+        draw::DrawLine(ui, hc.left + 12.0f, divY, hc.right - 12.0f, divY, Theme::DIVIDER_SOFT, 1.0f);
+
+        // Live status strip showing exact statusText from AutoUpdateEngine / MainWindow
+        const float stripTop = divY + 10.0f;
+        const float stripH = 34.0f;
+        const D2D1_RECT_F statusStrip = D2D1::RectF(
+            hc.left + 14.0f, stripTop,
+            hc.right - 14.0f, stripTop + stripH);
+        draw::FillRoundRect(ui, statusStrip, 8.0f, Theme::BG_CARD);
+        draw::DrawRoundRect(ui, statusStrip, 8.0f,
+                            updateAvailable_ ? Theme::BTN_OK_BORDER : (updateUnconfigured_ ? Theme::VSS_BADGE_BORDER : Theme::BORDER_DEFAULT),
+                            1.0f);
+        const float scy = (statusStrip.top + statusStrip.bottom) * 0.5f;
+        draw::FillCircle(ui, statusStrip.left + 11.0f, scy, 3.5f, pillDot);
+
+        const std::wstring_view liveMsg = updateStatusText_.empty()
+            ? std::wstring_view(L"Đang ở phiên bản mới nhất")
+            : std::wstring_view(updateStatusText_);
+        draw::DrawTextEllipsis(
+            ui,
+            liveMsg,
+            btnFmt,
+            D2D1::RectF(statusStrip.left + 21.0f, statusStrip.top, statusStrip.right - 10.0f, statusStrip.bottom),
+            updateUnconfigured_ ? Theme::VSS36_MISSING_TEXT : (updateAvailable_ ? Theme::STATUS_OK : Theme::TEXT_PRIMARY),
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false);
+
+        if (updateUnconfigured_) {
+            draw::DrawTextEllipsis(
+                ui,
+                L"Khai báo githubRepo hoặc manifestUrl trong config/update_config.json",
+                subFmt,
+                D2D1::RectF(hc.left + 14.0f, statusStrip.bottom + 5.0f, hc.right - 14.0f, hc.bottom - 6.0f),
+                Theme::VSS36_MISSING_TEXT,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                false);
+        } else {
+            draw::DrawTextEllipsis(
+                ui,
+                L"Nguồn phát hành chính thức qua HTTPS + xác thực SHA-256",
+                subFmt,
+                D2D1::RectF(hc.left + 14.0f, statusStrip.bottom + 5.0f, hc.right - 14.0f, hc.bottom - 6.0f),
+                Theme::TEXT_SECONDARY,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                false);
+        }
+    }
+
+    // 2. Interactive Toggle Card: Tự động kiểm tra cập nhật khi mở ứng dụng
+    {
+        const D2D1_RECT_F& cardR = m.updateAutoToggleCard;
+        const D2D1_RECT_F& badgeR = m.updateAutoToggleBadge;
+        const bool isOn = updateAutoCheck_;
+        const bool hovered = (activeModal_ == ActiveModal::None && hover_.kind == HitKind::UpdateAutoToggle);
+
+        const D2D1_COLOR_F cardBg = isOn ? Theme::SET32_CARD_ON_BG : Theme::SET32_CARD_OFF_BG;
+        const D2D1_COLOR_F cardBd = hovered
+            ? Theme::BORDER_ACTIVE
+            : (isOn ? Theme::SET32_CARD_ON_BORDER : Theme::BORDER_DEFAULT);
+        draw::FillRoundRect(ui, cardR, 11.0f, cardBg);
+        draw::DrawRoundRect(ui, cardR, 11.0f, cardBd, 1.0f);
+
+        if (isOn) {
+            const float barPadY = (std::min)(9.0f, (cardR.bottom - cardR.top) * 0.18f);
+            draw::FillRoundRect(
+                ui,
+                D2D1::RectF(cardR.left + 2.0f, cardR.top + barPadY,
+                            cardR.left + 5.0f, cardR.bottom - barPadY),
+                1.5f,
+                Theme::VERTICAL_BAR_ACTIVE);
+        }
+
+        const float cy = (cardR.top + cardR.bottom) * 0.5f;
+        const float textLeft = cardR.left + 14.0f;
+        const float textRight = badgeR.left - 10.0f;
+        draw::DrawTextEllipsis(
+            ui,
+            L"Tự động kiểm tra cập nhật khi mở ứng dụng",
+            titleFmt,
+            D2D1::RectF(textLeft, cy - 17.0f, textRight, cy + 1.0f),
+            Theme::TEXT_PRIMARY,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false);
+        draw::DrawTextEllipsis(
+            ui,
+            L"Kiểm tra nhẹ ở nền sau khi mở app, im lặng khi ngoại tuyến",
+            subFmt,
+            D2D1::RectF(textLeft, cy + 1.0f, textRight, cy + 16.0f),
+            Theme::TEXT_SECONDARY,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false);
+
+        if (isOn) {
+            draw::FillRoundRect(ui, badgeR, kBadgeRadius, Theme::SET32_BADGE_ON_BG);
+            DrawTextSingleLineTrimmed(
+                ui,
+                L"BẬT",
+                badgeFmt,
+                badgeR,
+                Theme::SET32_BADGE_ON_TEXT,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        } else {
+            draw::FillRoundRect(ui, badgeR, kBadgeRadius, Theme::SET32_BADGE_OFF_BG);
+            draw::DrawRoundRect(ui, badgeR, kBadgeRadius, Theme::SET32_BADGE_OFF_BORDER, 1.0f);
+            DrawTextSingleLineTrimmed(
+                ui,
+                L"TẮT",
+                badgeFmt,
+                badgeR,
+                Theme::SET32_BADGE_OFF_TEXT,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        }
+    }
+
+    // 3. Action Row: Kiểm tra cập nhật ngay + Mở cấu hình cập nhật
+    {
+        const bool canCheck = !updateChecking_;
+        const bool hov = canCheck && hover_.kind == HitKind::BtnCheckUpdatesNow;
+        const bool prs = canCheck && pressed_.kind == HitKind::BtnCheckUpdatesNow;
+        const std::wstring_view lbl = updateChecking_ ? L"Đang kiểm tra..." : L"Kiểm tra cập nhật ngay";
+
+        if (canCheck) {
+            ID2D1LinearGradientBrush* br = (hov || prs) ? brPrimaryCyanHover_ : brPrimaryCyan_;
+            FillRoundRectCachedHoriz(ui, br, m.btnCheckUpdatesNow, 9.0f, Theme::ACCENT_PRIMARY);
+            const float bcy = (m.btnCheckUpdatesNow.top + m.btnCheckUpdatesNow.bottom) * 0.5f;
+            const float icoCx = m.btnCheckUpdatesNow.left + 18.0f;
+            DrawCachedRefreshArrow(ui, refreshGeo_, icoCx, bcy, 5.2f, 1.45f, Theme::TEXT_ON_ACCENT, roundStrokeStyle_);
+            draw::DrawTextEllipsis(
+                ui,
+                lbl,
+                btnFmt,
+                D2D1::RectF(icoCx + 9.0f, m.btnCheckUpdatesNow.top, m.btnCheckUpdatesNow.right - 8.0f, m.btnCheckUpdatesNow.bottom),
+                Theme::TEXT_ON_ACCENT,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                false);
+        } else {
+            draw::FillRoundRect(ui, m.btnCheckUpdatesNow, 9.0f, Theme::BG_SURFACE_SUBTLE);
+            draw::DrawRoundRect(ui, m.btnCheckUpdatesNow, 9.0f, Theme::BORDER_DEFAULT, 1.0f);
+            draw::DrawTextEllipsis(
+                ui,
+                lbl,
+                btnFmt,
+                m.btnCheckUpdatesNow,
+                Theme::TEXT_MUTED,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                false);
+        }
+    }
+
+    {
+        const bool hov = hover_.kind == HitKind::BtnOpenUpdateConfig;
+        const bool prs = pressed_.kind == HitKind::BtnOpenUpdateConfig;
+        if (updateUnconfigured_) {
+            const D2D1_COLOR_F bg = (hov || prs) ? Theme::RISK_WARN_BG : Theme::BG_CARD;
+            const D2D1_COLOR_F bd = Theme::VSS_BADGE_BORDER;
+            const D2D1_COLOR_F tx = (hov || prs) ? Theme::VSS36_MISSING_TEXT : Theme::TEXT_PRIMARY;
+            draw::FillRoundRect(ui, m.btnOpenUpdateConfig, 9.0f, bg);
+            draw::DrawRoundRect(ui, m.btnOpenUpdateConfig, 9.0f, bd, 1.0f);
+            draw::DrawTextEllipsis(
+                ui,
+                L"Mở cấu hình cập nhật",
+                btnFmt,
+                D2D1::RectF(m.btnOpenUpdateConfig.left + 6.0f, m.btnOpenUpdateConfig.top,
+                            m.btnOpenUpdateConfig.right - 6.0f, m.btnOpenUpdateConfig.bottom),
+                tx,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                false);
+        } else {
+            DrawWhiteSecondaryButton(
+                ui,
+                m.btnOpenUpdateConfig,
+                9.0f,
+                hov,
+                prs,
+                true,
+                L"Mở cấu hình cập nhật",
+                btnFmt);
+        }
+    }
+
+    // 4. Compact Integrity & Safety Summary Card
+    {
+        const D2D1_RECT_F& ic = m.updateInfoCard;
+        draw::FillRoundRect(ui, ic, 12.0f, Theme::BG_CARD_TINT);
+        draw::DrawRoundRect(ui, ic, 12.0f, Theme::BORDER_DEFAULT, 1.0f);
+
+        const float hCy = ic.top + 20.0f;
+        icons::DrawShieldCheckMini(
+            ui,
+            D2D1::RectF(ic.left + 13.0f, hCy - 6.5f, ic.left + 26.0f, hCy + 6.5f),
+            Theme::RISK_SAFE_ICON);
+        draw::DrawTextEllipsis(
+            ui,
+            L"Cơ chế cập nhật an toàn của VOLT Engine",
+            titleFmt,
+            D2D1::RectF(ic.left + 32.0f, ic.top + 10.0f, ic.right - 12.0f, ic.top + 30.0f),
+            Theme::TITLE_GENZ,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false);
+
+        static constexpr std::array<std::wstring_view, 3> kUpdateNotes = {
+            L"Xác thực mã băm SHA-256 (CNG) & tệp PE trước khi thay thế",
+            L"Tự sao lưu VOLT.exe.bak và hoàn tác tự động nếu gặp lỗi",
+            L"Giữ nguyên cấu hình cá nhân và kho khôi phục VOLT Hybrid VSS"
+        };
+
+        const float listTop = ic.top + 36.0f;
+        const float listBot = ic.bottom - 10.0f;
+        const float step = (std::max)(18.0f, (listBot - listTop) / 3.0f);
+        for (size_t i = 0; i < kUpdateNotes.size(); ++i) {
+            const float rt = listTop + static_cast<float>(i) * step;
+            const float rb = rt + step;
+            const float rcy = (rt + rb) * 0.5f;
+            draw::FillCircle(ui, ic.left + 19.0f, rcy, 2.3f, Theme::VERTICAL_BAR_ACTIVE);
+            draw::DrawTextEllipsis(
+                ui,
+                kUpdateNotes[i],
+                subFmt,
+                D2D1::RectF(ic.left + 28.0f, rt, ic.right - 12.0f, rb),
+                Theme::TEXT_SECONDARY,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                false);
+        }
+    }
+}
+
+void SettingsView::RenderRestorePointsCard(const UiResources& ui, const LayoutMetrics& m) const {
+    RenderElevatedCard(ui, m.vssCard, kCardRadius);
+
+    IDWriteTextFormat* titleFmt = fontTitle18Bold_ ? fontTitle18Bold_ : ui.fontTitle;
+    DrawTextSingleLineTrimmed(
+        ui,
+        L"Tạo khôi phục",
+        titleFmt,
+        m.vssTitleRect,
+        Theme::TITLE_GENZ);
+
+    DrawTextSingleLineTrimmed(
+        ui,
+        L"Tạo và quản lý điểm khôi phục hệ thống Windows trước khi tối ưu sâu",
+        ui.fontSmall,
+        m.vssSubtitleRect,
+        Theme::HEADER_SUBTITLE);
+
+    // Toolbar 1: Search Box (harmonized Phase 32 radius r = 9px)
+    {
+        const bool searchHov = activeModal_ == ActiveModal::None &&
+                               (hover_.kind == HitKind::SearchBox || hover_.kind == HitKind::SearchClear);
+        const D2D1_COLOR_F bdCol = searchFocused_
+            ? Theme::VERTICAL_BAR_ACTIVE
+            : (searchHov ? Theme::SET32_CARD_ON_BORDER : Theme::BORDER_DEFAULT);
+        draw::FillRoundRect(ui, m.searchBox, 9.0f, Theme::SET32_CARD_ON_BG);
+        draw::DrawRoundRect(ui, m.searchBox, 9.0f, bdCol, searchFocused_ ? 1.4f : 1.0f);
+
+        const float cy = (m.searchBox.top + m.searchBox.bottom) * 0.5f;
+        const D2D1_RECT_F glassR = D2D1::RectF(
+            m.searchBox.left + 10.0f,
+            cy - 6.0f,
+            m.searchBox.left + 22.0f,
+            cy + 6.0f);
+        icons::DrawSearchGlass(ui, glassR, searchFocused_ ? Theme::ACCENT_PRIMARY : Theme::TEXT_MUTED);
+
+        const float textRight = searchQuery_.empty() ? (m.searchBox.right - 8.0f) : (m.searchClearBtn.left - 3.0f);
+        const D2D1_RECT_F textR = D2D1::RectF(glassR.right + 7.0f, m.searchBox.top, textRight, m.searchBox.bottom);
+
+        if (searchQuery_.empty()) {
+            DrawTextSingleLineTrimmed(ui, L"Tìm kiếm bản sao lưu...", ui.fontSmall, textR, Theme::TEXT_MUTED);
+        } else {
+            DrawTextSingleLineTrimmed(ui, searchQuery_, ui.fontSmall, textR, Theme::TEXT_PRIMARY);
+        }
+
+        if (searchFocused_ && activeModal_ == ActiveModal::None) {
+            const float measuredW = searchQuery_.empty()
+                ? 0.0f
+                : draw::MeasureTextWidth(ui, searchQuery_, ui.fontSmall, (std::max)(10.0f, textR.right - textR.left));
+            const float caretX = (std::min)(textR.right - 1.0f, textR.left + measuredW + 1.0f);
+            draw::DrawLine(ui, caretX, cy - 7.5f, caretX, cy + 7.5f, Theme::ACCENT_PRIMARY, 1.4f);
+        }
+
+        if (!searchQuery_.empty()) {
+            const bool clrHov = hover_.kind == HitKind::SearchClear;
+            const float ccx = (m.searchClearBtn.left + m.searchClearBtn.right) * 0.5f;
+            const float ccy = (m.searchClearBtn.top + m.searchClearBtn.bottom) * 0.5f;
+            if (clrHov) {
+                draw::FillCircle(ui, ccx, ccy, 8.5f, Theme::BG_SURFACE_HOVER);
+            }
+            DrawCloseCross(ui, ccx, ccy, clrHov ? Theme::TEXT_PRIMARY : Theme::TEXT_MUTED, roundStrokeStyle_);
+        }
+    }
+
+    IDWriteTextFormat* btnFmt = fontBtn12Semi_ ? fontBtn12Semi_ : ui.fontSmall;
+    const bool vssBusy = creatingPoint_ || deletingPoints_ || repairingVss_;
+
+    // Toolbar 2: Xóa đã chọn
+    {
+        const bool canDelete = !vssBusy && !selectedSeqs_.empty();
+        std::wstring delLabel;
+        if (deletingPoints_) {
+            delLabel = L"Đang xóa...";
+        } else if (!selectedSeqs_.empty()) {
+            delLabel = L"Xóa (" + std::to_wstring(selectedSeqs_.size()) + L")";
+        } else {
+            delLabel = L"Xóa đã chọn";
+        }
+        DrawSoftDangerButton(
+            ui,
+            m.btnDeleteSelected,
+            9.0f,
+            canDelete && hover_.kind == HitKind::BtnDeleteSelected,
+            canDelete && pressed_.kind == HitKind::BtnDeleteSelected,
+            canDelete || deletingPoints_,
+            delLabel,
+            btnFmt);
+    }
+
+    // Toolbar 3: + Tạo khôi phục (Tactile Ice-Blue -> opens Modal 1)
+    {
+        const bool hov = !vssBusy && hover_.kind == HitKind::BtnCreatePoint;
+        const bool prs = !vssBusy && pressed_.kind == HitKind::BtnCreatePoint;
+        DrawTactileIceButton(ui, m.btnCreatePoint, 9.0f, hov, prs, vssBusy, brIceBtn_, brIceBtnHover_);
+
+        const std::wstring_view lbl = creatingPoint_ ? L"Đang tạo..." : L"Tạo khôi phục";
+        const D2D1_COLOR_F txtCol = vssBusy
+            ? Theme::TEXT_MUTED
+            : ((hov || prs) ? Theme::TURBO_PURGE_ICE_HOVER_TEXT : Theme::TURBO_PURGE_ICE_TEXT);
+        const float cy = (m.btnCreatePoint.top + m.btnCreatePoint.bottom) * 0.5f;
+        const float plusCx = m.btnCreatePoint.left + 14.0f;
+        DrawPlusIcon(ui, plusCx, cy, 4.3f, vssBusy ? Theme::TEXT_MUTED : Theme::TURBO_PURGE_ICE_ICON, roundStrokeStyle_);
+        DrawTextSingleLineTrimmed(
+            ui,
+            lbl,
+            btnFmt,
+            D2D1::RectF(plusCx + 7.0f, m.btnCreatePoint.top, m.btnCreatePoint.right - 6.0f, m.btnCreatePoint.bottom),
+            txtCol,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    }
+
+    // Toolbar 4: Sửa VSS button
+    DrawWhiteSecondaryButton(
+        ui,
+        m.btnRepairVss,
+        9.0f,
+        !vssBusy && hover_.kind == HitKind::BtnRepairVss,
+        !vssBusy && pressed_.kind == HitKind::BtnRepairVss,
+        !vssBusy,
+        repairingVss_ ? L"Đang sửa..." : L"Sửa VSS",
+        btnFmt);
+
+    // Toolbar 5: Refresh icon button (34x36)
+    {
+        const bool enabled = !loadingList_ && !vssBusy;
+        const bool hov = enabled && hover_.kind == HitKind::BtnRefreshList;
+        const bool prs = enabled && pressed_.kind == HitKind::BtnRefreshList;
+        const D2D1_COLOR_F bg = !enabled
+            ? Theme::BG_SURFACE_SUBTLE
+            : (prs ? Theme::ACCENT_SOFT_BG : (hov ? Theme::BG_SURFACE_HOVER : Theme::BG_CARD));
+        const D2D1_COLOR_F bd = (hov || prs) ? Theme::BORDER_ACTIVE : Theme::BORDER_DEFAULT;
+        const D2D1_COLOR_F ico = !enabled
+            ? Theme::TEXT_MUTED
+            : ((hov || prs) ? Theme::ACCENT_TEXT : Theme::TURBO_REFRESH_TEXT);
+
+        draw::FillRoundRect(ui, m.btnRefreshList, 9.0f, bg);
+        draw::DrawRoundRect(ui, m.btnRefreshList, 9.0f, bd, 1.0f);
+        DrawCachedRefreshArrow(
+            ui,
+            refreshGeo_,
+            (m.btnRefreshList.left + m.btnRefreshList.right) * 0.5f,
+            (m.btnRefreshList.top + m.btnRefreshList.bottom) * 0.5f,
+            6.2f,
+            1.6f,
+            ico,
+            roundStrokeStyle_);
+    }
+
+    RenderRestoreTable(ui, m);
+}
+
+void SettingsView::RenderRestoreTable(const UiResources& ui, const LayoutMetrics& m) const {
+    const float tblR = 11.0f;
+
+    draw::FillRoundRect(ui, m.tableFrame, tblR, Theme::SET32_CARD_ON_BG);
+
+    // Table Header (harmonized Phase 32 soft ice surface) with rounded top corners and crisp flat bottom edge
+    draw::FillRoundRect(ui, m.tableHeader, tblR, Theme::SET32_SEG_WRAP_BG);
+    const D2D1_COLOR_F hdrFill = draw::ApplyContentAlpha(ui, Theme::SET32_SEG_WRAP_BG);
+    if (hdrFill.a > 0.001f) {
+        ui.brush->SetColor(hdrFill);
+        ui.rt->FillRectangle(
+            D2D1::RectF(m.tableHeader.left, m.tableHeader.bottom - tblR, m.tableHeader.right, m.tableHeader.bottom),
+            ui.brush);
+    }
+    draw::DrawLine(
+        ui,
+        m.tableHeader.left + 1.0f,
+        m.tableHeader.bottom,
+        m.tableHeader.right - 1.0f,
+        m.tableHeader.bottom,
+        Theme::ROW_DIVIDER,
+        1.0f);
+
+    size_t selectedVisibleCount = 0;
+    for (size_t idx : filteredIndices_) {
+        if (selectedSeqs_.find(restorePoints_[idx].sequenceNumber) != selectedSeqs_.end()) {
+            ++selectedVisibleCount;
+        }
+    }
+    CheckboxState allState = CheckboxState::Unchecked;
+    if (!filteredIndices_.empty() && selectedVisibleCount == filteredIndices_.size()) {
+        allState = CheckboxState::Checked;
+    } else if (selectedVisibleCount > 0) {
+        allState = CheckboxState::Indeterminate;
+    }
+    DrawCheckbox(
+        ui,
+        m.selectAllCheck,
+        allState,
+        hover_.kind == HitKind::SelectAllCheckbox,
+        roundStrokeStyle_);
+
+    IDWriteTextFormat* tblHdrFmt = fontTblHeader115Semi_ ? fontTblHeader115Semi_ : ui.fontBadge;
+    const float hCy = (m.tableHeader.top + m.tableHeader.bottom) * 0.5f;
+
+    DrawCachedMiniTag(ui, tagGeo_, m.colNameX + 7.2f, hCy, Theme::TEXT_SECONDARY, roundStrokeStyle_);
+    DrawTextSingleLineTrimmed(
+        ui,
+        L"Tên bản sao lưu",
+        tblHdrFmt,
+        D2D1::RectF(m.colNameX + 18.0f, m.tableHeader.top, m.colNameX + m.colNameW - 6.0f, m.tableHeader.bottom),
+        Theme::TEXT_SECONDARY);
+
+    DrawMiniCalendarIcon(ui, m.colTimeX + 2.0f, hCy, Theme::TEXT_SECONDARY, roundStrokeStyle_);
+    DrawTextSingleLineTrimmed(
+        ui,
+        L"Thời gian tạo",
+        tblHdrFmt,
+        D2D1::RectF(m.colTimeX + 18.0f, m.tableHeader.top, m.colTimeX + m.colTimeW - 4.0f, m.tableHeader.bottom),
+        Theme::TEXT_SECONDARY);
+
+    icons::DrawShieldCheckMini(
+        ui,
+        D2D1::RectF(m.colTypeX + 6.0f, hCy - 5.5f, m.colTypeX + 17.0f, hCy + 5.5f),
+        Theme::TEXT_SECONDARY);
+    DrawTextSingleLineTrimmed(
+        ui,
+        L"Loại bảo vệ",
+        tblHdrFmt,
+        D2D1::RectF(m.colTypeX + 21.0f, m.tableHeader.top, m.colTypeX + m.colTypeW - 2.0f, m.tableHeader.bottom),
+        Theme::TEXT_SECONDARY);
+
+    DrawCachedRefreshArrow(ui, refreshGeo_, m.colActionX + 18.0f, hCy, 4.6f, 1.25f, Theme::TEXT_SECONDARY, roundStrokeStyle_);
+    DrawTextSingleLineTrimmed(
+        ui,
+        L"Thao tác",
+        tblHdrFmt,
+        D2D1::RectF(m.colActionX + 28.0f, m.tableHeader.top, m.colActionX + m.colActionW - 4.0f, m.tableHeader.bottom),
+        Theme::TEXT_SECONDARY);
+
+    // Scrollable Table Body (clipped with ALIASED mode — ZERO PushLayer!)
+    ui.rt->PushAxisAlignedClip(m.tableBodyViewport, D2D1_ANTIALIAS_MODE_ALIASED);
+
+    if (loadingList_ && restorePoints_.empty()) {
+        const float cy = (m.tableBodyViewport.top + m.tableBodyViewport.bottom) * 0.5f;
+        DrawTextSingleLineTrimmed(
+            ui,
+            L"Đang tải danh sách điểm khôi phục...",
+            fontRow13Semi_ ? fontRow13Semi_ : ui.fontBody,
+            D2D1::RectF(m.tableBodyViewport.left + 20.0f, cy - 22.0f, m.tableBodyViewport.right - 20.0f, cy + 2.0f),
+            Theme::TEXT_SECONDARY,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        DrawTextSingleLineTrimmed(
+            ui,
+            L"Đang truy vấn Windows Volume Shadow Copy (VSS)",
+            ui.fontSmall,
+            D2D1::RectF(m.tableBodyViewport.left + 20.0f, cy + 4.0f, m.tableBodyViewport.right - 20.0f, cy + 24.0f),
+            Theme::TEXT_MUTED,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    } else if (filteredIndices_.empty()) {
+        const float cy = (m.tableBodyViewport.top + m.tableBodyViewport.bottom) * 0.5f;
+        const float cx = (m.tableBodyViewport.left + m.tableBodyViewport.right) * 0.5f;
+        draw::FillCircle(ui, cx, cy - 34.0f, 20.0f, Theme::ICON_BOX_BG);
+        icons::DrawShieldCheckMini(
+            ui,
+            D2D1::RectF(cx - 9.0f, cy - 43.0f, cx + 9.0f, cy - 25.0f),
+            Theme::ICON_STROKE);
+        const std::wstring_view emptyTitle = restorePoints_.empty()
+            ? L"Chưa có điểm khôi phục nào trên máy."
+            : L"Không tìm thấy bản sao lưu phù hợp.";
+        const std::wstring_view emptySub = restorePoints_.empty()
+            ? L"Nhấn \"Tạo khôi phục\" để tạo điểm sao lưu Windows VSS trước khi tối ưu sâu."
+            : L"Thử nhập từ khóa khác hoặc xóa bộ lọc tìm kiếm.";
+        DrawTextSingleLineTrimmed(
+            ui,
+            emptyTitle,
+            fontRow13Semi_ ? fontRow13Semi_ : ui.fontBody,
+            D2D1::RectF(m.tableBodyViewport.left + 20.0f, cy - 6.0f, m.tableBodyViewport.right - 20.0f, cy + 16.0f),
+            Theme::TEXT_PRIMARY,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        DrawTextSingleLineTrimmed(
+            ui,
+            emptySub,
+            ui.fontSmall,
+            D2D1::RectF(m.tableBodyViewport.left + 20.0f, cy + 18.0f, m.tableBodyViewport.right - 20.0f, cy + 38.0f),
+            Theme::TEXT_MUTED,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    } else {
+        IDWriteTextFormat* nameFmt = fontRow13Semi_ ? fontRow13Semi_ : ui.fontBody;
+        IDWriteTextFormat* btnFmt = fontBtn12Semi_ ? fontBtn12Semi_ : ui.fontSmall;
+        const bool vssBusy = creatingPoint_ || deletingPoints_ || repairingVss_;
+
+        for (size_t pos = 0; pos < filteredIndices_.size(); ++pos) {
+            const D2D1_RECT_F rowR = ComputeTableRowRect(m, pos);
+            if (rowR.bottom < m.tableBodyViewport.top || rowR.top > m.tableBodyViewport.bottom) {
+                continue;
+            }
+
+            const RestorePointEntry& entry = restorePoints_[filteredIndices_[pos]];
+            const bool isSelected = (selectedSeqs_.find(entry.sequenceNumber) != selectedSeqs_.end());
+            const bool rowHovered = (activeModal_ == ActiveModal::None) &&
+                (hover_.index == static_cast<int>(pos)) &&
+                (hover_.kind == HitKind::RowBody || hover_.kind == HitKind::RowCheckbox || hover_.kind == HitKind::RowRestoreBtn);
+
+            if (rowHovered) {
+                const D2D1_COLOR_F hovBg = draw::ApplyContentAlpha(ui, Theme::ROW_HOVER);
+                if (hovBg.a > 0.001f) {
+                    ui.brush->SetColor(hovBg);
+                    ui.rt->FillRectangle(rowR, ui.brush);
+                }
+            } else if (isSelected) {
+                const D2D1_COLOR_F selBg = draw::ApplyContentAlpha(ui, Theme::WithAlpha(Theme::ROW_HOVER, 0.65f));
+                if (selBg.a > 0.001f) {
+                    ui.brush->SetColor(selBg);
+                    ui.rt->FillRectangle(rowR, ui.brush);
+                }
+            }
+
+            if (pos + 1 < filteredIndices_.size()) {
+                draw::DrawLine(
+                    ui,
+                    rowR.left + 10.0f,
+                    rowR.bottom - 0.5f,
+                    rowR.right - 10.0f,
+                    rowR.bottom - 0.5f,
+                    Theme::ROW_DIVIDER,
+                    1.0f);
+            }
+
+            const D2D1_RECT_F chkR = ComputeRowCheckboxRect(m, rowR);
+            DrawCheckbox(
+                ui,
+                chkR,
+                isSelected ? CheckboxState::Checked : CheckboxState::Unchecked,
+                hover_.kind == HitKind::RowCheckbox && hover_.index == static_cast<int>(pos),
+                roundStrokeStyle_);
+
+            const bool isVoltHybridEntry =
+                (entry.protectionType == L"VOLT + VSS") || (entry.protectionType == L"VOLT App");
+            const bool isOrphanVss = !entry.vssValid && !isVoltHybridEntry;
+
+            const std::wstring_view descText = entry.description.empty()
+                ? std::wstring_view(L"Điểm khôi phục hệ thống")
+                : std::wstring_view(entry.description);
+            if (!isOrphanVss) {
+                draw::DrawTextEllipsis(
+                    ui,
+                    descText,
+                    nameFmt,
+                    D2D1::RectF(m.colNameX + 2.0f, rowR.top, m.colNameX + m.colNameW - 10.0f, rowR.bottom),
+                    Theme::TEXT_PRIMARY,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                    false);
+            } else {
+                draw::DrawTextEllipsis(
+                    ui,
+                    descText,
+                    nameFmt,
+                    D2D1::RectF(m.colNameX + 2.0f, rowR.top + 5.0f, m.colNameX + m.colNameW - 10.0f, rowR.top + 27.0f),
+                    Theme::TEXT_PRIMARY,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                    false);
+                IDWriteTextFormat* warnSubFmt = fontCardSub105_ ? fontCardSub105_ : ui.fontBadge;
+                draw::DrawTextEllipsis(
+                    ui,
+                    L"Dữ liệu ảnh đĩa đã bị xóa — không thể khôi phục",
+                    warnSubFmt,
+                    D2D1::RectF(m.colNameX + 2.0f, rowR.top + 27.0f, m.colNameX + m.colNameW - 10.0f, rowR.bottom - 5.0f),
+                    Theme::VSS36_MISSING_TEXT,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                    false);
+            }
+
+            const std::wstring_view timeText = entry.creationTimeFormatted.empty()
+                ? std::wstring_view(L"—")
+                : std::wstring_view(entry.creationTimeFormatted);
+            DrawTextSingleLineTrimmed(
+                ui,
+                timeText,
+                ui.fontSmall,
+                D2D1::RectF(m.colTimeX + 2.0f, rowR.top, m.colTimeX + m.colTimeW - 6.0f, rowR.bottom),
+                Theme::TEXT_SECONDARY);
+
+            {
+                const float rcy = (rowR.top + rowR.bottom) * 0.5f;
+                const float pillH = 22.0f;
+                if (!isOrphanVss) {
+                    D2D1_COLOR_F pillBg = Theme::VSS45_PILL_WIN_VSS_BG;
+                    std::wstring_view typeLabel = L"Windows VSS";
+                    if (entry.protectionType == L"VOLT + VSS") {
+                        pillBg = Theme::VSS45_PILL_VOLT_VSS_BG;
+                        typeLabel = L"VOLT + VSS";
+                    } else if (entry.protectionType == L"VOLT App") {
+                        pillBg = Theme::VSS45_PILL_VOLT_APP_BG;
+                        typeLabel = L"VOLT App";
+                    } else if (entry.protectionType == L"Windows VSS") {
+                        pillBg = Theme::VSS45_PILL_WIN_VSS_BG;
+                        typeLabel = L"Windows VSS";
+                    } else if (entry.isVoltCreated) {
+                        pillBg = Theme::VSS45_PILL_VOLT_APP_BG;
+                        typeLabel = entry.protectionType.empty()
+                            ? std::wstring_view(L"VOLT App")
+                            : std::wstring_view(entry.protectionType);
+                    } else if (!entry.protectionType.empty()) {
+                        pillBg = Theme::VSS45_PILL_WIN_VSS_BG;
+                        typeLabel = entry.protectionType;
+                    }
+
+                    const float pillW = (std::min)(108.0f, m.colTypeW - 10.0f);
+                    const float pillX = m.colTypeX + (m.colTypeW - pillW) * 0.5f;
+                    const D2D1_RECT_F pillR = D2D1::RectF(pillX, rcy - pillH * 0.5f, pillX + pillW, rcy + pillH * 0.5f);
+                    draw::FillRoundRect(ui, pillR, pillH * 0.5f, pillBg);
+                    IDWriteTextFormat* badgeFmt = fontBadge11Bold_ ? fontBadge11Bold_ : ui.fontBadge;
+                    draw::DrawTextEllipsis(
+                        ui,
+                        typeLabel,
+                        badgeFmt,
+                        D2D1::RectF(pillR.left + 6.0f, pillR.top, pillR.right - 6.0f, pillR.bottom),
+                        Theme::VSS45_PILL_TEXT,
+                        DWRITE_TEXT_ALIGNMENT_CENTER,
+                        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                        false);
+                } else {
+                    const float pillW = (std::min)(114.0f, m.colTypeW - 8.0f);
+                    const float pillX = m.colTypeX + (m.colTypeW - pillW) * 0.5f;
+                    const D2D1_RECT_F pillR = D2D1::RectF(pillX, rcy - pillH * 0.5f, pillX + pillW, rcy + pillH * 0.5f);
+                    draw::FillRoundRect(ui, pillR, Theme::RADIUS_BADGE, Theme::RISK_WARN_BG);
+                    draw::DrawRoundRect(ui, pillR, Theme::RADIUS_BADGE, Theme::VSS_BADGE_BORDER, 1.0f);
+                    draw::FillCircle(ui, pillR.left + 9.0f, rcy, 3.0f, Theme::VSS36_MISSING_TEXT);
+                    const std::wstring_view missLbl = entry.vssStatusLabel.empty()
+                        ? std::wstring_view(L"Thiếu tệp VSS")
+                        : std::wstring_view(entry.vssStatusLabel);
+                    draw::DrawTextEllipsis(
+                        ui,
+                        missLbl,
+                        ui.fontBadge,
+                        D2D1::RectF(pillR.left + 15.0f, pillR.top, pillR.right - 5.0f, pillR.bottom),
+                        Theme::VSS36_MISSING_TEXT,
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                        false);
+                }
+            }
+
+            const D2D1_RECT_F restBtn = ComputeRowRestoreBtnRect(m, rowR);
+            const bool btnHov = !vssBusy && hover_.kind == HitKind::RowRestoreBtn && hover_.index == static_cast<int>(pos);
+            const bool btnPrs = !vssBusy && pressed_.kind == HitKind::RowRestoreBtn && pressed_.index == static_cast<int>(pos);
+            if (!isOrphanVss) {
+                DrawWhiteSecondaryButton(ui, restBtn, 8.0f, btnHov, btnPrs, !vssBusy, L"Khôi phục", btnFmt);
+            } else {
+                const D2D1_COLOR_F bg = vssBusy
+                    ? Theme::BG_SURFACE_SUBTLE
+                    : ((btnHov || btnPrs) ? Theme::RISK_WARN_BG : Theme::BG_CARD);
+                const D2D1_COLOR_F bd = vssBusy ? Theme::BORDER_DEFAULT : Theme::VSS_BADGE_BORDER;
+                const D2D1_COLOR_F tx = vssBusy
+                    ? Theme::TEXT_MUTED
+                    : ((btnHov || btnPrs) ? Theme::VSS36_MISSING_TEXT : Theme::TEXT_SECONDARY);
+                draw::FillRoundRect(ui, restBtn, 8.0f, bg);
+                draw::DrawRoundRect(ui, restBtn, 8.0f, bd, 1.0f);
+                DrawTextSingleLineTrimmed(
+                    ui,
+                    L"Khôi phục",
+                    btnFmt,
+                    restBtn,
+                    tx,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            }
+        }
+    }
+
+    if (brBottomFade_ && m.maxScroll > 0.5f) {
+        const float rem = m.maxScroll - scroll_.CurrentY();
+        if (rem > 1.0f) {
+            const float strength = (std::clamp)(rem / kBottomFadeH, 0.0f, 1.0f) *
+                                   (std::clamp)(ui.contentAlpha, 0.0f, 1.0f);
+            if (strength > 0.005f) {
+                const D2D1_RECT_F fadeR = D2D1::RectF(
+                    m.tableBodyViewport.left,
+                    (std::max)(m.tableBodyViewport.top, m.tableBodyViewport.bottom - kBottomFadeH),
+                    m.tableBodyViewport.right,
+                    m.tableBodyViewport.bottom);
+                brBottomFade_->SetStartPoint(D2D1::Point2F(fadeR.left, fadeR.top));
+                brBottomFade_->SetEndPoint(D2D1::Point2F(fadeR.left, fadeR.bottom));
+                brBottomFade_->SetOpacity(strength);
+                ui.rt->FillRectangle(fadeR, brBottomFade_);
+            }
+        }
+    }
+
+    ui.rt->PopAxisAlignedClip();
+
+    RenderScrollbar(ui, m.scrollThumbRect, m.maxScroll, draggingScrollbar_,
+                    hover_.kind == HitKind::ScrollbarThumb);
+    draw::DrawRoundRect(ui, m.tableFrame, tblR, Theme::BORDER_DEFAULT, 1.0f);
+}
+
+void SettingsView::RenderScrollbar(const UiResources& ui,
+                                   const D2D1_RECT_F& thumbRect,
+                                   float maxScroll,
+                                   bool dragging,
+                                   bool hovered) const {
+    if (maxScroll <= 0.5f) {
+        return;
+    }
+    const bool expanded = dragging || hovered;
+    const float w = expanded ? kScrollbarHoverW : kScrollbarW;
+    const D2D1_RECT_F drawR = D2D1::RectF(
+        thumbRect.right - w,
+        thumbRect.top,
+        thumbRect.right,
+        thumbRect.bottom);
+    const D2D1_COLOR_F col = dragging
+        ? Theme::SCROLL_THUMB_DRAG
+        : (hovered ? Theme::SCROLL_THUMB_HOVER : Theme::SCROLL_THUMB);
+    draw::FillRoundRect(ui, drawR, w * 0.5f, col);
+}
+
+void SettingsView::RenderActiveModal(const UiResources& ui,
+                                     const D2D1_RECT_F& bounds,
+                                     const LayoutMetrics& m) const {
+    // Solid translucent light scrim (Theme::MODAL_SCRIM_LIGHT — ZERO PushLayer!)
+    const D2D1_COLOR_F scrimCol = draw::ApplyContentAlpha(ui, Theme::MODAL_SCRIM_LIGHT);
+    if (scrimCol.a > 0.001f) {
+        ui.brush->SetColor(scrimCol);
+        ui.rt->FillRectangle(bounds, ui.brush);
+    }
+
+    switch (activeModal_) {
+        case ActiveModal::CreateRestore:
+            RenderCreateRestoreModal(ui, m);
+            break;
+        case ActiveModal::ConfirmRestore:
+            RenderConfirmRestoreModal(ui, m);
+            break;
+        case ActiveModal::ConfirmDefaults:
+            RenderConfirmDefaultsModal(ui, m);
+            break;
+        case ActiveModal::VssOrphanInfo:
+            RenderVssOrphanInfoModal(ui, m);
+            break;
+        default:
+            break;
+    }
+}
+
+void SettingsView::RenderCreateRestoreModal(const UiResources& ui, const LayoutMetrics& m) const {
+    const D2D1_RECT_F& mr = m.modalRect;
+    RenderElevatedCard(ui, mr, 16.0f);
+
+    const float ix = mr.left + 22.0f;
+    const float ir = mr.right - 22.0f;
+
+    IDWriteTextFormat* titleFmt = fontModalTitle16Bold_ ? fontModalTitle16Bold_ : ui.fontHeading;
+    DrawTextSingleLineTrimmed(
+        ui,
+        L"Tạo điểm khôi phục mới",
+        titleFmt,
+        D2D1::RectF(ix, mr.top + 18.0f, ir, mr.top + 42.0f),
+        Theme::TITLE_GENZ);
+
+    DrawTextSingleLineTrimmed(
+        ui,
+        L"Nhập tên gợi nhớ (tiếng Việt không dấu, không ký tự đặc biệt).",
+        ui.fontSmall,
+        D2D1::RectF(ix, mr.top + 44.0f, ir, mr.top + 64.0f),
+        Theme::TEXT_SECONDARY);
+
+    const float divY = mr.top + 76.0f;
+    draw::DrawLine(ui, mr.left + 1.0f, divY, mr.right - 1.0f, divY, Theme::DIVIDER_SOFT, 1.0f);
+
+    // Interactive Direct2D text input box
+    const bool isValid = !TrimSpaces(createNameInput_).empty();
+    const D2D1_COLOR_F inputBorder = isValid ? Theme::ACCENT_PRIMARY : Theme::RISK_DANGER_TEXT;
+    draw::FillRoundRect(ui, m.modalInputRect, 10.0f, Theme::BG_CARD);
+    draw::DrawRoundRect(ui, m.modalInputRect, 10.0f, inputBorder, 1.5f);
+
+    const D2D1_RECT_F textArea = D2D1::RectF(
+        m.modalInputRect.left + 12.0f,
+        m.modalInputRect.top + 2.0f,
+        m.modalInputRect.right - 12.0f,
+        m.modalInputRect.bottom - 2.0f);
+    IDWriteTextFormat* inputFmt = fontRow13Semi_ ? fontRow13Semi_ : ui.fontBody;
+    const float maxTextW = (std::max)(20.0f, textArea.right - textArea.left);
+    const float measuredW = createNameInput_.empty()
+        ? 0.0f
+        : draw::MeasureTextWidth(ui, createNameInput_, inputFmt, maxTextW);
+
+    if (createSelectAll_ && !createNameInput_.empty()) {
+        const float selW = (std::min)(maxTextW, measuredW + 2.0f);
+        draw::FillRoundRect(
+            ui,
+            D2D1::RectF(textArea.left - 2.0f, m.modalInputRect.top + 8.0f,
+                        textArea.left + selW, m.modalInputRect.bottom - 8.0f),
+            4.0f,
+            Theme::ACCENT_SOFT_BG);
+    }
+
+    if (createNameInput_.empty()) {
+        DrawTextSingleLineTrimmed(
+            ui,
+            L"Ví dụ: VOLT_Engine_Backup",
+            ui.fontBody,
+            textArea,
+            Theme::TEXT_MUTED);
+    } else {
+        DrawTextSingleLineTrimmed(
+            ui,
+            createNameInput_,
+            inputFmt,
+            textArea,
+            Theme::TEXT_PRIMARY);
+    }
+
+    // Blinking caret ONLY while CreateRestore modal is open
+    if (caretVisible_ && !createSelectAll_) {
+        const float icy = (m.modalInputRect.top + m.modalInputRect.bottom) * 0.5f;
+        const float caretX = (std::min)(textArea.right - 1.0f, textArea.left + measuredW + 1.0f);
+        draw::DrawLine(ui, caretX, icy - 9.0f, caretX, icy + 9.0f, Theme::ACCENT_PRIMARY, 1.6f);
+    }
+
+    // Live validation status + N/48 counter
+    const float statusTop = m.modalInputRect.bottom + 8.0f;
+    const float statusBot = statusTop + 20.0f;
+    const std::wstring_view statusMsg = isValid
+        ? std::wstring_view(L"✓ Tên hợp lệ (không dấu)")
+        : std::wstring_view(L"Vui lòng nhập tên điểm khôi phục");
+    DrawTextSingleLineTrimmed(
+        ui,
+        statusMsg,
+        ui.fontSmall,
+        D2D1::RectF(ix, statusTop, ir - 56.0f, statusBot),
+        isValid ? Theme::LOG_OK_TEXT : Theme::LOG_ERR_TEXT);
+
+    const std::wstring lenStr = std::to_wstring(createNameInput_.size()) + L"/" + std::to_wstring(kMaxRestoreNameLen);
+    DrawTextSingleLineTrimmed(
+        ui,
+        lenStr,
+        ui.fontSmall,
+        D2D1::RectF(ir - 54.0f, statusTop, ir, statusBot),
+        (createNameInput_.size() >= kMaxRestoreNameLen) ? Theme::RISK_WARN_TEXT : Theme::TEXT_MUTED,
+        DWRITE_TEXT_ALIGNMENT_TRAILING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+    // Bottom 2 buttons: Hủy | Tạo khôi phục ngay (ACCENT_PRIMARY -> PRIMARY_BTN_END_CYAN)
+    IDWriteTextFormat* btnFmt = fontBtn12Semi_ ? fontBtn12Semi_ : ui.fontSmall;
+    DrawWhiteSecondaryButton(
+        ui,
+        m.modalCancelRect,
+        10.0f,
+        hover_.kind == HitKind::ModalCancel,
+        pressed_.kind == HitKind::ModalCancel,
+        true,
+        L"Hủy",
+        btnFmt);
+
+    const bool canSubmit = isValid && !creatingPoint_;
+    if (canSubmit) {
+        ID2D1LinearGradientBrush* br = (hover_.kind == HitKind::ModalConfirm || pressed_.kind == HitKind::ModalConfirm)
+            ? brPrimaryCyanHover_
+            : brPrimaryCyan_;
+        FillRoundRectCachedHoriz(ui, br, m.modalConfirmRect, 10.0f, Theme::ACCENT_PRIMARY);
+        DrawTextSingleLineTrimmed(
+            ui,
+            L"Tạo khôi phục ngay",
+            btnFmt,
+            m.modalConfirmRect,
+            Theme::TEXT_ON_ACCENT,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    } else {
+        draw::FillRoundRect(ui, m.modalConfirmRect, 10.0f, Theme::BG_SURFACE_SUBTLE);
+        draw::DrawRoundRect(ui, m.modalConfirmRect, 10.0f, Theme::BORDER_DEFAULT, 1.0f);
+        DrawTextSingleLineTrimmed(
+            ui,
+            L"Tạo khôi phục ngay",
+            btnFmt,
+            m.modalConfirmRect,
+            Theme::TEXT_MUTED,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    }
+}
+
+void SettingsView::RenderConfirmRestoreModal(const UiResources& ui, const LayoutMetrics& m) const {
+    const D2D1_RECT_F& mr = m.modalRect;
+    RenderElevatedCard(ui, mr, 16.0f);
+
+    const float ix = mr.left + 22.0f;
+    const float ir = mr.right - 22.0f;
+
+    const float hdrCy = mr.top + 31.0f;
+    icons::DrawWarnTriangleMini(
+        ui,
+        D2D1::RectF(ix, hdrCy - 8.0f, ix + 16.0f, hdrCy + 8.0f),
+        Theme::RISK_WARN_ICON);
+
+    IDWriteTextFormat* titleFmt = fontModalTitle16Bold_ ? fontModalTitle16Bold_ : ui.fontHeading;
+    DrawTextSingleLineTrimmed(
+        ui,
+        L"Xác nhận khôi phục hệ thống",
+        titleFmt,
+        D2D1::RectF(ix + 24.0f, mr.top + 18.0f, ir, mr.top + 44.0f),
+        Theme::TITLE_GENZ);
+
+    const float divY = mr.top + 56.0f;
+    draw::DrawLine(ui, mr.left + 1.0f, divY, mr.right - 1.0f, divY, Theme::DIVIDER_SOFT, 1.0f);
+
+    // Backup detail summary box (name, creation time, #seq)
+    const D2D1_RECT_F sumBox = D2D1::RectF(ix, divY + 14.0f, ir, divY + 78.0f);
+    draw::FillRoundRect(ui, sumBox, 10.0f, Theme::BG_CARD_TINT);
+    draw::DrawRoundRect(ui, sumBox, 10.0f, Theme::BORDER_DEFAULT, 1.0f);
+
+    const std::wstring seqBadge = L"#" + std::to_wstring(pendingRestoreEntry_.sequenceNumber);
+    const D2D1_RECT_F seqPill = D2D1::RectF(sumBox.right - 66.0f, sumBox.top + 10.0f,
+                                            sumBox.right - 12.0f, sumBox.top + 30.0f);
+    draw::DrawPastelBadge(
+        ui,
+        seqPill,
+        seqBadge,
+        Theme::HEADER_PILL_BG,
+        Theme::HEADER_PILL_BORDER,
+        Theme::HEADER_PILL_TEXT,
+        Theme::RADIUS_BADGE);
+
+    const std::wstring_view descText = pendingRestoreEntry_.description.empty()
+        ? std::wstring_view(L"Điểm khôi phục hệ thống")
+        : std::wstring_view(pendingRestoreEntry_.description);
+    draw::DrawTextEllipsis(
+        ui,
+        descText,
+        fontRow13Semi_ ? fontRow13Semi_ : ui.fontBody,
+        D2D1::RectF(sumBox.left + 12.0f, sumBox.top + 9.0f, seqPill.left - 8.0f, sumBox.top + 31.0f),
+        Theme::TITLE_GENZ,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false);
+
+    const std::wstring statusLabel = !pendingRestoreEntry_.protectionType.empty()
+        ? pendingRestoreEntry_.protectionType
+        : (pendingRestoreEntry_.vssValid ? std::wstring(L"Hợp lệ (VSS OK)") : std::wstring(L"Thiếu tệp VSS"));
+    const std::wstring timeLine = L"Thời gian tạo: " +
+        (pendingRestoreEntry_.creationTimeFormatted.empty() ? std::wstring(L"—") : pendingRestoreEntry_.creationTimeFormatted) +
+        L"  •  " + statusLabel;
+    draw::DrawTextEllipsis(
+        ui,
+        timeLine,
+        ui.fontSmall,
+        D2D1::RectF(sumBox.left + 12.0f, sumBox.top + 35.0f, sumBox.right - 12.0f, sumBox.bottom - 8.0f),
+        Theme::TEXT_SECONDARY,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false);
+
+    // Reboot warning text
+    draw::DrawTextClipped(
+        ui,
+        L"Máy tính sẽ tự động khởi động lại để khôi phục về mốc này. Hãy lưu các tệp đang làm việc trước khi tiếp tục.",
+        ui.fontBody,
+        D2D1::RectF(ix, sumBox.bottom + 14.0f, ir, m.modalCancelRect.top - 12.0f),
+        Theme::TEXT_SECONDARY,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+        true);
+
+    IDWriteTextFormat* btnFmt = fontBtn12Semi_ ? fontBtn12Semi_ : ui.fontSmall;
+    DrawWhiteSecondaryButton(
+        ui,
+        m.modalCancelRect,
+        10.0f,
+        hover_.kind == HitKind::ModalCancel,
+        pressed_.kind == HitKind::ModalCancel,
+        true,
+        L"Hủy",
+        btnFmt);
+
+    DrawSoftDangerButton(
+        ui,
+        m.modalConfirmRect,
+        10.0f,
+        hover_.kind == HitKind::ModalConfirm,
+        pressed_.kind == HitKind::ModalConfirm,
+        true,
+        L"Khôi phục & Khởi động lại",
+        btnFmt);
+}
+
+void SettingsView::RenderConfirmDefaultsModal(const UiResources& ui, const LayoutMetrics& m) const {
+    const D2D1_RECT_F& mr = m.modalRect;
+    RenderElevatedCard(ui, mr, 16.0f);
+
+    const float ix = mr.left + 22.0f;
+    const float ir = mr.right - 22.0f;
+
+    const float hdrCy = mr.top + 31.0f;
+    icons::DrawShieldAlertMini(
+        ui,
+        D2D1::RectF(ix, hdrCy - 8.0f, ix + 16.0f, hdrCy + 8.0f),
+        Theme::RISK_DANGER_TEXT);
+
+    IDWriteTextFormat* hdrFmt = fontModalTitle16Bold_ ? fontModalTitle16Bold_ : ui.fontHeading;
+    DrawTextSingleLineTrimmed(
+        ui,
+        L"Khôi phục mặc định toàn bộ?",
+        hdrFmt,
+        D2D1::RectF(ix + 24.0f, mr.top + 18.0f, ir, mr.top + 44.0f),
+        Theme::TITLE_GENZ);
+
+    const float divY = mr.top + 54.0f;
+    draw::DrawLine(ui, mr.left + 1.0f, divY, mr.right - 1.0f, divY, Theme::DIVIDER_SOFT, 1.0f);
+
+    const std::wstring confirmBody =
+        std::wstring(kAppBrandName) +
+        L" sẽ hoàn tác toàn bộ các tối ưu Registry & Dịch vụ đã áp dụng về trạng thái nguyên bản của Windows từ bản sao lưu gốc. Bạn có chắc chắn muốn tiếp tục?";
+    draw::DrawTextClipped(
+        ui,
+        confirmBody,
+        ui.fontBody,
+        D2D1::RectF(ix, divY + 14.0f, ir, m.modalCancelRect.top - 14.0f),
+        Theme::TEXT_SECONDARY,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+        true);
+
+    IDWriteTextFormat* btnFmt = fontBtn12Semi_ ? fontBtn12Semi_ : ui.fontSmall;
+    DrawWhiteSecondaryButton(
+        ui,
+        m.modalCancelRect,
+        10.0f,
+        hover_.kind == HitKind::ModalCancel,
+        pressed_.kind == HitKind::ModalCancel,
+        true,
+        L"Hủy bỏ",
+        btnFmt);
+
+    DrawSoftDangerButton(
+        ui,
+        m.modalConfirmRect,
+        10.0f,
+        hover_.kind == HitKind::ModalConfirm,
+        pressed_.kind == HitKind::ModalConfirm,
+        true,
+        L"Xác nhận khôi phục",
+        btnFmt);
+}
+
+void SettingsView::RenderVssOrphanInfoModal(const UiResources& ui, const LayoutMetrics& m) const {
+    const D2D1_RECT_F& mr = m.modalRect;
+    RenderElevatedCard(ui, mr, 16.0f);
+
+    const float ix = mr.left + 22.0f;
+    const float ir = mr.right - 22.0f;
+
+    const float hdrCy = mr.top + 31.0f;
+    icons::DrawWarnTriangleMini(
+        ui,
+        D2D1::RectF(ix, hdrCy - 8.0f, ix + 16.0f, hdrCy + 8.0f),
+        Theme::VSS36_MISSING_TEXT);
+
+    IDWriteTextFormat* hdrFmt = fontModalTitle16Bold_ ? fontModalTitle16Bold_ : ui.fontHeading;
+    draw::DrawTextEllipsis(
+        ui,
+        L"Thiếu tệp ảnh VSS (Lỗi 0x80042308)",
+        hdrFmt,
+        D2D1::RectF(ix + 24.0f, mr.top + 18.0f, ir, mr.top + 44.0f),
+        Theme::TITLE_GENZ,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false);
+
+    const float divY = mr.top + 56.0f;
+    draw::DrawLine(ui, mr.left + 1.0f, divY, mr.right - 1.0f, divY, Theme::DIVIDER_SOFT, 1.0f);
+
+    // Orphan restore point detail box
+    const D2D1_RECT_F sumBox = D2D1::RectF(ix, divY + 12.0f, ir, divY + 72.0f);
+    draw::FillRoundRect(ui, sumBox, 10.0f, Theme::BG_CARD_TINT);
+    draw::DrawRoundRect(ui, sumBox, 10.0f, Theme::VSS_BADGE_BORDER, 1.0f);
+
+    const D2D1_RECT_F warnPill = D2D1::RectF(
+        sumBox.right - 104.0f, sumBox.top + 9.0f,
+        sumBox.right - 10.0f, sumBox.top + 29.0f);
+    draw::FillRoundRect(ui, warnPill, Theme::RADIUS_BADGE, Theme::RISK_WARN_BG);
+    draw::DrawRoundRect(ui, warnPill, Theme::RADIUS_BADGE, Theme::VSS_BADGE_BORDER, 1.0f);
+    draw::DrawTextEllipsis(
+        ui,
+        L"Thiếu tệp VSS",
+        ui.fontBadge,
+        warnPill,
+        Theme::VSS36_MISSING_TEXT,
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false);
+
+    const std::wstring_view descText = pendingRestoreEntry_.description.empty()
+        ? std::wstring_view(L"Điểm khôi phục hệ thống")
+        : std::wstring_view(pendingRestoreEntry_.description);
+    draw::DrawTextEllipsis(
+        ui,
+        descText,
+        fontRow13Semi_ ? fontRow13Semi_ : ui.fontBody,
+        D2D1::RectF(sumBox.left + 12.0f, sumBox.top + 8.0f, warnPill.left - 8.0f, sumBox.top + 30.0f),
+        Theme::TITLE_GENZ,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false);
+
+    const std::wstring metaLine = L"Thời gian tạo: " +
+        (pendingRestoreEntry_.creationTimeFormatted.empty() ? std::wstring(L"—") : pendingRestoreEntry_.creationTimeFormatted) +
+        L"  •  #" + std::to_wstring(pendingRestoreEntry_.sequenceNumber);
+    draw::DrawTextEllipsis(
+        ui,
+        metaLine,
+        ui.fontSmall,
+        D2D1::RectF(sumBox.left + 12.0f, sumBox.top + 33.0f, sumBox.right - 12.0f, sumBox.bottom - 7.0f),
+        Theme::TEXT_SECONDARY,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false);
+
+    // Clear 0x80042308 explanation & guidance
+    draw::DrawTextClipped(
+        ui,
+        L"Mốc khôi phục này đã mất tệp ảnh Shadow Volume — lỗi 0x80042308. Hãy chọn mốc \"Hợp lệ (VSS OK)\" khác hoặc dùng \"Khôi phục gốc 100%\" của VOLT Engine.",
+        ui.fontBody,
+        D2D1::RectF(ix, sumBox.bottom + 12.0f, ir, m.modalCancelRect.top - 10.0f),
+        Theme::TEXT_SECONDARY,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+        true);
+
+    IDWriteTextFormat* btnFmt = fontBtn12Semi_ ? fontBtn12Semi_ : ui.fontSmall;
+    DrawWhiteSecondaryButton(
+        ui,
+        m.modalCancelRect,
+        10.0f,
+        hover_.kind == HitKind::ModalCancel,
+        pressed_.kind == HitKind::ModalCancel,
+        true,
+        L"Đóng",
+        btnFmt);
+
+    ID2D1LinearGradientBrush* br = (hover_.kind == HitKind::ModalConfirm || pressed_.kind == HitKind::ModalConfirm)
+        ? brPrimaryCyanHover_
+        : brPrimaryCyan_;
+    FillRoundRectCachedHoriz(ui, br, m.modalConfirmRect, 10.0f, Theme::ACCENT_PRIMARY);
+    DrawTextSingleLineTrimmed(
+        ui,
+        L"Khôi phục gốc 100%",
+        btnFmt,
+        m.modalConfirmRect,
+        Theme::TEXT_ON_ACCENT,
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+}
+
+bool SettingsView::OnMouseMove(float x, float y, const D2D1_RECT_F& bounds) {
+    lastBounds_ = bounds;
+    hasLastBounds_ = true;
+    lastMouseX_ = x;
+    lastMouseY_ = y;
+
+    const LayoutMetrics m = ComputeLayout(bounds);
+    scroll_.SetMaxScroll(m.maxScroll);
+    logScroll_.SetMaxScroll(m.logMaxScroll);
+
+    if (draggingLogScrollbar_) {
+        if (leftSubTab_ == 2 && m.logMaxScroll > 0.5f) {
+            const float trackH = m.logScrollTrack.bottom - m.logScrollTrack.top;
+            const float thumbH = m.logScrollThumb.bottom - m.logScrollThumb.top;
+            const float travel = (std::max)(1.0f, trackH - thumbH);
+            const float newTop = (std::clamp)(
+                y - logScrollbarDragOffsetY_,
+                m.logScrollTrack.top,
+                m.logScrollTrack.top + travel);
+            logScroll_.SetDragTarget(((newTop - m.logScrollTrack.top) / travel) * m.logMaxScroll);
+            return true;
+        }
+        draggingLogScrollbar_ = false;
+        return true;
+    }
+
+    if (draggingScrollbar_) {
+        if (m.maxScroll > 0.5f) {
+            const float trackH = m.scrollTrackRect.bottom - m.scrollTrackRect.top;
+            const float thumbH = m.scrollThumbRect.bottom - m.scrollThumbRect.top;
+            const float travel = (std::max)(1.0f, trackH - thumbH);
+            const float newThumbTop = (std::clamp)(
+                y - scrollbarDragOffsetY_,
+                m.scrollTrackRect.top,
+                m.scrollTrackRect.top + travel);
+            const float ratio = (newThumbTop - m.scrollTrackRect.top) / travel;
+            scroll_.SetDragTarget(ratio * m.maxScroll);
+            return true;
+        }
+        draggingScrollbar_ = false;
+        return true;
+    }
+
+    const HitResult nextHover = HitTest(x, y, m);
+    if (nextHover != hover_) {
+        hover_ = nextHover;
+        return true;
+    }
+    return false;
+}
+
+bool SettingsView::OnMouseDown(float x, float y, const D2D1_RECT_F& bounds) {
+    lastBounds_ = bounds;
+    hasLastBounds_ = true;
+    lastMouseX_ = x;
+    lastMouseY_ = y;
+
+    const LayoutMetrics m = ComputeLayout(bounds);
+    scroll_.SetMaxScroll(m.maxScroll);
+    logScroll_.SetMaxScroll(m.logMaxScroll);
+
+    const HitResult hit = HitTest(x, y, m);
+    hover_ = hit;
+    pressed_ = hit;
+
+    if (activeModal_ != ActiveModal::None) {
+        if (hit.kind == HitKind::ModalBackdrop) {
+            activeModal_ = ActiveModal::None;
+            createSelectAll_ = false;
+            pressed_ = {};
+            hover_ = HitTest(x, y, m);
+            return true;
+        }
+        if (hit.kind == HitKind::ModalInput) {
+            createSelectAll_ = false;
+            caretBlinkElapsed_ = 0.0f;
+            caretVisible_ = true;
+            return true;
+        }
+        return hit.kind != HitKind::None;
+    }
+
+    const bool nextSearchFocus = (hit.kind == HitKind::SearchBox || hit.kind == HitKind::SearchClear);
+    const bool focusChanged = (searchFocused_ != nextSearchFocus);
+    searchFocused_ = nextSearchFocus;
+
+    if (hit.kind == HitKind::LogScrollbarThumb && m.logMaxScroll > 0.5f) {
+        draggingLogScrollbar_ = true;
+        logScrollbarDragOffsetY_ = y - m.logScrollThumb.top;
+        return true;
+    }
+    if (hit.kind == HitKind::LogScrollbarTrack && m.logMaxScroll > 0.5f) {
+        const float trackH = m.logScrollTrack.bottom - m.logScrollTrack.top;
+        const float thumbH = m.logScrollThumb.bottom - m.logScrollThumb.top;
+        const float travel = (std::max)(1.0f, trackH - thumbH);
+        const float newTop = (std::clamp)(
+            y - thumbH * 0.5f,
+            m.logScrollTrack.top,
+            m.logScrollTrack.top + travel);
+        logScroll_.SetDragTarget(((newTop - m.logScrollTrack.top) / travel) * m.logMaxScroll);
+        draggingLogScrollbar_ = true;
+        logScrollbarDragOffsetY_ = thumbH * 0.5f;
+        return true;
+    }
+
+    if (hit.kind == HitKind::ScrollbarThumb && m.maxScroll > 0.5f) {
+        draggingScrollbar_ = true;
+        scrollbarDragOffsetY_ = y - m.scrollThumbRect.top;
+        return true;
+    }
+
+    if (hit.kind == HitKind::ScrollbarTrack && m.maxScroll > 0.5f) {
+        const float trackH = m.scrollTrackRect.bottom - m.scrollTrackRect.top;
+        const float thumbH = m.scrollThumbRect.bottom - m.scrollThumbRect.top;
+        const float travel = (std::max)(1.0f, trackH - thumbH);
+        const float newThumbTop = (std::clamp)(
+            y - thumbH * 0.5f,
+            m.scrollTrackRect.top,
+            m.scrollTrackRect.top + travel);
+        const float ratio = (newThumbTop - m.scrollTrackRect.top) / travel;
+        scroll_.SetDragTarget(ratio * m.maxScroll);
+        draggingScrollbar_ = true;
+        scrollbarDragOffsetY_ = thumbH * 0.5f;
+        return true;
+    }
+
+    return focusChanged || (hit.kind != HitKind::None);
+}
+
+bool SettingsView::OnMouseUp(float x, float y, const D2D1_RECT_F& bounds) {
+    lastBounds_ = bounds;
+    hasLastBounds_ = true;
+    lastMouseX_ = x;
+    lastMouseY_ = y;
+
+    const LayoutMetrics m = ComputeLayout(bounds);
+    scroll_.SetMaxScroll(m.maxScroll);
+    logScroll_.SetMaxScroll(m.logMaxScroll);
+
+    if (draggingLogScrollbar_) {
+        draggingLogScrollbar_ = false;
+        pressed_ = {};
+        hover_ = HitTest(x, y, m);
+        return true;
+    }
+    if (draggingScrollbar_) {
+        draggingScrollbar_ = false;
+        pressed_ = {};
+        hover_ = HitTest(x, y, m);
+        return true;
+    }
+
+    const HitResult releaseHit = HitTest(x, y, m);
+    const HitResult downHit = pressed_;
+    pressed_ = {};
+    hover_ = releaseHit;
+
+    if (downHit.kind == HitKind::None || downHit != releaseHit) {
+        return downHit.kind != HitKind::None;
+    }
+
+    switch (releaseHit.kind) {
+        case HitKind::ModalCancel:
+            activeModal_ = ActiveModal::None;
+            createSelectAll_ = false;
+            hover_ = HitTest(x, y, m);
+            return true;
+
+        case HitKind::ModalConfirm:
+            if (activeModal_ == ActiveModal::CreateRestore) {
+                SubmitCreateRestoreModal();
+            } else if (activeModal_ == ActiveModal::ConfirmRestore) {
+                ExecuteRestoreSequenceConfirm();
+            } else if (activeModal_ == ActiveModal::ConfirmDefaults) {
+                ExecuteRestoreDefaultsConfirm();
+            } else if (activeModal_ == ActiveModal::VssOrphanInfo) {
+                activeModal_ = ActiveModal::ConfirmDefaults;
+                hover_ = HitTest(x, y, ComputeLayout(bounds));
+                return true;
+            }
+            hover_ = HitTest(x, y, m);
+            return true;
+
+        case HitKind::LeftSubTab:
+            SetLeftSubTab(releaseHit.index);
+            hover_ = HitTest(x, y, ComputeLayout(bounds));
+            return true;
+
+        case HitKind::SettingRow:
+            ToggleSettingAt(releaseHit.index);
+            return true;
+
+        case HitKind::BtnSignOut:
+            if (onSignOut_) {
+                onSignOut_();
+            }
+            return true;
+
+        case HitKind::BtnOpenLegal:
+            if (onOpenLegal_) {
+                onOpenLegal_();
+            }
+            return true;
+
+        case HitKind::BtnExportProfile:
+            if (!profileBusy_ && onExportProfile_) {
+                onExportProfile_();
+            }
+            return true;
+
+        case HitKind::BtnImportProfile:
+            if (!profileBusy_ && onImportProfile_) {
+                onImportProfile_();
+            }
+            return true;
+
+        case HitKind::BtnAllocateVss10:
+            if (!repairingVss_ && !creatingPoint_ && !deletingPoints_ && onAllocateVss10_) {
+                onAllocateVss10_();
+            }
+            return true;
+
+        case HitKind::BtnQuickClean:
+            if (!cleaningTemp_ && onQuickCleanTemp_) {
+                onQuickCleanTemp_();
+            }
+            return true;
+
+        case HitKind::BtnOpenConfig:
+        case HitKind::BtnOpenLogsFolder:
+            if (onOpenConfigFolder_) {
+                onOpenConfigFolder_();
+            }
+            return true;
+
+        case HitKind::BtnRestoreDefaults:
+            activeModal_ = ActiveModal::ConfirmDefaults;
+            searchFocused_ = false;
+            hover_ = HitTest(x, y, ComputeLayout(bounds));
+            return true;
+
+        case HitKind::BtnRefreshLogs:
+            if (onRefreshLogs_) {
+                onRefreshLogs_();
+            }
+            return true;
+
+        case HitKind::BtnClearLogsAndCache:
+            if (onClearLogsAndCache_) {
+                onClearLogsAndCache_();
+            }
+            return true;
+
+        case HitKind::UpdateAutoToggle:
+            updateAutoCheck_ = !updateAutoCheck_;
+            if (onToggleAutoUpdate_) {
+                onToggleAutoUpdate_(updateAutoCheck_);
+            }
+            return true;
+
+        case HitKind::BtnCheckUpdatesNow:
+            if (!updateChecking_ && onCheckUpdatesNow_) {
+                onCheckUpdatesNow_();
+            }
+            return true;
+
+        case HitKind::BtnOpenUpdateConfig:
+            if (onOpenUpdateConfig_) {
+                onOpenUpdateConfig_();
+            }
+            return true;
+
+        case HitKind::SearchClear:
+            if (!searchQuery_.empty()) {
+                searchQuery_.clear();
+                scroll_.ResetToTop();
+                RebuildFilter();
+            }
+            searchFocused_ = true;
+            return true;
+
+        case HitKind::BtnDeleteSelected:
+            if (!creatingPoint_ && !deletingPoints_ && !repairingVss_ &&
+                !selectedSeqs_.empty() && onDeleteRestorePoints_) {
+                std::vector<uint32_t> seqs(selectedSeqs_.begin(), selectedSeqs_.end());
+                std::sort(seqs.begin(), seqs.end(), std::greater<uint32_t>{});
+                onDeleteRestorePoints_(seqs);
+            }
+            return true;
+
+        case HitKind::BtnCreatePoint:
+            if (!creatingPoint_ && !deletingPoints_ && !repairingVss_) {
+                OpenCreateRestoreModal();
+                hover_ = HitTest(x, y, ComputeLayout(bounds));
+            }
+            return true;
+
+        case HitKind::BtnRepairVss:
+            if (!creatingPoint_ && !deletingPoints_ && !repairingVss_ && onRepairVss_) {
+                onRepairVss_();
+            }
+            return true;
+
+        case HitKind::BtnRefreshList:
+            if (!loadingList_ && !creatingPoint_ && !deletingPoints_ && !repairingVss_ && onRefreshRestorePoints_) {
+                onRefreshRestorePoints_();
+            }
+            return true;
+
+        case HitKind::SelectAllCheckbox: {
+            if (filteredIndices_.empty()) {
+                return false;
+            }
+            size_t selectedVisible = 0;
+            for (size_t idx : filteredIndices_) {
+                if (selectedSeqs_.find(restorePoints_[idx].sequenceNumber) != selectedSeqs_.end()) {
+                    ++selectedVisible;
+                }
+            }
+            const bool selectAll = (selectedVisible < filteredIndices_.size());
+            for (size_t idx : filteredIndices_) {
+                const uint32_t seq = restorePoints_[idx].sequenceNumber;
+                if (selectAll) {
+                    selectedSeqs_.insert(seq);
+                } else {
+                    selectedSeqs_.erase(seq);
+                }
+            }
+            return true;
+        }
+
+        case HitKind::RowCheckbox:
+        case HitKind::RowBody: {
+            if (releaseHit.index >= 0 && static_cast<size_t>(releaseHit.index) < filteredIndices_.size()) {
+                const uint32_t seq = restorePoints_[filteredIndices_[static_cast<size_t>(releaseHit.index)]].sequenceNumber;
+                if (auto it = selectedSeqs_.find(seq); it != selectedSeqs_.end()) {
+                    selectedSeqs_.erase(it);
+                } else {
+                    selectedSeqs_.insert(seq);
+                }
+                return true;
+            }
+            return false;
+        }
+
+        case HitKind::RowRestoreBtn: {
+            if (!creatingPoint_ && !deletingPoints_ && !repairingVss_ &&
+                releaseHit.index >= 0 && static_cast<size_t>(releaseHit.index) < filteredIndices_.size()) {
+                pendingRestoreEntry_ = restorePoints_[filteredIndices_[static_cast<size_t>(releaseHit.index)]];
+                searchFocused_ = false;
+                if (!pendingRestoreEntry_.vssValid) {
+                    activeModal_ = ActiveModal::VssOrphanInfo;
+                } else {
+                    activeModal_ = ActiveModal::ConfirmRestore;
+                }
+                hover_ = HitTest(x, y, ComputeLayout(bounds));
+                return true;
+            }
+            return false;
+        }
+
+        default:
+            return false;
+    }
+}
+
+bool SettingsView::OnMouseWheel(float delta, const D2D1_RECT_F& bounds) {
+    if (activeModal_ != ActiveModal::None) {
+        return false;
+    }
+    lastBounds_ = bounds;
+    hasLastBounds_ = true;
+
+    const LayoutMetrics m = ComputeLayout(bounds);
+    scroll_.SetMaxScroll(m.maxScroll);
+    logScroll_.SetMaxScroll(m.logMaxScroll);
+
+    const float notches = (std::fabs(delta) > 20.0f) ? (delta / 120.0f) : delta;
+
+    // Route wheel to Log Box when pointer is hovering over Sub-tab 2's log container
+    if (leftSubTab_ == 2 && draw::PointInRect(lastMouseX_, lastMouseY_, m.logBoxFrame)) {
+        if (m.logMaxScroll <= 0.5f) {
+            if (logScroll_.CurrentY() > 0.0f || logScroll_.IsAnimating()) {
+                logScroll_.ResetToTop();
+                return true;
+            }
+            return false;
+        }
+        const float prevTarget = logScroll_.TargetY();
+        logScroll_.OnWheelNotches(notches);
+        return logScroll_.IsAnimating() || (std::fabs(logScroll_.TargetY() - prevTarget) >= 0.25f);
+    }
+
+    if (m.maxScroll <= 0.5f) {
+        if (scroll_.CurrentY() > 0.0f || scroll_.IsAnimating()) {
+            scroll_.ResetToTop();
+            return true;
+        }
+        return false;
+    }
+
+    const float prevTarget = scroll_.TargetY();
+    scroll_.OnWheelNotches(notches);
+    return scroll_.IsAnimating() || (std::fabs(scroll_.TargetY() - prevTarget) >= 0.25f);
+}
+
+bool SettingsView::OnChar(wchar_t ch) {
+    if (ch < 0x20 || ch == 0x7F) {
+        return false;
+    }
+
+    // Modal 1: real-time Vietnamese diacritic folding + allowed-char filtering
+    if (activeModal_ == ActiveModal::CreateRestore) {
+        const std::wstring single(1, ch);
+        const std::wstring sanitizedPiece = RestorePointManager::SanitizeNoDiacritics(single, kMaxRestoreNameLen);
+        if (sanitizedPiece.empty()) {
+            return true; // Consume & drop disallowed characters cleanly without disturbing input
+        }
+        if (createSelectAll_) {
+            createNameInput_ = sanitizedPiece;
+            createSelectAll_ = false;
+        } else {
+            createNameInput_ = RestorePointManager::SanitizeNoDiacritics(
+                createNameInput_ + sanitizedPiece, kMaxRestoreNameLen);
+        }
+        caretBlinkElapsed_ = 0.0f;
+        caretVisible_ = true;
+        return true;
+    }
+
+    if (activeModal_ != ActiveModal::None || !searchFocused_) {
+        return false;
+    }
+    if (searchQuery_.size() >= kMaxSearchLen) {
+        return false;
+    }
+    searchQuery_.push_back(ch);
+    scroll_.ResetToTop();
+    RebuildFilter();
+    return true;
+}
+
+bool SettingsView::OnKeyDown(WPARAM vk) {
+    const bool ctrl = (::GetKeyState(VK_CONTROL) & 0x8000) != 0;
+
+    if (activeModal_ == ActiveModal::CreateRestore) {
+        if (vk == VK_ESCAPE) {
+            activeModal_ = ActiveModal::None;
+            createSelectAll_ = false;
+            return true;
+        }
+        if (vk == VK_RETURN) {
+            SubmitCreateRestoreModal();
+            return true;
+        }
+        if (vk == VK_BACK || vk == VK_DELETE) {
+            if (createSelectAll_ || (vk == VK_BACK && ctrl)) {
+                createNameInput_.clear();
+                createSelectAll_ = false;
+            } else if (!createNameInput_.empty()) {
+                createNameInput_.pop_back();
+            }
+            caretBlinkElapsed_ = 0.0f;
+            caretVisible_ = true;
+            return true;
+        }
+        if (ctrl && vk == 'A') {
+            createSelectAll_ = !createNameInput_.empty();
+            caretBlinkElapsed_ = 0.0f;
+            caretVisible_ = true;
+            return true;
+        }
+        if (ctrl && vk == 'V') {
+            PasteClipboardIntoCreateModal();
+            return true;
+        }
+        return false;
+    }
+
+    if (activeModal_ == ActiveModal::ConfirmRestore) {
+        if (vk == VK_ESCAPE) {
+            activeModal_ = ActiveModal::None;
+            return true;
+        }
+        if (vk == VK_RETURN) {
+            ExecuteRestoreSequenceConfirm();
+            return true;
+        }
+        return false;
+    }
+
+    if (activeModal_ == ActiveModal::ConfirmDefaults) {
+        if (vk == VK_ESCAPE) {
+            activeModal_ = ActiveModal::None;
+            return true;
+        }
+        if (vk == VK_RETURN) {
+            ExecuteRestoreDefaultsConfirm();
+            return true;
+        }
+        return false;
+    }
+
+    if (activeModal_ == ActiveModal::VssOrphanInfo) {
+        if (vk == VK_ESCAPE) {
+            activeModal_ = ActiveModal::None;
+            return true;
+        }
+        if (vk == VK_RETURN) {
+            activeModal_ = ActiveModal::ConfirmDefaults;
+            return true;
+        }
+        return false;
+    }
+
+    if (!searchFocused_) {
+        return false;
+    }
+
+    if (vk == VK_ESCAPE) {
+        if (!searchQuery_.empty()) {
+            searchQuery_.clear();
+            scroll_.ResetToTop();
+            RebuildFilter();
+        } else {
+            searchFocused_ = false;
+        }
+        return true;
+    }
+
+    if (vk == VK_BACK) {
+        if (!searchQuery_.empty()) {
+            if (ctrl) {
+                searchQuery_.clear();
+            } else {
+                searchQuery_.pop_back();
+            }
+            scroll_.ResetToTop();
+            RebuildFilter();
+            return true;
+        }
+        return false;
+    }
+
+    if (ctrl && vk == 'V') {
+        PasteClipboardIntoSearch();
+        return true;
+    }
+
+    return false;
+}
+
+void SettingsView::OnDeactivate() {
+    searchFocused_ = false;
+    draggingScrollbar_ = false;
+    draggingLogScrollbar_ = false;
+    activeModal_ = ActiveModal::None;
+    createSelectAll_ = false;
+    caretBlinkElapsed_ = 0.0f;
+    caretVisible_ = true;
+    scroll_.JumpTo(scroll_.CurrentY());
+    logScroll_.JumpTo(logScroll_.CurrentY());
+    lastMouseX_ = -1.0f;
+    lastMouseY_ = -1.0f;
+    hover_ = {};
+    pressed_ = {};
+}
+
+void SettingsView::OnDiscardDeviceResources() noexcept {
+    ReleaseCachedResources();
+}
+
+bool SettingsView::WantsHandCursor() const noexcept {
+    if (draggingScrollbar_ || draggingLogScrollbar_) {
+        return true;
+    }
+    switch (hover_.kind) {
+        case HitKind::LeftSubTab:
+        case HitKind::SettingRow:
+        case HitKind::BtnSignOut:
+        case HitKind::BtnOpenLegal:
+        case HitKind::BtnExportProfile:
+        case HitKind::BtnImportProfile:
+        case HitKind::BtnAllocateVss10:
+        case HitKind::BtnQuickClean:
+        case HitKind::BtnOpenConfig:
+        case HitKind::BtnRestoreDefaults:
+        case HitKind::LogScrollbarThumb:
+        case HitKind::LogScrollbarTrack:
+        case HitKind::BtnRefreshLogs:
+        case HitKind::BtnOpenLogsFolder:
+        case HitKind::BtnClearLogsAndCache:
+        case HitKind::UpdateAutoToggle:
+        case HitKind::BtnCheckUpdatesNow:
+        case HitKind::BtnOpenUpdateConfig:
+        case HitKind::SearchClear:
+        case HitKind::BtnDeleteSelected:
+        case HitKind::BtnCreatePoint:
+        case HitKind::BtnRepairVss:
+        case HitKind::BtnRefreshList:
+        case HitKind::SelectAllCheckbox:
+        case HitKind::RowCheckbox:
+        case HitKind::RowRestoreBtn:
+        case HitKind::RowBody:
+        case HitKind::ScrollbarThumb:
+        case HitKind::ScrollbarTrack:
+        case HitKind::ModalCancel:
+        case HitKind::ModalConfirm:
+            return true;
+        default:
+            return false;
+    }
+}
+
+UiCursor SettingsView::GetDesiredCursor() const noexcept {
+    if (hover_.kind == HitKind::SearchBox || hover_.kind == HitKind::ModalInput) {
+        return UiCursor::IBeam;
+    }
+    return WantsHandCursor() ? UiCursor::Hand : UiCursor::Arrow;
+}
+
+bool SettingsView::HasFocusedSearch() const noexcept {
+    return searchFocused_ && activeModal_ == ActiveModal::None;
+}
+
+bool SettingsView::BlurFocusedSearch() noexcept {
+    if (!searchFocused_) {
+        return false;
+    }
+    searchFocused_ = false;
+    return true;
+}
+
+bool SettingsView::UpdateAnimation(float dtSeconds) {
+    const float dt = (std::clamp)(dtSeconds, 0.0f, 0.05f);
+    bool anyActive = false;
+
+    const bool scrollMoved = scroll_.Update(dt);
+    const bool logScrollMoved = logScroll_.Update(dt);
+    if (scrollMoved || logScrollMoved) {
+        anyActive = true;
+        if (hasLastBounds_ && !draggingScrollbar_ && !draggingLogScrollbar_ &&
+            activeModal_ == ActiveModal::None &&
+            draw::PointInRect(lastMouseX_, lastMouseY_, lastBounds_)) {
+            const LayoutMetrics m = ComputeLayout(lastBounds_);
+            hover_ = HitTest(lastMouseX_, lastMouseY_, m);
+        }
+    }
+    if (scroll_.IsAnimating() || logScroll_.IsAnimating()) {
+        anyActive = true;
+    }
+
+    if (activeModal_ == ActiveModal::CreateRestore) {
+        caretBlinkElapsed_ += dt;
+        if (caretBlinkElapsed_ >= kCaretBlinkPeriodSec) {
+            caretBlinkElapsed_ -= kCaretBlinkPeriodSec;
+            caretVisible_ = !caretVisible_;
+            anyActive = true;
+        }
+    }
+
+    return anyActive;
+}
+
+bool SettingsView::NeedsAnimation() const noexcept {
+    if (scroll_.IsAnimating() || logScroll_.IsAnimating()) {
+        return true;
+    }
+    if (activeModal_ == ActiveModal::CreateRestore) {
+        return true;
+    }
+    return false;
+}
+
+void SettingsView::PasteClipboardIntoSearch() {
+    ScopedClipboard clip;
+    if (!clip) {
+        return;
+    }
+    HGLOBAL hData = static_cast<HGLOBAL>(::GetClipboardData(CF_UNICODETEXT));
+    if (ScopedGlobalLock lock(hData); lock) {
+        const auto* raw = static_cast<const wchar_t*>(lock.Get());
+        for (const wchar_t* p = raw; *p != L'\0' && searchQuery_.size() < kMaxSearchLen; ++p) {
+            if (*p >= 0x20 && *p != 0x7F) {
+                searchQuery_.push_back(*p);
+            }
+        }
+        scroll_.ResetToTop();
+        RebuildFilter();
+    }
+}
+
+void SettingsView::PasteClipboardIntoCreateModal() {
+    ScopedClipboard clip;
+    if (!clip) {
+        return;
+    }
+    HGLOBAL hData = static_cast<HGLOBAL>(::GetClipboardData(CF_UNICODETEXT));
+    if (ScopedGlobalLock lock(hData); lock) {
+        const std::wstring rawStr(static_cast<const wchar_t*>(lock.Get()));
+        const std::wstring cleanPaste = RestorePointManager::SanitizeNoDiacritics(rawStr, kMaxRestoreNameLen);
+        if (!cleanPaste.empty()) {
+            if (createSelectAll_) {
+                createNameInput_ = cleanPaste;
+                createSelectAll_ = false;
+            } else {
+                createNameInput_ = RestorePointManager::SanitizeNoDiacritics(
+                    createNameInput_ + cleanPaste, kMaxRestoreNameLen);
+            }
+            caretBlinkElapsed_ = 0.0f;
+            caretVisible_ = true;
+        }
+    }
+}
+
+void SettingsView::SubmitCreateRestoreModal() {
+    const std::wstring rawTrimmed = TrimSpaces(createNameInput_);
+    const std::wstring sanitized = RestorePointManager::SanitizeNoDiacritics(
+        rawTrimmed, kMaxRestoreNameLen);
+    if (rawTrimmed.empty() || sanitized.empty() || sanitized != rawTrimmed || creatingPoint_) {
+        return;
+    }
+    activeModal_ = ActiveModal::None;
+    createSelectAll_ = false;
+    if (onCreateRestorePoint_) {
+        onCreateRestorePoint_(sanitized);
+    }
+}
+
+void SettingsView::ExecuteRestoreSequenceConfirm() {
+    if (!pendingRestoreEntry_.vssValid) {
+        activeModal_ = ActiveModal::VssOrphanInfo;
+        return;
+    }
+    const uint32_t seq = pendingRestoreEntry_.sequenceNumber;
+    const std::wstring desc = pendingRestoreEntry_.description;
+    activeModal_ = ActiveModal::None;
+    if (onRestoreToSequence_) {
+        onRestoreToSequence_(seq, desc);
+    } else if (onLaunchRestoreUi_) {
+        onLaunchRestoreUi_();
+    }
+}
+
+void SettingsView::ExecuteRestoreDefaultsConfirm() {
+    activeModal_ = ActiveModal::None;
+    if (onRestoreAllDefaults_) {
+        onRestoreAllDefaults_();
+    }
+}
+
+} // namespace volt

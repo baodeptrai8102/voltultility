@@ -1,0 +1,279 @@
+cmake_minimum_required(VERSION 3.20)
+
+project(VOLT VERSION 3.0.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+# Static MSVC CRT (/MT in Release, /MTd in Debug)
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
+# Explicit source list ONLY — file(GLOB) is strictly forbidden
+set(VOLT_SOURCES
+    src/main.cpp
+    src/core/SafetyWhitelist.cpp
+    src/core/PrivilegeHelper.cpp
+    src/core/CommandRunner.cpp
+    src/core/BackupManager.cpp
+    src/core/HardwareProfileDetector.cpp
+    src/core/OemVendorDetector.cpp
+    src/engine/WinRegistry.cpp
+    src/engine/WinService.cpp
+    src/engine/HardwareProbe.cpp
+    src/engine/MetricsSampler.cpp
+    src/engine/BoostEngine.cpp
+    src/engine/AutoTurboWatcher.cpp
+    src/engine/TweakEngine.cpp
+    src/engine/tweaks/TweaksOverview.cpp
+    src/engine/tweaks/TweaksHardware.cpp
+    src/engine/tweaks/TweaksNetwork.cpp
+    src/engine/tweaks/TweaksAdvanced.cpp
+    src/engine/EmulatorSafetyGuard.cpp
+    src/engine/EmulatorManager.cpp
+    src/engine/DnsOptimizer.cpp
+    src/engine/SystemRepairer.cpp
+    src/engine/RestorePointManager.cpp
+    src/engine/VoltHybridVssEngine.cpp
+    src/engine/HomeTelemetry.cpp
+    src/engine/DisplayEngine.cpp
+    src/engine/PartitionEngine.cpp
+    src/engine/ProfileManager.cpp
+    src/engine/DeepCleanerEngine.cpp
+    src/engine/IconBitmapCache.cpp
+    src/engine/AppManagerEngine.cpp
+    src/engine/StartupManagerEngine.cpp
+    src/engine/PowerProfileEngine.cpp
+    src/engine/HyperCoreEngine.cpp
+    src/engine/HyperCoreOrchestrator.cpp
+    src/engine/HyperCoreBenchmark.cpp
+    src/engine/SpeedTestEngine.cpp
+    src/engine/ToolRunner.cpp
+    src/engine/ToolBootstrapEngine.cpp
+    src/engine/MicrosoftRuntimeBootstrapEngine.cpp
+    src/engine/BundledSilentInstallerEngine.cpp
+    src/engine/DeepSystemKernelEngine.cpp
+    src/engine/AuthManager.cpp
+    src/engine/AutoUpdateEngine.cpp
+    src/engine/DynamicPriorityEngine.cpp
+    src/engine/GameConfigEngine.cpp
+    src/engine/ProToolsEngine.cpp
+    src/ui/MenuAnimator.cpp
+    src/ui/BrandAssets.cpp
+    src/ui/SmoothScrollController.cpp
+    src/ui/IconRenderer.cpp
+    src/ui/BottomDock.cpp
+    src/ui/ToastManager.cpp
+    src/ui/DeepCleanerModal.cpp
+    src/ui/LegalModal.cpp
+    src/ui/LiveMetricsChart.cpp
+    src/ui/MainWindow.cpp
+    src/views/HomeView.cpp
+    src/views/TurboView.cpp
+    src/views/TweaksView.cpp
+    src/views/DisplayView.cpp
+    src/views/EmulatorView.cpp
+    src/views/PartitionView.cpp
+    src/views/RepairView.cpp
+    src/views/SettingsView.cpp
+    src/views/CleanerSubView.cpp
+    src/views/AppManagerSubView.cpp
+    src/views/StartupSubView.cpp
+    src/views/PowerSubView.cpp
+    src/views/HyperCoreSubView.cpp
+    src/views/SpeedTestSubView.cpp
+    src/views/ProToolsSubView.cpp
+    src/views/GameConfigSubView.cpp
+    src/views/SplashView.cpp
+    src/views/AuthView.cpp
+    src/views/UpdateModal.cpp
+    resources/app.rc
+)
+
+add_executable(VOLT WIN32 ${VOLT_SOURCES})
+
+set_target_properties(VOLT PROPERTIES
+    OUTPUT_NAME "VOLT"
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+)
+
+target_include_directories(VOLT PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/resources"
+)
+
+target_compile_definitions(VOLT PRIVATE
+    UNICODE
+    _UNICODE
+    NOMINMAX
+    WIN32_LEAN_AND_MEAN
+    WINVER=0x0A00
+    _WIN32_WINNT=0x0A00
+)
+
+if(MSVC)
+    target_compile_options(VOLT PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:
+            /W4
+            /permissive-
+            /utf-8
+            /EHsc
+            /Zc:__cplusplus
+        >
+        $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Release>>:
+            /O2
+            /Oi
+            /Ot
+            /GL
+            /Gy
+            /Gw
+            /DNDEBUG
+        >
+    )
+
+    target_link_options(VOLT PRIVATE
+        /MANIFEST:NO
+        /SUBSYSTEM:WINDOWS
+        /NXCOMPAT
+        /DYNAMICBASE
+        /HIGHENTROPYVA
+        $<$<CONFIG:Release>:
+            /LTCG
+            /OPT:REF
+            /OPT:ICF
+        >
+    )
+endif()
+
+target_link_libraries(VOLT PRIVATE
+    d2d1.lib
+    dwrite.lib
+    dxgi.lib
+    dwmapi.lib
+    wbemuuid.lib
+    ole32.lib
+    oleaut32.lib
+    advapi32.lib
+    shell32.lib
+    psapi.lib
+    user32.lib
+    gdi32.lib
+    winmm.lib
+    ntdll.lib
+    powrprof.lib
+    iphlpapi.lib
+    ws2_32.lib
+    pdh.lib
+    comdlg32.lib
+    windowscodecs.lib
+    winhttp.lib
+    bcrypt.lib
+    setupapi.lib
+    taskschd.lib
+    version.lib
+)
+
+# Automatically sync the built VOLT.exe to release/VOLT.exe after every build
+add_custom_command(TARGET VOLT POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_SOURCE_DIR}/release"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:VOLT>" "${CMAKE_SOURCE_DIR}/release/VOLT.exe"
+    COMMENT "Syncing built VOLT.exe to ${CMAKE_SOURCE_DIR}/release/VOLT.exe"
+    VERBATIM
+)
+
+# ============================================================================
+# Wave 46 Gold Master: Native C++20 Static /MT Installer (VOLT_Setup.exe)
+# ============================================================================
+# Explicit source list ONLY — file(GLOB) is strictly forbidden
+set(VOLT_SETUP_SOURCES
+    installer/VoltSetupMain.cpp
+    src/core/BackupManager.cpp
+    src/core/CommandRunner.cpp
+    src/engine/ToolRunner.cpp
+    src/engine/BundledSilentInstallerEngine.cpp
+    installer/SetupResources.rc
+)
+
+add_executable(VOLT_Setup WIN32 ${VOLT_SETUP_SOURCES})
+add_dependencies(VOLT_Setup VOLT)
+
+set_source_files_properties(installer/SetupResources.rc PROPERTIES
+    OBJECT_DEPENDS "${CMAKE_SOURCE_DIR}/release/VOLT.exe;${CMAKE_SOURCE_DIR}/installer/default_auth_config.json;${CMAKE_SOURCE_DIR}/installer/default_update_config.json"
+)
+
+set_target_properties(VOLT_Setup PROPERTIES
+    OUTPUT_NAME "VOLT_Setup"
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+)
+
+target_include_directories(VOLT_Setup PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/resources"
+    "${CMAKE_CURRENT_SOURCE_DIR}/installer"
+)
+
+target_compile_definitions(VOLT_Setup PRIVATE
+    UNICODE
+    _UNICODE
+    NOMINMAX
+    WIN32_LEAN_AND_MEAN
+    WINVER=0x0A00
+    _WIN32_WINNT=0x0A00
+)
+
+if(MSVC)
+    target_compile_options(VOLT_Setup PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:
+            /W4
+            /permissive-
+            /utf-8
+            /EHsc
+            /Zc:__cplusplus
+        >
+        $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CONFIG:Release>>:
+            /O2
+            /Oi
+            /Ot
+            /GL
+            /Gy
+            /Gw
+            /DNDEBUG
+        >
+    )
+
+    target_link_options(VOLT_Setup PRIVATE
+        /MANIFEST:NO
+        /SUBSYSTEM:WINDOWS
+        /NXCOMPAT
+        /DYNAMICBASE
+        /HIGHENTROPYVA
+        $<$<CONFIG:Release>:
+            /LTCG
+            /OPT:REF
+            /OPT:ICF
+        >
+    )
+endif()
+
+target_link_libraries(VOLT_Setup PRIVATE
+    d2d1.lib
+    dwrite.lib
+    dwmapi.lib
+    ole32.lib
+    oleaut32.lib
+    uuid.lib
+    advapi32.lib
+    shell32.lib
+    user32.lib
+    gdi32.lib
+    windowscodecs.lib
+    version.lib
+)
+
+# Automatically sync the built VOLT_Setup.exe to release/VOLT_Setup.exe after every build
+add_custom_command(TARGET VOLT_Setup POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_SOURCE_DIR}/release"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:VOLT_Setup>" "${CMAKE_SOURCE_DIR}/release/VOLT_Setup.exe"
+    COMMENT "Syncing built VOLT_Setup.exe to ${CMAKE_SOURCE_DIR}/release/VOLT_Setup.exe"
+    VERBATIM
+)

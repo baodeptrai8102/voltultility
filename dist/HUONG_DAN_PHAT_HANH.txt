@@ -1,0 +1,16 @@
+VOLT Engine v3.0 — HUONG DAN PHAT HANH (GOLD MASTER)
+====================================================
+
+1. Cach dong goi gui cho nguoi dung (Ban Cai Dat — Khuyen nghi):
+   - Tha cac bo cai can cai ngam (vc_redist.x64.exe, MicrosoftEdgeWebview2Setup.exe,
+     adb.exe, AdbWinApi.dll, AdbWinUsbApi.dll, RAMMap64.exe, sync64.exe, autorunsc64.exe)
+     vao ben trong thu muc: VOLT_Engine_v3.0\setup_deps\
+   - Nen chung VOLT_Setup.exe + thu muc setup_deps\ thanh file .zip de gui.
+   - Khi nguoi dung mo VOLT_Setup.exe:
+     + Giai doan 1: Tu quet & cai ngam 100% file trong setup_deps\ (khong hien cua so den).
+     + Giai doan 2: Hien giao dien cai dat VOLT Aero-Tech (mac dinh C:\Program Files\VOLT Engine).
+     + Giai doan 3: Cai VOLT.exe, tao loi tat Desktop/Start Menu, dang ky Uninstall Windows,
+       va tu xoa sach thu muc setup_deps\.
+
+2. Ban chay thang (Portable):
+   - Nam tai VOLT_Engine_v3.0\portable\VOLT.exe (doc lap 1 file .exe tinh /MT).

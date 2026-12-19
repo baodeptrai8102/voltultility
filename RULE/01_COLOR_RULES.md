@@ -1,0 +1,66 @@
+# 01_COLOR_RULES.md — HỆ MÀU TRẮNG – XANH NHẠT HÒA TRỘN (BLENDED ICE WHITE & SOFT SKY BLUE)
+
+BẮT BUỘC dùng tập trung trong `src/ui/Theme.h`. Cấm hardcode mã màu rải rác trong các file View. Tuyệt đối KHÔNG quay lại bảng màu nền tối/thẻ đen cũ.
+
+## 1. Bảng màu nền & Bề mặt (Bắt buộc dùng đúng mã Hex)
+- **Nền cửa sổ chính (`WindowBg` — Gradient chéo dịu nhẹ):** `#FFFFFF` (`0%`) -> `#F1F8FF` (`50%`) -> `#DCEEFF` (`100%`) *(trắng pha xanh nhạt hòa trộn êm mắt, KHÔNG dùng `#FFFFFF` phẳng gắt toàn màn hình)*
+- **Viền ngoài cửa sổ bo góc (`WindowOuterBorder`):** `1px` anti-aliased `#C9E0F7` *(khi cửa sổ không maximize)*
+- **Bề mặt thẻ (`CardBg` — Gradient dọc siêu mịn):** `#FFFFFF` -> `#F5FAFF` *(bo góc `14px`, viền mảnh `1px` `#D4E6FA`)*
+- **Ô icon trên thẻ (`CardIconBox`):** Nền `#EBF4FE`, viền `1px` `#D4E6FA`, icon nét mảnh `#2E7FD6`
+- **Đường phân cách trong thẻ (`CardDivider`):** `1px` `#E3EFFB`
+- **Nền thẻ ánh xanh nhạt (`CardTintBg`):** `#F0F6FE`
+- **Nền khi di chuột (`SurfaceHover`):** `#EBF3FD`
+- **Nền phụ / Ô nhập liệu / Thanh cuộn (`SurfaceSubtle`):** `#EEF3F9`
+- **Viền mặc định (`BorderDefault`):** `#D4E6FA`
+- **Viền khi hover / focus (`BorderActive`):** `#B8D4F4`
+
+## 2. Thanh điều hướng nổi đáy màn hình (Crystal-White Floating Bottom Dock — TUYỆT ĐỐI KHÔNG dùng nền đen!)
+- **Thân thanh Dock (`DockBg`):** Gradient dọc `#FFFFFF` -> `#EDF6FF`
+- **Viền mảnh sắc nét (`DockBorder`):** `1.2px` `#C5DDF8` kèm hào quang mảnh bên ngoài `2px` `#CFE3FA` (alpha `0.45`, TUYỆT ĐỐI KHÔNG dùng `PushLayer`/blur)
+- **Quả cầu Active (`ActiveOrb`, đường kính `46px`):** Gradient chéo `#5CB3FF` (góc trên-trái) -> `#2B84E6` (góc dưới-phải), viền trắng mảnh bên trong `1px` (alpha `0.35`), icon `#FFFFFF` cỡ `22px` (nét `2.0px`, round cap/join)
+- **Icon tab chưa chọn (`DockIconInactive`, `20px`):** `#567496`; khi di chuột hiện vòng tròn nền nhạt `#E3F1FE` (bán kính `18px`) và icon chuyển sang `#2B84E6`
+
+## 3. Màu nhấn Xanh nhạt (Accent), Nút bấm & Biểu đồ trực tiếp
+- **Nút chính (`PrimaryButton`):** Gradient dọc `#56AAF7` -> `#368EE8` (bo góc `10px`, chữ `#FFFFFF`)
+- **Nút phụ (`SecondaryButton`):** Nền `#EEF6FF`, viền `1px` `#C9E1FA`, chữ `#1E63B3` (hover `#E1F0FE`)
+- **Xanh chủ đạo (`AccentPrimary`):** `#4FA4F6` (hover `#368EE8`, pressed `#257AD0`)
+- **Nền Pill chọn / Nhấn nhạt (`AccentSoftBg`):** `#E3F0FE` · Chữ `#1E63B3`
+- **Biểu đồ CPU (`ChartCpu`):** Đường `#4DA3F5` · Gradient tô dưới đường alpha `0.22 -> 0.00`
+- **Biểu đồ RAM (`ChartRam`):** Đường `#38BDF8` · Gradient tô dưới đường alpha `0.20 -> 0.00`
+
+## 4. Phân cấp màu chữ (Typography — Đảm bảo tương phản dễ đọc)
+- **Chữ tiêu đề & nội dung chính (`TextPrimary`):** `#16263A` *(xanh than đậm, dịu hơn đen tuyền `#000000`)*
+- **Chữ mô tả & phụ đề (`TextSecondary`):** `#5A728E`
+- **Chữ mờ / ghi chú phụ (`TextMuted`):** `#8BA3BD`
+- **Chữ trên nền xanh chủ đạo (`TextOnAccent`):** `#FFFFFF`
+
+## 5. Màu trạng thái (Pastel dịu mắt — luôn đi cặp Nền + Chữ)
+- **An toàn / Đang bật / Thành công (`Ok`):** Nền `#E8F8F0` · Chữ `#15803D`
+- **Lưu ý / Cần khởi động lại / Tùy chọn (`Warn`):** Nền `#FEF6E7` · Chữ `#B45309`
+- **Lỗi / Cảnh báo cao / Dừng khẩn cấp (`Error`):** Nền `#FDECEC` · Chữ `#B91C1C`
+
+## 6. Quy tắc đổ bóng & hiệu ứng
+- **Phẳng gọn, sắc nét:** Phân tách thẻ bằng gradient dịu `#FFFFFF -> #F5FAFF` trên nền chéo `#FFFFFF -> #F1F8FF -> #DCEEFF` + viền mảnh `1px` `#D4E6FA`.
+- **CẤM TUYỆT ĐỐI:** `ID2D1RenderTarget::PushLayer`, đổ bóng đậm (heavy drop shadow), hiệu ứng phát sáng Neon (Glow), và gradient lòe loẹt.
+
+## 7. Bộ Token HyperCore – Bản đồ máy (`HC52_*`, Wave 52)
+Giữ tuyệt đối ngôn ngữ sáng Trắng – Xanh băng nhạt, 1 màu nhấn xanh điện `#2B84E6`, cam dịu cho cảnh báo trôi/tương thích, đỏ dịu cho rủi ro — KHÔNG neon, KHÔNG glassmorphism, KHÔNG đổ bóng nặng:
+- **Khung Bản đồ & Ngăn chi tiết:**
+  - `HC52_CANVAS_BG` `#F8FBFF` · `HC52_CANVAS_BORDER` `#D4E6FA` · `HC52_CANVAS_GRID_DOT` `#D7E6F7`
+  - `HC52_DRAWER_BG` `#FFFFFF` · `HC52_DRAWER_BORDER` `#C9E0F7` · `HC52_DRAWER_ROW_HOVER` `#F1F7FE` · `HC52_DRAWER_ROW_DRAFT` `#E8F3FE` · `HC52_DRAWER_ROW_LOCKED` `#F5F8FC`
+- **9 Điểm, Vòng & Đường dẫn nguồn (Biểu đạt bằng nét vẽ):**
+  - `HC52_NODE_BG` `#FFFFFF` · `HC52_NODE_BG_HOVER` `#F2F8FF` · `HC52_NODE_BG_SELECTED` `#E6F2FE`
+  - `HC52_STROKE_IDLE` `#9BB7D6` · `HC52_STROKE_APPLIED` `#2B84E6` *(vòng liền = đã áp)* · `HC52_STROKE_DRAFT` `#3B96F0` *(nét đứt = kế hoạch)* · `HC52_STROKE_INAPPLICABLE` `#CBD9E8` *(nét mảnh mờ = không áp dụng)*
+  - `HC52_RING_CORE_BG` `#EBF4FE` (alpha `0.55`) · `HC52_RING_SEC_STROKE` `#B8CBE0` · `HC52_BUS_TRACE` `#C7DCF4` · `HC52_BUS_TRACE_ACTIVE` `#4FA4F6`
+  - `HC52_GLYPH_ACTIVE` `#1D6FD1` · `HC52_GLYPH_IDLE` `#4F6B8A` · `HC52_GLYPH_MUTED` `#A3B7CC` · `HC52_FOCUS_RING` `#2563EB`
+- **Cần gạt cường độ & Chip Preset:**
+  - `HC52_SLIDER_TRACK` `#DCEAF9` · `HC52_SLIDER_FILL` `#3B96F0` · `HC52_SLIDER_THUMB` `#257AD0` · `HC52_SLIDER_GHOST` `#94AECB`
+  - `HC52_CHIP_BG` `#F2F7FD` · `HC52_CHIP_ACTIVE_BG` `#E3F0FE` · `HC52_CHIP_ACTIVE_BORDER` `#4FA4F6` · `HC52_CHIP_ACTIVE_TEXT` `#1E63B3`
+- **Cảnh báo trôi/tương thích, Giữ để xác nhận & Cánh đồng tiến trình:**
+  - `HC52_WARN_DOT` `#D97706` · `HC52_WARN_BG` `#FEF6E7` · `HC52_WARN_BORDER` `#FCD99B`
+  - `HC52_RISK_ACCENT` `#DC2626` · `HC52_RISK_BG` `#FEF2F2` · `HC52_RISK_BORDER` `#FECACA` · `HC52_HOLD_TRACK` `#E2ECF7`
+  - `HC52_DOT_CORE` `#1E4E8C` · `HC52_DOT_SERVICE` `#5288C4` · `HC52_DOT_REMOVED` `#94B8DE` · `HC52_WIPE_DIVIDER` `#2B84E6`
+- **Máy thời gian (Ngăn xếp lớp `Gốc → HyperCore → Overdrive`):**
+  - `HC52_LAYER_BASE_BG` `#EEF4FB` · `HC52_LAYER_BASE_BORDER` `#C5D8ED`
+  - `HC52_LAYER_HC_BG` `#E3F0FE` · `HC52_LAYER_HC_BORDER` `#69B2FA`
+  - `HC52_LAYER_OD_BG` `#DCEBFE` · `HC52_LAYER_OD_BORDER` `#2B84E6`

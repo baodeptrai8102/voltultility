@@ -1,0 +1,323 @@
+#pragma once
+
+#include <windows.h>
+
+#include <cstdint>
+#include <map>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace volt {
+
+struct RegOrigRecord {
+    bool existed = false;
+    DWORD regType = 0;
+    std::vector<uint8_t> rawBytes;
+};
+
+struct ServiceOrigRecord {
+    bool existed = false;
+    DWORD startType = 0;
+    bool wasRunning = false;
+};
+
+struct ChangeRecord {
+    std::string timestamp;
+    std::string actionId;
+    std::string category;
+    std::string detail;
+    bool success = false;
+};
+
+struct UserEnabledTweakRecord {
+    std::string timestamp;
+    bool pendingReboot = false;
+    uint64_t bootEpochSec = 0; // Unix epoch of OS boot when enabled, to clear pendingReboot after real reboot
+};
+
+struct TurboPrefsRecord {
+    bool cleanStandbyRam       = true;  // 01: Xả RAM đa tầng (2 lượt)
+    bool pauseBgServices       = true;  // 02: Tạm dừng dịch vụ nền thừa
+    bool highPerfPowerPlan     = true;  // 03: Mở khóa nhân CPU & Điện năng
+    bool timerAndQuantum       = true;  // 04: Nhịp Timer 0.5ms & Quantum 0x26
+    bool processAndIoIsolation = true;  // 05: Cách ly tiến trình & I/O nền
+    bool networkLowLatency     = true;  // 06: Tối ưu độ trễ mạng tức thì
+    bool gpuAndPopupLite       = true;  // 07: Giảm tải GPU tích hợp & Chặn Popup
+    bool cacheAndTempFlush     = true;  // 08: Xả bộ đệm hệ thống & Ổ đĩa
+    bool autoTurboGames        = true;  // 09: Tự động Overdrive Game & Giả lập
+    bool ultraLightMode        = false; // 10: Chế độ Siêu nhẹ (Ctrl + Shift + T)
+    bool deepBloatProcessCut   = true;  // 11: Dọn tiến trình rác nền an toàn
+    bool dynamicGamePriority   = true;  // 12: Phân cấp ưu tiên động Game & Giả lập
+};
+
+struct TurboSessionRecord {
+    bool active = false;
+    bool explorerPaused = false;
+    bool powerPlanChanged = false;
+    std::string prevPowerSchemeGuid;
+    std::string modifiedPowerSchemeGuid;
+    bool hasOrigThrottleMin = false;
+    uint32_t origThrottleMinAc = 0;
+    uint32_t origThrottleMinDc = 0;
+    bool hasOrigCoreParkMin = false;
+    uint32_t origCoreParkMinAc = 0;
+    uint32_t origCoreParkMinDc = 0;
+    bool hasOrigTransparency = false;
+    bool origTransparencyExisted = false;
+    uint32_t origTransparencyVal = 1;
+    bool hasOrigToastEnabled = false;
+    bool origToastEnabledExisted = false;
+    uint32_t origToastEnabledVal = 1;
+    bool hasOrigWin32PrioritySep = false;
+    bool origWin32PrioritySepExisted = false;
+    uint32_t origWin32PrioritySepVal = 2;
+    bool hasOrigIdleDisable = false;
+    uint32_t origIdleDisableAc = 0;
+    bool hasOrigNetThrottle = false;
+    bool origNetThrottleExisted = false;
+    uint32_t origNetThrottleVal = 10;
+    bool hasOrigSysResp = false;
+    bool origSysRespExisted = false;
+    uint32_t origSysRespVal = 20;
+    bool hasOrigWifiPower = false;
+    uint32_t origWifiPowerAc = 0;
+    uint32_t origWifiPowerDc = 0;
+    std::vector<std::string> pausedServices;
+};
+
+struct AppSettingsRecord {
+    bool startWithWindows = false;
+    bool startMinimizedWithWindows = false;
+    bool minimizeToTray = true; // default ON: Close (X) & Minimize (-) hide to System Tray
+    bool showToasts = true;
+    bool autoSafetyCheckOnStartup = true;
+    bool autoTrimRamInBackground = true;
+    bool warnRestorePointBeforeRisky = true;
+    bool cleanReminderEnabled = true;
+    uint64_t lastCleanedEpochSec = 0;
+};
+
+std::string WideToUtf8(const std::wstring& wide);
+std::wstring Utf8ToWide(const std::string& utf8);
+
+class BackupManager {
+public:
+    static BackupManager& Instance();
+
+    BackupManager(const BackupManager&) = delete;
+    BackupManager& operator=(const BackupManager&) = delete;
+    BackupManager(BackupManager&&) = delete;
+    BackupManager& operator=(BackupManager&&) = delete;
+
+    std::wstring GetConfigDir() const;
+    std::wstring GetErrorsLogPath() const;
+    std::wstring GetWave44AuditLogPath() const;
+    std::wstring GetWave45AuditLogPath() const;
+    std::wstring GetWave46FinalAuditLogPath() const;
+    std::wstring GetWave47AuditLogPath() const;
+    std::wstring GetWave48AuditLogPath() const;
+    std::wstring GetWave49AuditLogPath() const;
+    std::wstring GetWave50AuditLogPath() const;
+    std::wstring GetWave51AuditLogPath() const;
+    std::wstring GetWave52AuditLogPath() const;
+    std::wstring GetHyperCoreAuditLogPath() const;
+    std::wstring GetLastRestoreVerifyLogPath() const;
+
+    void LogError(const std::string& actionId,
+                  const std::string& apiName,
+                  DWORD errCode,
+                  const std::string& detail);
+
+    void RecordChange(const std::string& actionId,
+                      const std::string& category,
+                      const std::string& detail,
+                      bool success);
+
+    // Immutable first-time backup: preserves the very first recorded original state
+    // and never overwrites it on subsequent calls. Returns true if the original state
+    // is safely stored on disk (either newly written or already preserved), false on I/O error.
+    bool RecordRegOriginalOnce(const std::string& keyId, const RegOrigRecord& rec);
+    std::optional<RegOrigRecord> GetRegOriginal(const std::string& keyId) const;
+
+    bool RecordServiceOriginalOnce(const std::string& svcName, const ServiceOrigRecord& rec);
+    std::optional<ServiceOrigRecord> GetServiceOriginal(const std::string& svcName) const;
+
+    bool RecordCustomOriginalOnce(const std::string& keyId, const std::string& value);
+    std::optional<std::string> GetCustomOriginal(const std::string& keyId) const;
+
+    bool WriteTweakAuditLog(const std::string& report) const;
+    bool WritePerfAuditLog(const std::string& report) const;
+    bool WriteTurboAuditLog(const std::string& report) const;
+    bool WriteWave24AuditLog(const std::string& report) const;
+    bool WriteWave25AuditLog(const std::string& report) const;
+    bool WriteWave26AuditLog(const std::string& report) const;
+    bool WriteWave27AuditLog(const std::string& report) const;
+    bool WriteWave28AuditLog(const std::string& report) const;
+    bool WriteWave29AuditLog(const std::string& report) const;
+    bool WriteWave30AuditLog(const std::string& report) const;
+    bool WriteWave31AuditLog(const std::string& report) const;
+    bool WriteWave32AuditLog(const std::string& report) const;
+    bool WriteWave33AuditLog(const std::string& report) const;
+    bool WriteWave34AuditLog(const std::string& report) const;
+    bool WriteWave35AuditLog(const std::string& report) const;
+    bool WriteWave36AuditLog(const std::string& report) const;
+    bool WriteWave37AuditLog(const std::string& report) const;
+    bool WriteWave38AuditLog(const std::string& report) const;
+    bool WriteWave40AuditLog(const std::string& report) const;
+    bool WriteWave41AuditLog(const std::string& report) const;
+    bool WriteWave42AuditLog(const std::string& report) const;
+    bool WriteWave44AuditLog(const std::string& report) const;
+    bool WriteWave45AuditLog(bool all8Subsystems,
+                             bool quickRestoreVerified,
+                             bool bannerVerified,
+                             bool existingVssListed,
+                             bool zeroExternalDllZeroIdle) const;
+    bool WriteWave46FinalAuditLog(bool builtStaticMt,
+                                  bool setupPreCheckVerified,
+                                  bool setupAeroTechVerified,
+                                  bool setupInstallAndCleanupVerified,
+                                  bool cleanDistVerified,
+                                  bool fullAppEndToEndVerified) const;
+    bool WriteWave47AuditLog(bool bcdExportRegfAndSha256Verified,
+                             bool quickVoltSkipsBcdMismatchVerified,
+                             bool fullRestoreBcdFallbackVerified,
+                             bool toastNoTruncationVerified) const;
+    bool WriteWave48AuditLog(bool hardcodedRepoVerified,
+                             bool threeTierCheckVerified,
+                             bool smartExeAndShaPeVerified,
+                             bool modalAndSettingsVerified = true,
+                             bool safeApplyAndMutexVerified = true,
+                             bool staticMtDistSynced = true) const;
+    bool WriteWave49AuditLog(bool all11Groups,
+                             bool aiExtraDeep,
+                             bool threeRedLines,
+                             bool threeTierIconsAndVss,
+                             bool biosToolsNoFakeToggles,
+                             bool staticMtZeroIdle) const;
+    bool WriteWave50AuditLog(bool builtStaticMtZeroWarn,
+                             bool tweakAuditZeroErrors,
+                             bool liveDellReductionVerified,
+                             bool postApplyHealthVerified,
+                             bool revert100Verified,
+                             const std::string& detailBlock = {}) const;
+    bool WriteWave51AuditLog(const std::string& report) const;
+    bool WriteWave51AuditLog(bool builtStaticMtZeroWarn,
+                             bool gameConfigSandboxPass,
+                             bool ifeoPerfVerified,
+                             bool hybridCpuSetVerified,
+                             bool nvapiDrsSafeFallbackVerified,
+                             bool zeroIdleAndZeroViolations,
+                             const std::string& detailBlock = {}) const;
+    bool WriteHyperCoreAuditLog(const std::string& report) const;
+    bool AppendHyperCoreAuditEntry(const std::string& id,
+                                   const std::string& beforeVal,
+                                   const std::string& afterVal,
+                                   bool verified) const;
+    bool WriteWave52AuditLog(const std::string& report) const;
+    bool WriteWave52AuditLog(bool builtStaticMtZeroWarn,
+                             bool singleSourceAndLayeredPass,
+                             bool healthGateAndDriftPass,
+                             bool compatAndSafetyPass,
+                             bool vssBcdZeroMismatchPass,
+                             bool zeroIdleAndUiPass,
+                             const std::string& detailBlock = {}) const;
+    bool AppendPartitionAuditLog(const std::string& entry) const;
+
+    AppSettingsRecord LoadAppSettings() const;
+    bool SaveAppSettingsAtomic(const AppSettingsRecord& s) const;
+    bool ApplyStartWithWindowsRegistry(bool enable, bool startMinimized = false) const;
+
+    std::vector<std::wstring> ReadRecentLogs(size_t maxLines = 120) const;
+    bool ClearLogsAndCache() const;
+
+    TurboPrefsRecord LoadTurboPrefs() const;
+    bool SaveTurboPrefsAtomic(const TurboPrefsRecord& prefs) const;
+
+    std::optional<TurboSessionRecord> LoadTurboSession() const;
+    bool SaveTurboSessionAtomic(const TurboSessionRecord& session) const;
+    bool DeleteTurboSession() const;
+
+    static uint64_t GetCurrentBootEpochSec() noexcept;
+    bool MarkTweakUserEnabled(const std::string& tweakId, bool pendingReboot);
+    bool UnmarkTweakUserEnabled(const std::string& tweakId);
+    bool SaveUserEnabledTweaksAtomic() const;
+    bool IsTweakUserEnabled(const std::string& tweakId) const;
+    std::map<std::string, UserEnabledTweakRecord> GetUserEnabledTweaks() const;
+    void LogStateSync(const std::string& message) const;
+
+    std::unordered_map<std::string, bool> LoadTweakStateCache() const;
+    bool SaveTweakStateCacheAtomic(const std::unordered_map<std::string, bool>& states) const;
+
+    std::vector<ChangeRecord> GetHistory() const;
+
+private:
+    BackupManager();
+    ~BackupManager() = default;
+
+    std::wstring GetOrigStatePathLocked() const;
+    std::wstring GetErrorLogPathLocked() const;
+    std::wstring GetHistoryPathLocked() const;
+    std::wstring GetHistoryJsonPathLocked() const;
+    std::wstring GetTweakAuditLogPathLocked() const;
+    std::wstring GetPerfAuditLogPathLocked() const;
+    std::wstring GetTurboAuditLogPathLocked() const;
+    std::wstring GetWave24AuditLogPathLocked() const;
+    std::wstring GetWave25AuditLogPathLocked() const;
+    std::wstring GetWave26AuditLogPathLocked() const;
+    std::wstring GetWave27AuditLogPathLocked() const;
+    std::wstring GetWave28AuditLogPathLocked() const;
+    std::wstring GetWave29AuditLogPathLocked() const;
+    std::wstring GetWave30AuditLogPathLocked() const;
+    std::wstring GetWave31AuditLogPathLocked() const;
+    std::wstring GetWave32AuditLogPathLocked() const;
+    std::wstring GetWave33AuditLogPathLocked() const;
+    std::wstring GetWave34AuditLogPathLocked() const;
+    std::wstring GetWave35AuditLogPathLocked() const;
+    std::wstring GetWave36AuditLogPathLocked() const;
+    std::wstring GetWave37AuditLogPathLocked() const;
+    std::wstring GetWave38AuditLogPathLocked() const;
+    std::wstring GetWave40AuditLogPathLocked() const;
+    std::wstring GetWave41AuditLogPathLocked() const;
+    std::wstring GetWave42AuditLogPathLocked() const;
+    std::wstring GetWave44AuditLogPathLocked() const;
+    std::wstring GetWave45AuditLogPathLocked() const;
+    std::wstring GetWave46FinalAuditLogPathLocked() const;
+    std::wstring GetWave47AuditLogPathLocked() const;
+    std::wstring GetWave48AuditLogPathLocked() const;
+    std::wstring GetWave49AuditLogPathLocked() const;
+    std::wstring GetWave50AuditLogPathLocked() const;
+    std::wstring GetWave51AuditLogPathLocked() const;
+    std::wstring GetWave52AuditLogPathLocked() const;
+    std::wstring GetHyperCoreAuditLogPathLocked() const;
+    std::wstring GetLastRestoreVerifyLogPathLocked() const;
+    std::wstring GetBundleInstallLogPathLocked() const;
+    std::wstring GetPartitionAuditLogPathLocked() const;
+    std::wstring GetAppSettingsPathLocked() const;
+    std::wstring GetTurboPrefsPathLocked() const;
+    std::wstring GetTurboSessionPathLocked() const;
+    std::wstring GetUserEnabledPathLocked() const;
+    std::wstring GetUserTweaksStatePathLocked() const;
+    std::wstring GetStateSyncLogPathLocked() const;
+    std::wstring GetTweakStateCachePathLocked() const;
+
+    bool SaveOrigStateLocked() const;
+    bool SaveHistoryJsonLocked() const;
+    bool SaveUserEnabledLocked() const;
+    void LoadOrigStateLocked();
+    void LoadHistoryLocked();
+    bool LoadHistoryJsonLocked();
+    void LoadUserEnabledLocked();
+
+    mutable std::mutex mutex_;
+    std::wstring configDir_;
+    std::map<std::string, RegOrigRecord> regOriginals_;
+    std::map<std::string, ServiceOrigRecord> serviceOriginals_;
+    std::map<std::string, std::string> customOriginals_;
+    std::map<std::string, UserEnabledTweakRecord> userEnabledTweaks_;
+    std::vector<ChangeRecord> history_;
+};
+
+} // namespace volt

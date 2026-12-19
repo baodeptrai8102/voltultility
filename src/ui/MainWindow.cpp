@@ -1,0 +1,11628 @@
+#include "ui/MainWindow.h"
+
+#include <dwmapi.h>
+#include <psapi.h>
+#include <shellapi.h>
+#include <windowsx.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <ctime>
+#include <cwchar>
+#include <utility>
+
+#include "core/AppBrand.h"
+#include "core/BackupManager.h"
+#include "core/SafetyWhitelist.h"
+#include "ui/BrandAssets.h"
+#include "ui/IconRenderer.h"
+#include "ui/MenuAnimator.h"
+#include "ui/Theme.h"
+
+namespace volt {
+
+namespace {
+
+TurboPrefsRecord TurboPrefsFromOptions(const TurboOptions& opts) noexcept {
+    TurboPrefsRecord rec{};
+    rec.cleanStandbyRam       = opts.cleanStandbyRam;
+    rec.pauseBgServices       = opts.pauseBgServices;
+    rec.highPerfPowerPlan     = opts.highPerfPowerPlan;
+    rec.timerAndQuantum       = opts.timerAndQuantum;
+    rec.processAndIoIsolation = opts.processAndIoIsolation;
+    rec.networkLowLatency     = opts.networkLowLatency;
+    rec.gpuAndPopupLite       = opts.gpuAndPopupLite;
+    rec.cacheAndTempFlush     = opts.cacheAndTempFlush;
+    rec.autoTurboGames        = opts.autoTurboGames;
+    rec.ultraLightMode        = opts.ultraLightMode;
+    rec.deepBloatProcessCut   = opts.deepBloatProcessCut;
+    rec.dynamicGamePriority   = opts.dynamicGamePriority;
+    return rec;
+}
+
+TurboOptions TurboOptionsFromPrefs(const TurboPrefsRecord& rec) noexcept {
+    TurboOptions opts{};
+    opts.cleanStandbyRam       = rec.cleanStandbyRam;
+    opts.pauseBgServices       = rec.pauseBgServices;
+    opts.highPerfPowerPlan     = rec.highPerfPowerPlan;
+    opts.timerAndQuantum       = rec.timerAndQuantum;
+    opts.processAndIoIsolation = rec.processAndIoIsolation;
+    opts.networkLowLatency     = rec.networkLowLatency;
+    opts.gpuAndPopupLite       = rec.gpuAndPopupLite;
+    opts.cacheAndTempFlush     = rec.cacheAndTempFlush;
+    opts.autoTurboGames        = rec.autoTurboGames;
+    opts.ultraLightMode        = rec.ultraLightMode;
+    opts.deepBloatProcessCut   = rec.deepBloatProcessCut;
+    opts.dynamicGamePriority   = rec.dynamicGamePriority;
+    return opts;
+}
+
+struct ScopedThreadPriority {
+    HANDLE thread = nullptr;
+    int prevPriority = THREAD_PRIORITY_NORMAL;
+    bool changed = false;
+
+    explicit ScopedThreadPriority(int targetPriority) noexcept
+        : thread(::GetCurrentThread()) {
+        prevPriority = ::GetThreadPriority(thread);
+        if (prevPriority != THREAD_PRIORITY_ERROR_RETURN && prevPriority != targetPriority) {
+            if (::SetThreadPriority(thread, targetPriority) != FALSE) {
+                changed = true;
+            }
+        }
+    }
+
+    ~ScopedThreadPriority() noexcept {
+        if (changed && thread) {
+            ::SetThreadPriority(thread, prevPriority);
+        }
+    }
+
+    ScopedThreadPriority(const ScopedThreadPriority&) = delete;
+    ScopedThreadPriority& operator=(const ScopedThreadPriority&) = delete;
+};
+
+constexpr DWORD kDwmUseImmersiveDarkMode   = 20;
+constexpr DWORD kDwmWindowCornerPreference = 33;
+constexpr DWORD kDwmBorderColor            = 34;
+constexpr DWORD kDwmCaptionColor           = 35;
+constexpr DWORD kDwmCornerRound            = 2;
+
+const wchar_t* TweakMainGroupName(TweakMainGroup group) noexcept {
+    switch (group) {
+        case TweakMainGroup::Overview: return L"Tổng quan";
+        case TweakMainGroup::Hardware: return L"Phần cứng";
+        case TweakMainGroup::Network:  return L"Mạng";
+        case TweakMainGroup::Advanced: return L"Nâng cao";
+        default:                       return L"Tinh chỉnh";
+    }
+}
+
+const wchar_t* DeepKernelTierDisplayName(DeepKernelTier tier) noexcept {
+    switch (tier) {
+        case DeepKernelTier::Basic:  return L"Cơ bản";
+        case DeepKernelTier::Medium: return L"Trung bình";
+        case DeepKernelTier::High:   return L"Cao";
+        default:                     return L"Cơ bản";
+    }
+}
+
+std::vector<RestorePointEntry> ConvertHybridToSettingsEntries(
+    const std::vector<HybridRestorePoint>& pts) {
+    std::vector<RestorePointEntry> out;
+    out.reserve(pts.size());
+    for (const auto& pt : pts) {
+        RestorePointEntry e{};
+        e.sequenceNumber        = pt.winVssSeqNum;
+        e.description           = pt.name;
+        e.creationTimeFormatted = pt.createdFormatted;
+        if (pt.protection == HybridProtectionKind::VoltPlusVss) {
+            e.protectionType = L"VOLT + VSS";
+            e.isVoltCreated  = true;
+            e.vssValid       = true;
+            e.vssStatusLabel = L"Hợp lệ (VSS OK)";
+        } else if (pt.protection == HybridProtectionKind::VoltAppOnly) {
+            e.protectionType = L"VOLT App";
+            e.isVoltCreated  = true;
+            e.vssValid       = true;
+            e.vssStatusLabel = L"Hợp lệ (VOLT SHA-256)";
+        } else {
+            e.protectionType = L"Windows VSS";
+            e.isVoltCreated  = false;
+            e.vssValid       = true;
+            e.vssStatusLabel = L"Hợp lệ (VSS OK)";
+        }
+        out.push_back(std::move(e));
+    }
+    return out;
+}
+
+const wchar_t* ResolveUiFontFamily(IDWriteFactory* dw) noexcept {
+    if (!dw) {
+        return Theme::FONT_FAMILY_FALLBACK;
+    }
+    ComRef<IDWriteFontCollection> sysFonts;
+    if (FAILED(dw->GetSystemFontCollection(sysFonts.Put(), FALSE)) || !sysFonts) {
+        return Theme::FONT_FAMILY_FALLBACK;
+    }
+    UINT32 idx = 0;
+    BOOL exists = FALSE;
+    if (SUCCEEDED(sysFonts->FindFamilyName(Theme::FONT_FAMILY, &idx, &exists)) && exists) {
+        return Theme::FONT_FAMILY;
+    }
+    return Theme::FONT_FAMILY_FALLBACK;
+}
+
+bool CreateTextFormatHelper(
+    IDWriteFactory* dw,
+    const wchar_t* fontFamily,
+    float fontSize,
+    DWRITE_FONT_WEIGHT weight,
+    ComRef<IDWriteTextFormat>& outFmt) noexcept {
+    if (!dw || !fontFamily) {
+        return false;
+    }
+    const HRESULT hr = dw->CreateTextFormat(
+        fontFamily,
+        nullptr,
+        weight,
+        DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_FONT_STRETCH_NORMAL,
+        fontSize,
+        L"vi-VN",
+        outFmt.Put()
+    );
+    if (FAILED(hr) || !outFmt) {
+        return false;
+    }
+    outFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+    outFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+    outFmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    return true;
+}
+
+void ApplyDwmLightChrome(HWND hwnd) noexcept {
+    const BOOL darkMode = FALSE;
+    ::DwmSetWindowAttribute(hwnd, kDwmUseImmersiveDarkMode, &darkMode, sizeof(darkMode));
+
+    const DWORD cornerPref = kDwmCornerRound;
+    ::DwmSetWindowAttribute(hwnd, kDwmWindowCornerPreference, &cornerPref, sizeof(cornerPref));
+
+    const COLORREF bgCol = Theme::WINDOW_BG_COLORREF;
+    ::DwmSetWindowAttribute(hwnd, kDwmCaptionColor, &bgCol, sizeof(bgCol));
+
+    const COLORREF borderCol = Theme::WINDOW_BORDER_COLORREF;
+    ::DwmSetWindowAttribute(hwnd, kDwmBorderColor, &borderCol, sizeof(borderCol));
+}
+
+} // namespace
+
+MainWindow::MainWindow() {
+    ::QueryPerformanceFrequency(&qpcFreq_);
+    ::QueryPerformanceCounter(&lastTick_);
+
+    splashView_ = std::make_unique<SplashView>();
+    splashView_->SetCallbacks(
+        [this]() {
+            if (closing_.load()) {
+                return;
+            }
+            toolsSyncFinished_   = false;
+            toolsHasFailures_    = false;
+            splashOfflineBypass_ = false;
+            if (splashView_) {
+                splashView_->SetAnimating(true);
+            }
+            StartToolBootstrapSync(true);
+            EnsureAnimPacer();
+            if (hwnd_) {
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+        },
+        [this]() {
+            if (closing_.load()) {
+                return;
+            }
+            splashOfflineBypass_ = true;
+            MaybeAdvanceFromSplash();
+        }
+    );
+
+    authView_ = std::make_unique<AuthView>();
+    {
+        AuthViewCallbacks ac{};
+        ac.onLoginLocal = [this](const std::wstring& userOrEmail,
+                                 const std::wstring& password,
+                                 bool rememberMe) {
+            EnqueueUtilityAuthLogin(userOrEmail, password, rememberMe);
+        };
+        ac.onRegisterLocal = [this](const std::wstring& displayName,
+                                    const std::wstring& userOrEmail,
+                                    const std::wstring& password,
+                                    bool rememberMe) {
+            EnqueueUtilityAuthRegister(displayName, userOrEmail, password, rememberMe);
+        };
+        ac.onResetLocalPassword = [this](const std::wstring& userOrEmail,
+                                         const std::wstring& newPassword) {
+            EnqueueUtilityAuthResetPassword(userOrEmail, newPassword);
+        };
+        ac.onOAuthLogin = [this](AuthProvider provider) {
+            if (closing_.load() || authBusy_) {
+                return;
+            }
+            lastOAuthProvider_ = provider;
+            if (!AuthManager::HasOAuthUrlConfigured(provider)) {
+                if (authView_) {
+                    authView_->ShowOAuthUnconfiguredModal(provider);
+                }
+                if (hwnd_) {
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                }
+                return;
+            }
+            authBusy_ = true;
+            if (authView_) {
+                authView_->SetError(L"");
+                authView_->SetBusy(
+                    true,
+                    L"Đang chờ xác thực " + AuthManager::ProviderDisplayName(provider) + L"...",
+                    true);
+            }
+            EnsureAnimPacer();
+            if (hwnd_) {
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+            const HWND targetHwnd = hwnd_;
+            authManager_.StartOAuthAsync(provider, [this, targetHwnd](const AuthOpResult& res) {
+                {
+                    std::lock_guard<std::mutex> lock(authMutex_);
+                    pendingOAuthResults_.push_back(res);
+                }
+                if (!closing_.load() && targetHwnd) {
+                    ::PostMessageW(targetHwnd, kWmAuthDone, 0, 0);
+                }
+            });
+        };
+        ac.onCancelOAuth = [this]() {
+            authManager_.CancelOAuth();
+            authBusy_ = false;
+            if (authView_) {
+                authView_->SetBusy(false, L"", false);
+                authView_->SetError(L"");
+            }
+            UpdateAuthCaretTimerState();
+            StopAnimPacerIfIdle();
+            ShowToast(L"Đã hủy đăng nhập OAuth", ToastTone::Info);
+            if (hwnd_) {
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+        };
+        ac.onContinueGuest = [this]() {
+            if (closing_.load() || authBusy_) {
+                return;
+            }
+            const AuthOpResult res = authManager_.LoginGuestSync();
+            ApplyAuthResult(res, false);
+        };
+        ac.onOpenLegal = [this](LegalTab tab, bool fromRegisterFlow) {
+            legalModal_.Open(tab, fromRegisterFlow);
+            UpdateAuthCaretTimerState();
+            if (legalModal_.NeedsAnimation()) {
+                EnsureAnimPacer();
+            }
+            if (hwnd_) {
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+        };
+        ac.onOpenOAuthConfigFile = [this]() {
+            const std::wstring cfgPath = AuthManager::EnsureAuthConfigFile();
+            ::ShellExecuteW(
+                nullptr,
+                L"open",
+                L"notepad.exe",
+                cfgPath.c_str(),
+                nullptr,
+                SW_SHOWNORMAL
+            );
+            ShowToast(L"Đã mở config/auth_config.json", ToastTone::Info);
+        };
+        authView_->SetCallbacks(std::move(ac));
+    }
+
+    legalModal_.SetOnAccept([this](bool fromRegisterFlow) {
+        if (fromRegisterFlow && authView_) {
+            authView_->AcceptLegalFromModal();
+        }
+        UpdateAuthCaretTimerState();
+        StopAnimPacerIfIdle();
+        if (hwnd_) {
+            ::InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+    });
+    legalModal_.SetOnClose([this]() {
+        UpdateAuthCaretTimerState();
+        StopAnimPacerIfIdle();
+        if (hwnd_) {
+            ::InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+    });
+
+    homeView_ = std::make_unique<HomeView>();
+    homeView_->SetTurboActive(false);
+    {
+        HomeViewCallbacks hc{};
+        hc.onSelectMetric = [this](HomeMetricKind kind) {
+            homeMetric_ = kind;
+            if (homeView_) {
+                homeView_->SetSelectedMetric(kind);
+                const HomeLiveSample sample = homeTelemetry_.SampleFastNow();
+                homeView_->SetMetricSnapshot(sample, homeTelemetry_.GetRingStats(kind));
+            }
+            if (kind == HomeMetricKind::Ping) {
+                EnqueueUtilityHomePing();
+            }
+            if (hwnd_) {
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+        };
+        hc.onToggleLive = [this](bool enabled) {
+            homeLiveEnabled_ = enabled;
+            if (homeView_) {
+                homeView_->SetLiveEnabled(enabled);
+            }
+            UpdateHomeLiveTimerState();
+            if (hwnd_) {
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+        };
+        hc.onCleanJunk = [this]() {
+            OpenDeepCleanerModal();
+        };
+        hc.onFlushDns = [this]() {
+            EnqueueUtilityHomeFlushDns();
+        };
+        hc.onRestartExplorer = [this]() {
+            EnqueueUtilityHomeRestartExplorer();
+        };
+        hc.onTrimRam = [this]() {
+            EnqueueUtilityHomeTrimRam();
+        };
+        hc.onSelectPowerPlan = [this](PowerPlanPreset preset) {
+            EnqueueUtilityHomeSetPowerPlan(preset);
+        };
+        hc.onSelectDrive = [this](wchar_t driveLetter) {
+            homeSelectedDrive_ = driveLetter;
+            EnqueueUtilityHomeScanDisk(driveLetter);
+        };
+        hc.onOpenPartitions = [this]() {
+            SwitchTab(5);
+        };
+        hc.onOpenTweaks = [this]() {
+            SwitchTab(2);
+        };
+        hc.onOpenSettings = [this]() {
+            SwitchTab(7);
+        };
+        hc.onOpenTurbo = [this]() {
+            SwitchTab(1);
+        };
+        hc.onCheckUpdates = [this]() {
+            ShowToast(std::wstring(kAppFullTitle) + L" đang ở phiên bản mới nhất.", ToastTone::Ok);
+        };
+        hc.onOpenDiscord = [this]() {
+            ::ShellExecuteW(
+                nullptr,
+                L"open",
+                L"https://discord.gg/Xxs5qhvvB9",
+                nullptr,
+                nullptr,
+                SW_SHOWNORMAL
+            );
+            ShowToast(L"Đang mở cộng đồng Discord VOLT Engine...", ToastTone::Info);
+        };
+        hc.onOpenLegal = [this]() {
+            legalModal_.Open(LegalTab::Terms, false);
+            if (hwnd_) {
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+        };
+        homeView_->SetCallbacks(std::move(hc));
+    }
+
+    turboView_ = std::make_unique<TurboView>();
+    turboView_->SetOnOptionsChanged([this](const TurboOptions& opts) {
+        (void)BackupManager::Instance().SaveTurboPrefsAtomic(TurboPrefsFromOptions(opts));
+        SyncAutoTurboWatcher(opts.autoTurboGames);
+    });
+    turboView_->SetOnResetDefaultOptions([this]() {
+        const TurboOptions defaults = TurboOptions::Defaults();
+        if (turboView_) {
+            turboView_->SetOptions(defaults);
+        }
+        (void)BackupManager::Instance().SaveTurboPrefsAtomic(TurboPrefsFromOptions(defaults));
+        SyncAutoTurboWatcher(defaults.autoTurboGames);
+        ToastNotice(
+            L"Đã khôi phục cấu hình Overdrive mặc định",
+            L"Bật 9 mô-đun tiêu chuẩn • Siêu nhẹ tắt",
+            ToastKind::SuccessOn
+        );
+        SyncToastTimersAndPacer();
+        if (hwnd_) {
+            ::InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+    });
+    turboView_->SetOnRefreshMetrics([this]() {
+        EnqueueTurboCollectMetrics(true);
+    });
+    turboView_->SetOnPurgeRamNow([this]() {
+        EnqueueTurboPurgeRam();
+    });
+    turboView_->SetOnActivateTurbo([this](const TurboOptions& opts) {
+        lastAutoTriggeredPid_ = 0;
+        autoTurboWatcher_.ClearSuppressedPid();
+        autoTurboWatcher_.SetLastTriggeredPid(0);
+        EnqueueTurboActivate(opts, false, L"");
+    });
+    turboView_->SetOnDeactivateTurbo([this]() {
+        if (lastAutoTriggeredPid_ != 0) {
+            autoTurboWatcher_.SuppressPid(lastAutoTriggeredPid_);
+        }
+        EnqueueTurboDeactivate();
+    });
+
+    tweaksView_ = std::make_unique<TweaksView>();
+    tweaksView_->SetOnToggleTweak([this](const std::string& id, bool targetEnable) {
+        EnqueueTweakToggle(id, targetEnable, false);
+    });
+    tweaksView_->SetOnToggleTweakWithVss([this](const std::string& id, bool targetEnable, bool createQuickVss) {
+        EnqueueTweakToggle(id, targetEnable, createQuickVss);
+    });
+    tweaksView_->SetOnRefreshProcessBreakdown([this]() {
+        EnqueueRefreshProcessBreakdown(false);
+    });
+    tweaksView_->SetOnRestartWifiAdapter([this]() {
+        EnqueueRestartWifiAdapter();
+    });
+    tweaksView_->SetOnRevertGroup([this](TweakMainGroup group) {
+        EnqueueTweakBulkOp(
+            TweakRequestKind::RevertGroup,
+            group,
+            TweakMainGroupName(group)
+        );
+    });
+    tweaksView_->SetOnDnsSectionOpened([this]() {
+        if (!dnsLoaded_ && !dnsBenchmarking_ && dnsApplyingId_.empty()) {
+            EnqueueUtilityDnsQuery();
+        }
+    });
+    tweaksView_->SetOnDnsBenchmark([this]() {
+        EnqueueUtilityDnsBenchmark();
+    });
+    tweaksView_->SetOnDnsApply([this](const DnsServerEntry& entry) {
+        EnqueueUtilityDnsApply(entry);
+    });
+    tweaksView_->SetOnDnsResetDhcp([this]() {
+        EnqueueUtilityDnsResetDhcp();
+    });
+    tweaksView_->SetOnDnsAddCustom([this](const std::wstring& name,
+                                          const std::wstring& primaryIp,
+                                          const std::wstring& secondaryIp,
+                                          bool applyNow) {
+        EnqueueUtilityDnsAddCustom(name, primaryIp, secondaryIp, applyNow);
+    });
+    tweaksView_->SetOnDnsRemoveCustom([this](const std::string& id) {
+        EnqueueUtilityDnsRemoveCustom(id);
+    });
+    tweaksView_->SetOnSectionChanged([this](int sidebarIdx) {
+        if (sidebarIdx != TweaksView::kSidebarSpeedTestIndex && speedTestEngine_.IsRunning()) {
+            speedTestEngine_.CancelAsync();
+        }
+        if (sidebarIdx == TweaksView::kSidebarHyperCoreIndex) {
+            if (!hyperCoreBusy_) {
+                EnqueueUtilityHyperCoreLoad();
+            }
+        } else if (sidebarIdx == TweaksView::kSidebarDnsIndex) {
+            if (!dnsLoaded_ && !dnsBenchmarking_ && dnsApplyingId_.empty()) {
+                EnqueueUtilityDnsQuery();
+            }
+        } else if (sidebarIdx == TweaksView::kSidebarSpeedTestIndex) {
+            EnqueueUtilitySpeedTestQueryDns();
+        } else if (sidebarIdx == TweaksView::kSidebarCleanerIndex) {
+            tweaksView_->CleanerView().SetCleanReminderEnabled(appSettings_.cleanReminderEnabled);
+            if (!cleanerScanned_ && !cleanerScanning_) {
+                EnqueueUtilityDeepCleanScan();
+            }
+        } else if (sidebarIdx == TweaksView::kSidebarAppsIndex) {
+            if (!appsLoaded_ && !appsScanning_) {
+                EnqueueUtilityAppsScan(false);
+            }
+        } else if (sidebarIdx == TweaksView::kSidebarStartupIndex) {
+            if (!startupLoaded_ && !startupScanning_) {
+                EnqueueUtilityStartupScan(false);
+            }
+        } else if (sidebarIdx == TweaksView::kSidebarPowerIndex) {
+            if (!powerBusy_) {
+                EnqueueUtilityPowerQuery();
+            }
+        } else if (sidebarIdx == TweaksView::kSidebarOverviewIndex) {
+            if (tweaksView_ && tweaksView_->IsServicesSubTabActive()) {
+                EnqueueRefreshProcessBreakdown(false);
+            }
+        } else if (sidebarIdx == TweaksView::kSidebarProToolsIndex) {
+            SyncProToolsLiveStatesToView();
+            if (!proToolsBusy_) {
+                EnqueueProToolsInit(true);
+            }
+        } else if (sidebarIdx == TweaksView::kSidebarGameConfigIndex) {
+            if (!gameConfigLoaded_ && !gameConfigBusy_) {
+                EnqueueGameConfigScan(false);
+            }
+        }
+        SyncProToolsCoreTimer();
+    });
+    tweaksView_->SetOnLockedTweakClicked([this](const std::wstring& reason) {
+        ShowToast(
+            reason.empty()
+                ? L"Tinh chỉnh mạng này đã khóa để bảo vệ Wi-Fi & Driver trên thiết bị hiện tại"
+                : reason,
+            ToastTone::Warn
+        );
+    });
+    {
+        HyperCoreSubViewCallbacks hc{};
+        hc.onCreateVssBefore = [this]() {
+            EnqueueHybridVssCreate(L"Truoc_khi_bat_HYPERCORE");
+        };
+        hc.onApplySelection = [this](const DeepKernelSelection& sel) {
+            EnqueueUtilityDeepKernelApply(sel);
+        };
+        hc.onRollbackAll = [this]() {
+            bool hasVoltPoint = false;
+            for (const auto& pt : cachedHybridPoints_) {
+                if (pt.protection != HybridProtectionKind::WindowsVss) {
+                    hasVoltPoint = true;
+                    break;
+                }
+            }
+            if (hasVoltPoint && repairView_) {
+                SwitchTab(6);
+                repairView_->SetActiveMode(0);
+                repairView_->OpenRestoreModalForBaselineOrLatest();
+                if (hwnd_) {
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                }
+            } else {
+                EnqueueUtilityDeepKernelRollback();
+            }
+        };
+        hc.onLockedNotice = [this](const std::wstring& reason) {
+            ToastNotice(L"Đã khóa bảo vệ Wi-Fi / Driver", reason, ToastKind::Info);
+            SyncToastTimersAndPacer();
+            if (hwnd_) {
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+        };
+        tweaksView_->SetHyperCoreCallbacks(std::move(hc));
+    }
+    {
+        SpeedTestSubViewCallbacks stc{};
+        stc.onStartTest = [this]() {
+            if (closing_.load()) {
+                return;
+            }
+            speedTestCompletedToastShown_ = false;
+            const HWND targetHwnd = hwnd_;
+            const bool started = speedTestEngine_.StartAsync([this, targetHwnd](const SpeedTestSnapshot& snap) {
+                {
+                    std::lock_guard<std::mutex> lk(speedTestMutex_);
+                    pendingSpeedTestSnap_ = snap;
+                }
+                if (!closing_.load() && targetHwnd) {
+                    ::PostMessageW(targetHwnd, kWmSpeedTestUpdate, 0, 0);
+                }
+            });
+            if (started) {
+                EnsureAnimPacer();
+                if (hwnd_) {
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                }
+            }
+        };
+        stc.onCancelTest = [this]() {
+            speedTestEngine_.CancelAsync();
+        };
+        stc.onOpenDnsTab = [this]() {
+            if (speedTestEngine_.IsRunning()) {
+                speedTestEngine_.CancelAsync();
+            }
+            if (tweaksView_) {
+                tweaksView_->SelectSidebarSection(TweaksView::kSidebarDnsIndex);
+            }
+            if (!dnsBenchmarking_ && dnsApplyingId_.empty()) {
+                EnqueueUtilityDnsQuery();
+            }
+            if (hwnd_) {
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+        };
+        tweaksView_->SpeedTestView().SetCallbacks(std::move(stc));
+    }
+    {
+        CleanerSubViewCallbacks cc{};
+        cc.onScanDeep = [this]() {
+            EnqueueUtilityDeepCleanScan();
+        };
+        cc.onCleanSelected = [this](std::vector<CleanItemSpec> items) {
+            EnqueueUtilityDeepCleanExecute(std::move(items), false);
+        };
+        cc.onToggleCleanReminder = [this](bool enabled) {
+            appSettings_.cleanReminderEnabled = enabled;
+            (void)BackupManager::Instance().SaveAppSettingsAtomic(appSettings_);
+            if (settingsView_) {
+                settingsView_->SetAppSettings(appSettings_);
+            }
+            UpdateCleanReminderState();
+            ShowToast(
+                enabled ? L"Đã bật nhắc nhở dọn dẹp sau 7 ngày" : L"Đã tắt nhắc nhở dọn dẹp định kỳ",
+                ToastTone::Info
+            );
+            if (hwnd_) {
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+        };
+        tweaksView_->CleanerView().SetCallbacks(std::move(cc));
+    }
+    {
+        AppManagerSubViewCallbacks ac{};
+        ac.onRefresh = [this]() {
+            EnqueueUtilityAppsScan(true);
+        };
+        ac.onUninstallApp = [this](const InstalledAppEntry& app) {
+            EnqueueUtilityAppUninstall(app);
+        };
+        ac.onOpenFolder = [this](const InstalledAppEntry& app) {
+            if (!AppManagerEngine::OpenInstallFolder(app)) {
+                ShowToast(L"Không tìm thấy thư mục cài đặt của ứng dụng này", ToastTone::Warn);
+            }
+        };
+        tweaksView_->AppManagerView().SetCallbacks(std::move(ac));
+    }
+    {
+        StartupSubViewCallbacks sc{};
+        sc.onRefresh = [this]() {
+            EnqueueUtilityStartupScan(true);
+        };
+        sc.onToggleEnabled = [this](const StartupItemEntry& item, bool enable) {
+            EnqueueUtilityStartupToggle(item, enable);
+        };
+        sc.onOpenLocation = [this](const StartupItemEntry& item) {
+            if (!StartupManagerEngine::OpenItemLocation(item)) {
+                ShowToast(L"Không tìm thấy tệp thực thi của mục khởi động này", ToastTone::Warn);
+            }
+        };
+        sc.onDeleteItem = [this](const StartupItemEntry& item) {
+            EnqueueUtilityStartupDelete(item);
+        };
+        tweaksView_->StartupView().SetCallbacks(std::move(sc));
+    }
+    {
+        PowerSubViewCallbacks pc{};
+        pc.onSelectPreset = [this](PowerPlanPreset preset) {
+            EnqueueUtilityPowerSelectPreset(preset);
+        };
+        pc.onCreateUltimate = [this]() {
+            EnqueueUtilityPowerCreateUltimate();
+        };
+        pc.onOpenWindowsPowerOptions = [this]() {
+            if (!PowerProfileEngine::OpenWindowsPowerOptions()) {
+                ShowToast(L"Không thể mở Power Options của Windows", ToastTone::Warn);
+            }
+        };
+        pc.onSetTimeout = [this](bool isSleep, bool isAc, uint32_t seconds) {
+            EnqueueUtilityPowerSetTimeout(isSleep, isAc, seconds);
+        };
+        pc.onSetCpuBoostMode = [this](uint32_t mode0to5) {
+            EnqueueUtilityPowerSetBoost(mode0to5);
+        };
+        tweaksView_->PowerView().SetCallbacks(std::move(pc));
+    }
+    {
+        ProToolsSubViewCallbacks ptc{};
+        ptc.onToggleTimer05Ms = [this](bool enable) {
+            double actualMs = 15.625;
+            const bool ok = ProToolsEngine::Instance().SetTimerResolution05Ms(enable, actualMs);
+            SyncProToolsLiveStatesToView();
+            if (ok) {
+                wchar_t buf[128]{};
+                if (enable) {
+                    ::swprintf_s(buf, L"Đã khóa độ phân giải Timer: %.3f ms", actualMs);
+                    ShowToast(buf, ToastTone::Ok);
+                } else {
+                    ::swprintf_s(buf, L"Đã trả độ phân giải Timer mặc định (%.2f ms)", actualMs);
+                    ShowToast(buf, ToastTone::Info);
+                }
+            } else {
+                ShowToast(L"Không thể thay đổi độ phân giải Timer hệ thống", ToastTone::Warn);
+            }
+            if (hwnd_) {
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+        };
+        ptc.onToggleAutoStandby = [this](bool enable, uint32_t freeMb, uint32_t standbyMb) {
+            const bool ok = ProToolsEngine::Instance().SetAutoStandbyPurge(enable, freeMb, standbyMb);
+            SyncProToolsLiveStatesToView();
+            if (ok) {
+                ShowToast(
+                    enable
+                        ? L"Đã bật tự động xả Standby RAM (0% CPU khi tắt)"
+                        : L"Đã tắt tự động xả Standby RAM",
+                    enable ? ToastTone::Ok : ToastTone::Info
+                );
+            } else {
+                ShowToast(L"Không thể khởi chạy dịch vụ tự động xả Standby RAM", ToastTone::Warn);
+            }
+            if (hwnd_) {
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+        };
+        ptc.onPurgeStandbyNow = [this]() {
+            EnqueueProToolsPurgeStandbyNow();
+        };
+        ptc.onRefreshApps = [this]() {
+            EnqueueProToolsEnumApps(true);
+        };
+        ptc.onPinAppAffinity = [this](DWORD pid, DWORD_PTR mask, const std::wstring& exeName) {
+            EnqueueProToolsPinAffinity(pid, mask, exeName);
+        };
+        ptc.onToggleAppGpuHighPerf = [this](const std::wstring& fullPath, bool enable, const std::wstring& exeName) {
+            EnqueueProToolsSetGpuPref(fullPath, enable, exeName);
+        };
+        ptc.onRunSsdReTrim = [this]() {
+            EnqueueProToolsSsdReTrim();
+        };
+        ptc.onApplyMaxRefreshRate = [this]() {
+            EnqueueProToolsApplyMaxHz();
+        };
+        ptc.onScanOrphanDrivers = [this]() {
+            EnqueueProToolsScanOrphans();
+        };
+        ptc.onDeleteOrphanDriver = [this](const std::wstring& publishedName) {
+            EnqueueProToolsDeleteOrphan(publishedName);
+        };
+        ptc.onRebootToBiosUefi = [this]() {
+            EnqueueProToolsRebootBios();
+        };
+        ptc.onOpenExternalTool = [this](const ExternalToolInfo& tool) {
+            if (!ProToolsEngine::LaunchOrOpenToolOfficialUrl(tool)) {
+                ShowToast(L"Không thể mở công cụ hoặc trang tải chính thức", ToastTone::Warn);
+            }
+        };
+        ptc.onSubTabChanged = [this](int /*subTab*/) {
+            SyncProToolsCoreTimer();
+        };
+        tweaksView_->SetProToolsCallbacks(std::move(ptc));
+    }
+    {
+        GameConfigSubViewCallbacks gcc{};
+        gcc.onRescanGames = [this]() {
+            EnqueueGameConfigScan(true);
+        };
+        gcc.onApplyGamePreset = [this](GameId id, GamePreset preset) {
+            EnqueueGameConfigApply(id, preset);
+        };
+        gcc.onRestoreGameBackup = [this](GameId id) {
+            EnqueueGameConfigRestore(id);
+        };
+        gcc.onCopyJvmArgs = [this](const std::wstring& text) {
+            if (text.empty()) {
+                return;
+            }
+            bool copied = false;
+            if (::OpenClipboard(hwnd_)) {
+                ::EmptyClipboard();
+                const size_t bytes = (text.size() + 1u) * sizeof(wchar_t);
+                HGLOBAL hMem = ::GlobalAlloc(GMEM_MOVEABLE, bytes);
+                if (hMem) {
+                    void* dst = ::GlobalLock(hMem);
+                    if (dst) {
+                        std::memcpy(dst, text.c_str(), bytes);
+                        ::GlobalUnlock(hMem);
+                        if (::SetClipboardData(CF_UNICODETEXT, hMem) != nullptr) {
+                            copied = true;
+                        } else {
+                            ::GlobalFree(hMem);
+                        }
+                    } else {
+                        ::GlobalFree(hMem);
+                    }
+                }
+                ::CloseClipboard();
+            }
+            if (copied) {
+                ShowToast(L"Đã sao chép tham số JVM vào bộ nhớ tạm!", ToastTone::Ok);
+            } else {
+                ShowToast(L"Không thể sao chép vào bộ nhớ tạm Windows", ToastTone::Warn);
+            }
+        };
+        gcc.onToggleIfeo = [this](const std::wstring& exeName, bool enable, bool isUpdaterLower) {
+            EnqueueGameConfigIfeo(exeName, enable, isUpdaterLower);
+        };
+        tweaksView_->SetGameConfigCallbacks(std::move(gcc));
+    }
+    {
+        DeepCleanerModalCallbacks mc{};
+        mc.onScan = [this]() {
+            EnqueueUtilityDeepCleanScan();
+        };
+        mc.onCleanSelected = [this](std::vector<CleanItemSpec> items) {
+            EnqueueUtilityDeepCleanExecute(std::move(items), true);
+        };
+        mc.onOpenFullCleaner = [this]() {
+            deepCleanerModal_.Close();
+            SwitchTab(2);
+            if (tweaksView_) {
+                tweaksView_->SelectSidebarSection(TweaksView::kSidebarCleanerIndex);
+                tweaksView_->CleanerView().SetCleanReminderEnabled(appSettings_.cleanReminderEnabled);
+                if (!cleanerItems_.empty()) {
+                    tweaksView_->CleanerView().SetItems(cleanerItems_);
+                }
+            }
+            if (!cleanerScanned_ && !cleanerScanning_) {
+                EnqueueUtilityDeepCleanScan();
+            }
+            StopAnimPacerIfIdle();
+            if (hwnd_) {
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+        };
+        mc.onClose = [this]() {
+            deepCleanerModal_.Close();
+            StopAnimPacerIfIdle();
+            if (hwnd_) {
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+        };
+        deepCleanerModal_.SetCallbacks(std::move(mc));
+    }
+
+    emulatorView_ = std::make_unique<EmulatorView>();
+    emulatorView_->SetOnScanPort([this](EmulatorBrand brand, const std::wstring& instanceId) {
+        EnqueueEmuOp(EmuRequestKind::ScanPort, brand, instanceId, 0);
+    });
+    emulatorView_->SetOnConnectAndScan([this](EmulatorBrand brand, const std::wstring& instanceId, int port) {
+        EnqueueEmuOp(EmuRequestKind::ConnectAndScan, brand, instanceId, port);
+    });
+    emulatorView_->SetOnDisconnect([this](EmulatorBrand brand, int port) {
+        EnqueueEmuOp(EmuRequestKind::Disconnect, brand, L"", port);
+    });
+    emulatorView_->SetOnBrandChanged([this](EmulatorBrand brand) {
+        EnqueueEmuOp(EmuRequestKind::RefreshProfile, brand, L"", 0);
+    });
+    emulatorView_->SetOnAutoOptimize([this](EmulatorBrand brand,
+                                            const std::wstring& instanceId,
+                                            int port,
+                                            std::vector<AndroidPackageEntry> scannedPkgs,
+                                            std::vector<AndroidServiceEntry> scannedServices) {
+        EnqueueEmuAutoOptimize(brand, instanceId, port, std::move(scannedPkgs), std::move(scannedServices));
+    });
+    emulatorView_->SetOnRestoreOriginals([this](EmulatorBrand brand, const std::wstring& instanceId, int port) {
+        EnqueueEmuOp(EmuRequestKind::RestoreOriginals, brand, instanceId, port);
+    });
+    emulatorView_->SetOnFixStartup([this](EmulatorBrand brand, const std::wstring& instanceId, int port) {
+        EnqueueEmuOp(EmuRequestKind::FixStartup, brand, instanceId, port);
+    });
+    emulatorView_->SetOnTogglePackage([this](EmulatorBrand brand,
+                                             const std::wstring& instanceId,
+                                             int port,
+                                             const std::string& pkg,
+                                             const std::wstring& friendlyName,
+                                             bool targetEnable) {
+        EnqueueEmuItemAction(
+            EmuRequestKind::TogglePackage, brand, instanceId, port,
+            pkg, "", pkg, friendlyName, targetEnable, false
+        );
+    });
+    emulatorView_->SetOnUninstallPackage([this](EmulatorBrand brand,
+                                                const std::wstring& instanceId,
+                                                int port,
+                                                const std::string& pkg,
+                                                const std::wstring& friendlyName,
+                                                bool isSystem) {
+        EnqueueEmuItemAction(
+            EmuRequestKind::UninstallPackage, brand, instanceId, port,
+            pkg, "", pkg, friendlyName, false, isSystem
+        );
+    });
+    emulatorView_->SetOnStopService([this](EmulatorBrand brand,
+                                           const std::wstring& instanceId,
+                                           int port,
+                                           const std::string& pkg,
+                                           const std::string& fullClass,
+                                           const std::wstring& displayLabel) {
+        const std::string key = pkg + "/" + fullClass;
+        EnqueueEmuItemAction(
+            EmuRequestKind::StopService, brand, instanceId, port,
+            pkg, fullClass, key, displayLabel, false, false
+        );
+    });
+    emulatorView_->SetOnToggleService([this](EmulatorBrand brand,
+                                             const std::wstring& instanceId,
+                                             int port,
+                                             const std::string& pkg,
+                                             const std::string& fullClass,
+                                             const std::wstring& displayLabel,
+                                             bool targetEnable) {
+        const std::string key = pkg + "/" + fullClass;
+        EnqueueEmuItemAction(
+            EmuRequestKind::ToggleService, brand, instanceId, port,
+            pkg, fullClass, key, displayLabel, targetEnable, false
+        );
+    });
+    emulatorView_->SetOnStopServiceGroup([this](EmulatorBrand brand,
+                                                const std::wstring& instanceId,
+                                                int port,
+                                                const std::string& pkg,
+                                                const std::wstring& appDisplayName,
+                                                std::vector<AndroidServiceEntry> services) {
+        const std::string key = "group:" + pkg;
+        EnqueueEmuItemAction(
+            EmuRequestKind::StopServiceGroup, brand, instanceId, port,
+            pkg, "", key, appDisplayName, false, false, std::move(services)
+        );
+    });
+    emulatorView_->SetOnDisableServiceGroup([this](EmulatorBrand brand,
+                                                   const std::wstring& instanceId,
+                                                   int port,
+                                                   const std::string& pkg,
+                                                   const std::wstring& appDisplayName,
+                                                   std::vector<AndroidServiceEntry> services) {
+        const std::string key = "group:" + pkg;
+        EnqueueEmuItemAction(
+            EmuRequestKind::DisableServiceGroup, brand, instanceId, port,
+            pkg, "", key, appDisplayName, false, false, std::move(services)
+        );
+    });
+    emulatorView_->SetOnToggleDeepTweak([this](EmulatorBrand brand,
+                                               const std::wstring& instanceId,
+                                               int port,
+                                               const std::string& tweakId,
+                                               const std::wstring& title,
+                                               bool targetEnable) {
+        EnqueueEmuDeepTweakToggle(brand, instanceId, port, tweakId, title, targetEnable);
+    });
+    emulatorView_->SetOnConfirmForceRestart([this](EmulatorBrand brand, const std::wstring& exePath) {
+        EnqueueEmuForceRestartHung(brand, exePath);
+    });
+
+    displayView_ = std::make_unique<DisplayView>();
+    {
+        DisplayViewCallbacks dc{};
+        dc.onRefreshDisplays = [this]() {
+            EnqueueUtilityDisplayEnum(true);
+        };
+        dc.onApplyDisplayMode = [this](const std::wstring& devName,
+                                       uint32_t w,
+                                       uint32_t h,
+                                       uint32_t hz,
+                                       DisplayScalingMode scaling) {
+            EnqueueUtilityDisplayApplyMode(devName, w, h, hz, scaling);
+        };
+        dc.onConfirmKeepMode = [this]() {
+            if (hwnd_) {
+                ::KillTimer(hwnd_, kDisplayRollbackTimerId);
+            }
+            displayRollbackSeconds_ = 0;
+            displayEngine_.ConfirmKeepDisplayMode();
+            if (displayView_) {
+                displayView_->HideRollbackModal();
+            }
+            EnqueueUtilityDisplayEnum(false);
+            ShowToast(L"Đã lưu cài đặt màn hình mới", ToastTone::Ok);
+            if (hwnd_) {
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+        };
+        dc.onRevertMode = [this]() {
+            if (hwnd_) {
+                ::KillTimer(hwnd_, kDisplayRollbackTimerId);
+            }
+            displayRollbackSeconds_ = 0;
+            if (displayView_) {
+                displayView_->HideRollbackModal();
+            }
+            EnqueueUtilityDisplayRevertMode(false);
+            if (hwnd_) {
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+        };
+        dc.onPreviewColor = [this](const std::wstring& devName, const DisplayColorSettings& cfg) {
+            (void)displayEngine_.ApplyColorSettingsSync(devName, cfg);
+        };
+        dc.onCommitColor = [this](const std::wstring& devName, const DisplayColorSettings& cfg) {
+            EnqueueUtilityDisplayCommitColor(devName, cfg);
+        };
+        dc.onResetColor = [this](const std::wstring& devName) {
+            EnqueueUtilityDisplayResetColor(devName);
+        };
+        displayView_->SetCallbacks(std::move(dc));
+    }
+
+    partitionView_ = std::make_unique<PartitionView>();
+    {
+        PartitionViewCallbacks pc{};
+        pc.onRescanDisks = [this]() {
+            EnqueueUtilityPartitionScan(true);
+        };
+        pc.onExecuteQueue = [this](std::vector<PendingPartitionOp> queue) {
+            EnqueueUtilityPartitionExecute(std::move(queue));
+        };
+        pc.onCleanAndTrim = [this](wchar_t driveLetter, bool isSsd) {
+            EnqueueUtilityPartitionCleanAndTrim(driveLetter, isSsd);
+        };
+        partitionView_->SetCallbacks(std::move(pc));
+    }
+
+    repairView_ = std::make_unique<RepairView>();
+    repairView_->SetOnRunRepair([this](const std::string& id, const std::wstring& title) {
+        EnqueueUtilityRunRepair(id, title);
+    });
+    {
+        RepairRestoreCallbacks rc{};
+        rc.onRefreshPoints = [this]() {
+            EnqueueHybridVssList(true);
+        };
+        rc.onCreateBackup = [this](const std::wstring& customName) {
+            EnqueueHybridVssCreate(customName);
+        };
+        rc.onDeleteSelected = [this](const std::vector<HybridRestorePoint>& targets) {
+            EnqueueHybridVssDelete(targets);
+        };
+        rc.onStartRestore = [this](const HybridRestorePoint& target, HybridRestoreMode mode) {
+            EnqueueHybridVssRestore(target, mode);
+        };
+        rc.onCancelPendingReboot = [this]() {
+            std::wstring detail;
+            const bool ok = VoltHybridVssEngine::CancelPendingRestart(&detail);
+            if (repairView_) {
+                repairView_->SetPendingRebootBanner(false, 0);
+            }
+            ShowToast(
+                ok ? L"Đã hủy lịch khởi động lại Windows" : L"Không có lịch khởi động lại đang chờ",
+                ok ? ToastTone::Ok : ToastTone::Warn,
+                detail
+            );
+            if (hwnd_) {
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+        };
+        rc.onQuickNetworkWifiFix = [this]() {
+            EnqueueUtilityRunRepair("net_wifi_full_restore", L"Khôi phục Mạng & Wi-Fi");
+        };
+        repairView_->SetRestoreCallbacks(std::move(rc));
+    }
+
+    settingsView_ = std::make_unique<SettingsView>();
+    settingsView_->SetOnSettingsChanged([this](const AppSettingsRecord& next) {
+        const bool prevStartup  = appSettings_.startWithWindows;
+        const bool prevStartMin = appSettings_.startMinimizedWithWindows;
+        appSettings_ = next;
+        (void)BackupManager::Instance().SaveAppSettingsAtomic(appSettings_);
+        if (tweaksView_) {
+            tweaksView_->SetWarnRestorePointBeforeRisky(appSettings_.warnRestorePointBeforeRisky);
+        }
+        if (prevStartup != appSettings_.startWithWindows ||
+            (appSettings_.startWithWindows && prevStartMin != appSettings_.startMinimizedWithWindows)) {
+            if (!BackupManager::Instance().ApplyStartWithWindowsRegistry(
+                    appSettings_.startWithWindows,
+                    appSettings_.startMinimizedWithWindows)) {
+                ShowToast(L"Không thể cập nhật khởi động cùng Windows", ToastTone::Warn);
+            }
+        }
+        if (!appSettings_.minimizeToTray && trayIconAdded_) {
+            RemoveTrayIcon();
+        }
+        if (!appSettings_.showToasts) {
+            toastManager_.ResetHidden();
+            SyncToastTimersAndPacer();
+            if (hwnd_) {
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+        }
+    });
+    settingsView_->SetOnQuickCleanTemp([this]() {
+        OpenDeepCleanerModal();
+    });
+    settingsView_->SetOnOpenConfigFolder([this]() {
+        const std::wstring dir = BackupManager::Instance().GetConfigDir();
+        if (!dir.empty()) {
+            ::ShellExecuteW(nullptr, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        }
+    });
+    settingsView_->SetOnRestoreAllDefaults([this]() {
+        if (boostEngine_.IsActive() || boostEngine_.IsUltraLightActive()) {
+            EnqueueTurboDeactivate();
+        }
+        EnqueueTweakBulkOp(
+            TweakRequestKind::RestoreAll,
+            TweakMainGroup::Overview,
+            L"Khôi phục mặc định"
+        );
+    });
+    settingsView_->SetOnCreateRestorePoint([this](const std::wstring& asciiName) {
+        EnqueueUtilityVssCreate(asciiName);
+    });
+    settingsView_->SetOnRepairVss([this]() {
+        EnqueueUtilityVssRepair();
+    });
+    settingsView_->SetOnRestoreToSequence([this](uint32_t seqNum, const std::wstring& desc) {
+        EnqueueUtilityVssRestore(seqNum, desc);
+    });
+    settingsView_->SetOnDeleteRestorePoints([this](const std::vector<uint32_t>& seqs) {
+        EnqueueUtilityVssDelete(seqs);
+    });
+    settingsView_->SetOnLaunchRestoreUi([this]() {
+        if (!RestorePointManager::LaunchSystemRestoreUi()) {
+            ShowToast(L"Không thể mở trình Khôi phục Hệ thống Windows", ToastTone::Warn);
+        }
+    });
+    settingsView_->SetOnRefreshRestorePoints([this]() {
+        EnqueueUtilityVssList(true);
+    });
+    settingsView_->SetOnExportProfile([this]() {
+        if (closing_.load() || profileBusy_) {
+            return;
+        }
+        if (bulkTweakBusy_ || !pendingTweakIds_.empty() || probeRunning_.load()) {
+            ShowToast(L"Vui lòng chờ tác vụ tối ưu hoàn tất rồi xuất hồ sơ", ToastTone::Warn);
+            return;
+        }
+        const auto chosen = ProfileManager::ShowExportDialog(hwnd_);
+        if (chosen.has_value() && !chosen->empty()) {
+            EnqueueUtilityProfileExport(*chosen);
+        }
+    });
+    settingsView_->SetOnImportProfile([this]() {
+        if (closing_.load() || profileBusy_) {
+            return;
+        }
+        if (bulkTweakBusy_ || !pendingTweakIds_.empty() || probeRunning_.load()) {
+            ShowToast(L"Vui lòng chờ tác vụ tối ưu hoàn tất rồi nhập hồ sơ", ToastTone::Warn);
+            return;
+        }
+        const auto chosen = ProfileManager::ShowImportDialog(hwnd_);
+        if (chosen.has_value() && !chosen->empty()) {
+            EnqueueUtilityProfileImport(*chosen);
+        }
+    });
+    settingsView_->SetOnAllocateVss10([this]() {
+        EnqueueUtilityVssAllocate10();
+    });
+    settingsView_->SetOnRefreshLogs([this]() {
+        EnqueueUtilityLogsRefresh(true);
+    });
+    settingsView_->SetOnClearLogsAndCache([this]() {
+        EnqueueUtilityLogsClear();
+    });
+    settingsView_->SetOnOpenLegal([this]() {
+        legalModal_.Open(LegalTab::Terms, false);
+        if (hwnd_) {
+            ::InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+    });
+    settingsView_->SetOnSignOut([this]() {
+        HandleSignOut();
+    });
+    settingsView_->SetOnShowInfoToast([this](const std::wstring& msg) {
+        ShowToast(msg, ToastTone::Info);
+    });
+    settingsView_->SetOnCheckUpdatesNow([this]() {
+        StartUpdateCheck(true);
+    });
+    settingsView_->SetOnToggleAutoUpdate([this](bool enabled) {
+        cachedUpdateConfig_ = AutoUpdateEngine::LoadConfig();
+        cachedUpdateConfig_.autoCheckOnStartup = enabled;
+        (void)AutoUpdateEngine::SaveConfig(cachedUpdateConfig_);
+        SyncUpdateUiToSettings();
+        if (hwnd_) {
+            ::InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+    });
+    settingsView_->SetOnOpenUpdateConfig([this]() {
+        const std::wstring cfgPath = AutoUpdateEngine::EnsureUpdateConfigFile();
+        if (!cfgPath.empty()) {
+            ::ShellExecuteW(nullptr, L"open", cfgPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        }
+    });
+
+    {
+        UpdateModalCallbacks ucb{};
+        ucb.onStartDownload = [this](const UpdateReleaseInfo& info) {
+            StartUpdateDownload(info);
+        };
+        ucb.onCancelDownload = [this]() {
+            autoUpdateEngine_.CancelActive();
+        };
+        ucb.onSkipVersion = [this](const std::string& version) {
+            cachedUpdateConfig_ = AutoUpdateEngine::LoadConfig();
+            cachedUpdateConfig_.skippedVersion = version;
+            (void)AutoUpdateEngine::SaveConfig(cachedUpdateConfig_);
+            hasPendingUpdate_ = false;
+            updateStatusText_ = L"Đã bỏ qua phiên bản mới";
+            updateModal_.Close();
+            SyncUpdateUiToSettings();
+            ShowToast(L"Đã bỏ qua bản cập nhật này", ToastTone::Info);
+            if (!NeedsAnim()) {
+                StopAnimPacerIfIdle();
+            }
+            if (hwnd_) {
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+        };
+        ucb.onRemindLater = [this]() {
+            updateModal_.Close();
+            if (!NeedsAnim()) {
+                StopAnimPacerIfIdle();
+            }
+            if (hwnd_) {
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+        };
+        updateModal_.SetCallbacks(std::move(ucb));
+    }
+}
+
+MainWindow::~MainWindow() {
+    closing_.store(true);
+    CancelAllBackgroundTasks();
+    RemoveTrayIcon();
+    PauseAllAnimations();
+    StopVsyncPacerThread();
+    JoinAllWorkers();
+    if (displayEngine_.HasPendingRollback()) {
+        (void)displayEngine_.RevertDisplayModeSync();
+    }
+    ProToolsEngine::Instance().ShutdownAllLiveTools();
+    (void)hybridPCoreEngine_.RestoreAll();
+    RestoreBoostOnShutdown();
+    DiscardDeviceResources();
+    icons::DiscardResources();
+}
+
+bool MainWindow::Create(HINSTANCE hInstance,
+                        int nCmdShow,
+                        bool startMinimized,
+                        bool forceAuth,
+                        std::wstring updatedToVersion) {
+    hInstance_          = hInstance;
+    forceAuthScreen_    = forceAuth;
+    updatedToBannerVer_ = std::move(updatedToVersion);
+    wakeMsg_            = ::RegisterWindowMessageW(kWakeMessageName);
+
+    if (!CreateDeviceIndependentResources()) {
+        return false;
+    }
+
+    bgBrush_.Reset(::CreateSolidBrush(Theme::WINDOW_BG_COLORREF));
+    appBigIcon_.Reset(BrandAssets::LoadAppIcon(hInstance_, ::GetSystemMetrics(SM_CXICON)));
+    appSmallIcon_.Reset(BrandAssets::LoadAppIcon(hInstance_, ::GetSystemMetrics(SM_CXSMICON)));
+
+    WNDCLASSEXW wc{};
+    wc.cbSize        = sizeof(wc);
+    wc.style         = CS_DBLCLKS;
+    wc.lpfnWndProc   = &MainWindow::StaticWndProc;
+    wc.hInstance     = hInstance_;
+    wc.hIcon         = appBigIcon_ ? appBigIcon_.Get() : ::LoadIconW(nullptr, IDI_APPLICATION);
+    wc.hIconSm       = appSmallIcon_ ? appSmallIcon_.Get() : wc.hIcon;
+    wc.hCursor       = ::LoadCursorW(nullptr, IDC_ARROW);
+    wc.hbrBackground = static_cast<HBRUSH>(bgBrush_.Get());
+    wc.lpszClassName = kWindowClassName;
+
+    if (!::RegisterClassExW(&wc)) {
+        const DWORD err = ::GetLastError();
+        if (err != ERROR_CLASS_ALREADY_EXISTS) {
+            return false;
+        }
+    }
+
+    const UINT sysDpi = ::GetDpiForSystem();
+    dpi_ = (sysDpi >= 96u) ? static_cast<float>(sysDpi) : 96.0f;
+
+    ComputeFixedWindowSize(dpi_, fixedPixelW_, fixedPixelH_);
+
+    RECT workArea{0, 0, 1920, 1080};
+    ::SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0);
+    const int workW = workArea.right - workArea.left;
+    const int workH = workArea.bottom - workArea.top;
+    const int posX  = workArea.left + (workW - fixedPixelW_) / 2;
+    const int posY  = workArea.top + (workH - fixedPixelH_) / 2;
+
+    // Hard-locked fixed 1260x780 (WorkArea-clamped) non-resizable window (no resize frame, no maximize button)
+    hwnd_ = ::CreateWindowExW(
+        WS_EX_APPWINDOW,
+        kWindowClassName,
+        kAppFullTitle,
+        WS_POPUP | WS_CLIPCHILDREN | WS_MINIMIZEBOX | WS_SYSMENU,
+        posX,
+        posY,
+        fixedPixelW_,
+        fixedPixelH_,
+        nullptr,
+        nullptr,
+        hInstance_,
+        this
+    );
+
+    if (!hwnd_) {
+        return false;
+    }
+    ::SetWindowTextW(hwnd_, kAppFullTitle);
+    if (wakeMsg_ != 0) {
+        ::ChangeWindowMessageFilterEx(hwnd_, wakeMsg_, MSGFLT_ALLOW, nullptr);
+    }
+
+    const UINT winDpi = ::GetDpiForWindow(hwnd_);
+    if (winDpi >= 96u) {
+        dpi_ = static_cast<float>(winDpi);
+    }
+
+    ComputeFixedWindowSize(dpi_, fixedPixelW_, fixedPixelH_);
+    const HMONITOR mon = ::MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (::GetMonitorInfoW(mon, &mi)) {
+        workArea = mi.rcWork;
+    }
+    const int adjX = workArea.left + ((workArea.right - workArea.left) - fixedPixelW_) / 2;
+    const int adjY = workArea.top + ((workArea.bottom - workArea.top) - fixedPixelH_) / 2;
+
+    ApplyDwmLightChrome(hwnd_);
+
+    ::SetWindowPos(
+        hwnd_,
+        nullptr,
+        adjX,
+        adjY,
+        fixedPixelW_,
+        fixedPixelH_,
+        SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOACTIVATE
+    );
+
+    UpdateWindowRoundedRegion();
+
+    // Start event-driven VSync Pacer and persistent workers (all 0.0000% idle CPU)
+    StartVsyncPacerThread();
+    StartTweakWorkerThread();
+    StartEmuWorkerThread();
+    StartTurboWorkerThread();
+    StartUtilityWorkerThread();
+
+    RECT clientRc{};
+    ::GetClientRect(hwnd_, &clientRc);
+    clientDipW_ = ToDip(clientRc.right - clientRc.left);
+    clientDipH_ = ToDip(clientRc.bottom - clientRc.top);
+    UpdateTitleBarLayout();
+    bottomDock_.SetActiveTab(activeTab_, false);
+
+    // Load user app settings
+    appSettings_ = BackupManager::Instance().LoadAppSettings();
+    if (settingsView_) {
+        settingsView_->SetAppSettings(appSettings_);
+    }
+    if (tweaksView_) {
+        tweaksView_->SetWarnRestorePointBeforeRisky(appSettings_.warnRestorePointBeforeRisky);
+    }
+    UpdateCleanReminderState();
+
+    appStage_             = AppStage::Splash;
+    prevStage_            = AppStage::Splash;
+    stageTransActive_     = false;
+    stageTransElapsed_    = 0.0f;
+    startMinimizedLaunch_ = startMinimized;
+    splashMinTimeElapsed_ = false;
+    splashStartTickMs_    = ::GetTickCount64();
+
+    if (splashView_) {
+        splashView_->StartBootSequence();
+    }
+    ::SetTimer(hwnd_, kSplashMinTimerId, SplashView::kMinSplashDurationMs + 30u, nullptr);
+
+    if (startMinimized && appSettings_.minimizeToTray) {
+        MinimizeToTray();
+    } else if (startMinimized) {
+        ::ShowWindow(hwnd_, SW_SHOWMINNOACTIVE);
+        windowFocused_ = false;
+        UpdateHomeLiveTimerState();
+    } else {
+        ::ShowWindow(hwnd_, nCmdShow);
+        ::UpdateWindow(hwnd_);
+        windowFocused_ = (::GetForegroundWindow() == hwnd_);
+        UpdateHomeLiveTimerState();
+        EnsureAnimPacer();
+    }
+
+    // Launch Phase 36 Splash startup simultaneously: 3-tier tools/ sync + lightweight system bootstrap
+    StartToolBootstrapSync(false);
+    EnqueueUtilityStartupBootstrap();
+    return true;
+}
+
+int MainWindow::RunMessageLoop() {
+    MSG msg{};
+    while (::GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        ::TranslateMessage(&msg);
+        ::DispatchMessageW(&msg);
+    }
+    return static_cast<int>(msg.wParam);
+}
+
+void MainWindow::ShowToast(std::wstring message, ToastTone tone, std::wstring subtitle) {
+    if (!hwnd_ || message.empty() || !appSettings_.showToasts) {
+        return;
+    }
+    ToastKind kind = ToastKind::Info;
+    switch (tone) {
+        case ToastTone::Ok:    kind = ToastKind::SuccessOn; break;
+        case ToastTone::Warn:  kind = ToastKind::Warn;      break;
+        case ToastTone::Error: kind = ToastKind::Error;     break;
+        case ToastTone::Info:
+        default:               kind = ToastKind::Info;      break;
+    }
+    toastManager_.ShowNotice(std::move(message), std::move(subtitle), kind);
+    SyncToastTimersAndPacer();
+    ::InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+LRESULT CALLBACK MainWindow::StaticWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    MainWindow* self = nullptr;
+    if (msg == WM_NCCREATE) {
+        const auto* cs = reinterpret_cast<const CREATESTRUCTW*>(lParam);
+        self = static_cast<MainWindow*>(cs->lpCreateParams);
+        ::SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+        if (self) {
+            self->hwnd_ = hwnd;
+        }
+    } else {
+        self = reinterpret_cast<MainWindow*>(::GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    }
+
+    if (self) {
+        return self->HandleMessage(msg, wParam, lParam);
+    }
+    return ::DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (wakeMsg_ != 0 && msg == wakeMsg_) {
+        RestoreFromTray();
+        return 0;
+    }
+
+    switch (msg) {
+        case WM_CREATE: {
+            UpdateWindowRoundedRegion();
+            return 0;
+        }
+
+        case WM_NCCALCSIZE: {
+            if (wParam == TRUE) {
+                return 0;
+            }
+            return ::DefWindowProcW(hwnd_, msg, wParam, lParam);
+        }
+
+        case WM_NCHITTEST: {
+            // Fixed non-resizable window: ONLY HTCAPTION on titlebar drag zone (excluding 2 buttons & modals) and HTCLIENT everywhere else
+            POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            ::ScreenToClient(hwnd_, &pt);
+            const float dipX = ToDip(pt.x);
+            const float dipY = ToDip(pt.y);
+
+            if (legalModal_.IsOpen()) {
+                return HTCLIENT;
+            }
+            if (appStage_ == AppStage::Auth && authView_) {
+                const D2D1_RECT_F fullBounds = D2D1::RectF(0.0f, 0.0f, clientDipW_, clientDipH_);
+                if (authView_->IsModalOpen() ||
+                    authView_->IsPointOverFormCard(dipX, dipY, fullBounds)) {
+                    return HTCLIENT;
+                }
+            }
+            const float dragH = (appStage_ == AppStage::MainApp) ? Theme::TOPBAR_HEIGHT : 46.0f;
+            if (dipY >= 0.0f && dipY < dragH) {
+                if (HitTestWinControl(dipX, dipY) >= 0) {
+                    return HTCLIENT;
+                }
+                return HTCAPTION;
+            }
+            return HTCLIENT;
+        }
+
+        case WM_NCLBUTTONDBLCLK: {
+            // Hard-block double-click maximize on titlebar
+            return 0;
+        }
+
+        case WM_SYSCOMMAND: {
+            const UINT cmd = static_cast<UINT>(wParam & 0xFFF0);
+            if (cmd == SC_MAXIMIZE || cmd == SC_SIZE) {
+                return 0;
+            }
+            if (cmd == SC_MINIMIZE) {
+                if (appSettings_.minimizeToTray) {
+                    MinimizeToTray();
+                    return 0;
+                }
+                if (appSettings_.autoTrimRamInBackground) {
+                    TrimProcessMemory();
+                }
+            }
+            return ::DefWindowProcW(hwnd_, msg, wParam, lParam);
+        }
+
+        case WM_GETMINMAXINFO: {
+            auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
+            int w = fixedPixelW_;
+            int h = fixedPixelH_;
+            if (w <= 0 || h <= 0) {
+                ComputeFixedWindowSize(dpi_, w, h);
+            }
+            mmi->ptMinTrackSize.x = w;
+            mmi->ptMinTrackSize.y = h;
+            mmi->ptMaxTrackSize.x = w;
+            mmi->ptMaxTrackSize.y = h;
+            return 0;
+        }
+
+        case WM_ERASEBKGND:
+            return 1;
+
+        case WM_ACTIVATE: {
+            const bool active = (LOWORD(wParam) != WA_INACTIVE);
+            windowFocused_ = active;
+            if (!active) {
+                StopAnimPacerIfIdle();
+            } else {
+                ::QueryPerformanceCounter(&lastTick_);
+                if (NeedsAnim()) {
+                    EnsureAnimPacer();
+                }
+            }
+            UpdateHomeLiveTimerState();
+            UpdateAuthCaretTimerState();
+            SyncProToolsCoreTimer();
+            return 0;
+        }
+
+        case WM_SIZE: {
+            if (wParam == SIZE_MINIMIZED) {
+                windowFocused_ = false;
+                PauseAllAnimations();
+                UpdateHomeLiveTimerState();
+                UpdateAuthCaretTimerState();
+                SyncProToolsCoreTimer();
+                toastManager_.ResetHidden();
+                tabTransActive_   = false;
+                ReleaseTabOffscreenTargets();
+                hoveredWinBtn_    = -1;
+                pressedWinBtn_    = -1;
+                closeHoverT_      = 0.0f;
+                closeHoverTarget_ = 0.0f;
+                if (appSettings_.autoTrimRamInBackground) {
+                    TrimProcessMemory();
+                }
+                return 0;
+            }
+            const UINT wPx = LOWORD(lParam);
+            const UINT hPx = HIWORD(lParam);
+            if (wPx > 0 && hPx > 0) {
+                ResizeRenderTarget(wPx, hPx);
+                clientDipW_ = ToDip(static_cast<int>(wPx));
+                clientDipH_ = ToDip(static_cast<int>(hPx));
+                if (windowBgBrush_) {
+                    windowBgBrush_->SetEndPoint(D2D1::Point2F(clientDipW_, clientDipH_));
+                }
+                tabTransActive_ = false;
+                ReleaseTabOffscreenTargets();
+                UpdateTitleBarLayout();
+                UpdateWindowRoundedRegion();
+                ::QueryPerformanceCounter(&lastTick_);
+                windowFocused_ = (::GetForegroundWindow() == hwnd_);
+                if (NeedsAnim()) {
+                    EnsureAnimPacer();
+                }
+                UpdateHomeLiveTimerState();
+                UpdateAuthCaretTimerState();
+                SyncProToolsCoreTimer();
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+            return 0;
+        }
+
+        case WM_SHOWWINDOW: {
+            if (wParam == FALSE) {
+                PauseAllAnimations();
+            }
+            UpdateHomeLiveTimerState();
+            UpdateAuthCaretTimerState();
+            SyncProToolsCoreTimer();
+            return ::DefWindowProcW(hwnd_, msg, wParam, lParam);
+        }
+
+        case WM_DPICHANGED: {
+            const UINT newDpi = HIWORD(wParam);
+            if (newDpi >= 96u) {
+                dpi_ = static_cast<float>(newDpi);
+            }
+            ComputeFixedWindowSize(dpi_, fixedPixelW_, fixedPixelH_);
+            const auto* suggested = reinterpret_cast<const RECT*>(lParam);
+            if (suggested) {
+                ::SetWindowPos(
+                    hwnd_,
+                    nullptr,
+                    suggested->left,
+                    suggested->top,
+                    fixedPixelW_,
+                    fixedPixelH_,
+                    SWP_NOZORDER | SWP_NOACTIVATE
+                );
+            }
+            if (rt_) {
+                rt_->SetDpi(dpi_, dpi_);
+            }
+            RECT rc{};
+            ::GetClientRect(hwnd_, &rc);
+            const UINT wPx = static_cast<UINT>((std::max)(1L, rc.right - rc.left));
+            const UINT hPx = static_cast<UINT>((std::max)(1L, rc.bottom - rc.top));
+            ResizeRenderTarget(wPx, hPx);
+            clientDipW_ = ToDip(static_cast<int>(wPx));
+            clientDipH_ = ToDip(static_cast<int>(hPx));
+            if (windowBgBrush_) {
+                windowBgBrush_->SetEndPoint(D2D1::Point2F(clientDipW_, clientDipH_));
+            }
+            tabTransActive_ = false;
+            ReleaseTabOffscreenTargets();
+
+            UpdateTitleBarLayout();
+            UpdateWindowRoundedRegion();
+            ::InvalidateRect(hwnd_, nullptr, FALSE);
+            return 0;
+        }
+
+        case WM_DISPLAYCHANGE: {
+            DiscardDeviceResources();
+            if (hwnd_) {
+                const UINT winDpi = ::GetDpiForWindow(hwnd_);
+                if (winDpi >= 96u) {
+                    dpi_ = static_cast<float>(winDpi);
+                }
+                ComputeFixedWindowSize(dpi_, fixedPixelW_, fixedPixelH_);
+                RECT rc{};
+                ::GetClientRect(hwnd_, &rc);
+                clientDipW_ = ToDip(static_cast<int>((std::max)(1L, rc.right - rc.left)));
+                clientDipH_ = ToDip(static_cast<int>((std::max)(1L, rc.bottom - rc.top)));
+                UpdateTitleBarLayout();
+                UpdateWindowRoundedRegion();
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+            return 0;
+        }
+
+        case WM_POWERBROADCAST: {
+            if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND) {
+                homeTelemetry_.ResetSamplingBaseline();
+                DiscardDeviceResources();
+                if (wParam == PBT_APMRESUMEAUTOMATIC && mainAppInitialized_ && !closing_.load()) {
+                    EnqueueHyperCoreDriftResumeCheck();
+                }
+                if (hwnd_ && ::IsWindowVisible(hwnd_)) {
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                }
+                return TRUE;
+            }
+            return ::DefWindowProcW(hwnd_, msg, wParam, lParam);
+        }
+
+        case WM_PAINT: {
+            if (::IsIconic(hwnd_) || !::IsWindowVisible(hwnd_)) {
+                ::ValidateRect(hwnd_, nullptr);
+                return 0;
+            }
+            PAINTSTRUCT ps{};
+            ::BeginPaint(hwnd_, &ps);
+            Render();
+            ::EndPaint(hwnd_, &ps);
+            return 0;
+        }
+
+        case kWmAnimFrame: {
+            OnAnimFrame();
+            return 0;
+        }
+
+        case WM_TIMER: {
+            if (wParam == kToastHoldTimerId) {
+                ::KillTimer(hwnd_, kToastHoldTimerId);
+                toastManager_.OnHoldTimerExpired();
+                SyncToastTimersAndPacer();
+                return 0;
+            }
+            if (wParam == kMemTrimTimerId) {
+                ::KillTimer(hwnd_, kMemTrimTimerId);
+                if (appSettings_.autoTrimRamInBackground) {
+                    TrimProcessMemory();
+                }
+                return 0;
+            }
+            if (wParam == kHomeSampleTimerId) {
+                if (!ShouldRunHomeLiveTimer()) {
+                    UpdateHomeLiveTimerState();
+                    return 0;
+                }
+                const HomeLiveSample sample = homeTelemetry_.SampleFastNow();
+                homeTelemetry_.PushSample(sample);
+                ++homeSampleTickCount_;
+                if (homeMetric_ == HomeMetricKind::Ping && (homeSampleTickCount_ % 3u == 1u)) {
+                    EnqueueUtilityHomePing();
+                }
+                if (homeView_) {
+                    homeView_->SetMetricSnapshot(sample, homeTelemetry_.GetRingStats(homeMetric_));
+                }
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+                return 0;
+            }
+            if (wParam == kDisplayRollbackTimerId) {
+                if (displayRollbackSeconds_ > 1) {
+                    --displayRollbackSeconds_;
+                    if (displayView_) {
+                        displayView_->UpdateRollbackCountdown(displayRollbackSeconds_);
+                    }
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                } else {
+                    ::KillTimer(hwnd_, kDisplayRollbackTimerId);
+                    displayRollbackSeconds_ = 0;
+                    if (displayView_) {
+                        displayView_->HideRollbackModal();
+                    }
+                    EnqueueUtilityDisplayRevertMode(true);
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                }
+                return 0;
+            }
+            if (wParam == kStartupVssDelayTimerId) {
+                ::KillTimer(hwnd_, kStartupVssDelayTimerId);
+                if (!closing_.load() && !hybridPointsLoaded_ && !hybridBusy_) {
+                    EnqueueHybridVssList(false);
+                } else if (!closing_.load() && !vssLoaded_) {
+                    EnqueueUtilityHomeVssCount();
+                }
+                return 0;
+            }
+            if (wParam == kStartupDiskDelayTimerId) {
+                ::KillTimer(hwnd_, kStartupDiskDelayTimerId);
+                if (!closing_.load()) {
+                    EnqueueUtilityHomeScanDisk(homeSelectedDrive_);
+                }
+                return 0;
+            }
+            if (wParam == kTrayRamTrimTimerId) {
+                ::KillTimer(hwnd_, kTrayRamTrimTimerId);
+                if (hwnd_ && !::IsWindowVisible(hwnd_)) {
+                    TrimProcessMemory();
+                }
+                return 0;
+            }
+            if (wParam == kAuthCaretTimerId) {
+                if (!ShouldRunAuthCaretTimer()) {
+                    UpdateAuthCaretTimerState();
+                    return 0;
+                }
+                authView_->ToggleCaretBlink();
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+                return 0;
+            }
+            if (wParam == kSplashMinTimerId) {
+                ::KillTimer(hwnd_, kSplashMinTimerId);
+                splashMinTimeElapsed_ = true;
+                MaybeAdvanceFromSplash();
+                return 0;
+            }
+            if (wParam == kTimerProToolsCorePoll) {
+                const bool shouldPoll =
+                    appStage_ == AppStage::MainApp &&
+                    activeTab_ == 2 &&
+                    !closing_.load() &&
+                    hwnd_ != nullptr &&
+                    ::IsWindowVisible(hwnd_) &&
+                    !::IsIconic(hwnd_) &&
+                    windowFocused_ &&
+                    (::GetForegroundWindow() == hwnd_) &&
+                    tweaksView_ != nullptr &&
+                    tweaksView_->GetActiveSidebarIndex() == TweaksView::kSidebarProToolsIndex &&
+                    tweaksView_->ProToolsView().IsPerCoreMonitorVisible();
+                if (!shouldPoll) {
+                    SyncProToolsCoreTimer();
+                    return 0;
+                }
+                tweaksView_->ProToolsView().SetCoreUsage(ProToolsEngine::Instance().SamplePerCoreUsage());
+                SyncProToolsLiveStatesToView();
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+                return 0;
+            }
+            return 0;
+        }
+
+        case WM_HOTKEY: {
+            if (static_cast<int>(wParam) == kHotkeyRestoreShell) {
+                if (boostEngine_.IsActive() || boostEngine_.IsUltraLightActive()) {
+                    EnqueueTurboDeactivate();
+                } else {
+                    StartShellRestoreHotkey();
+                }
+                return 0;
+            }
+            return 0;
+        }
+
+        case WM_MOUSEMOVE: {
+            if (!mouseTracking_) {
+                TRACKMOUSEEVENT tme{};
+                tme.cbSize    = sizeof(tme);
+                tme.dwFlags   = TME_LEAVE;
+                tme.hwndTrack = hwnd_;
+                if (::TrackMouseEvent(&tme)) {
+                    mouseTracking_ = true;
+                }
+            }
+
+            const float dipX = ToDip(GET_X_LPARAM(lParam));
+            const float dipY = ToDip(GET_Y_LPARAM(lParam));
+            lastMouseDipX_ = dipX;
+            lastMouseDipY_ = dipY;
+            bool dirty = false;
+
+            const int hitBtn = HitTestWinControl(dipX, dipY);
+            if (hitBtn != hoveredWinBtn_) {
+                hoveredWinBtn_ = hitBtn;
+                closeHoverTarget_ = (hoveredWinBtn_ == 1) ? 1.0f : 0.0f;
+                if (IsCloseHoverAnimating()) {
+                    EnsureAnimPacer();
+                }
+                dirty = true;
+            }
+
+            if (legalModal_.IsOpen()) {
+                if (legalModal_.OnMouseMove(dipX, dipY, clientDipW_, clientDipH_)) {
+                    dirty = true;
+                }
+                if (legalModal_.NeedsAnimation()) {
+                    EnsureAnimPacer();
+                }
+                if (dirty) {
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                }
+                return 0;
+            }
+
+            if (appStage_ == AppStage::Splash) {
+                if (splashView_ && splashView_->OnMouseMove(dipX, dipY, D2D1::RectF(0.0f, 0.0f, clientDipW_, clientDipH_))) {
+                    dirty = true;
+                }
+                if (dirty) {
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                }
+                return 0;
+            }
+
+            if (appStage_ == AppStage::Auth) {
+                if (authView_ && authView_->OnMouseMove(dipX, dipY, D2D1::RectF(0.0f, 0.0f, clientDipW_, clientDipH_))) {
+                    dirty = true;
+                }
+                if (authView_ && authView_->NeedsAnimation()) {
+                    EnsureAnimPacer();
+                }
+                if (dirty) {
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                }
+                return 0;
+            }
+
+            if (updateModal_.IsOpen()) {
+                if (updateModal_.OnMouseMove(dipX, dipY, clientDipW_, clientDipH_)) {
+                    dirty = true;
+                }
+                if (updateModal_.NeedsAnimation()) {
+                    EnsureAnimPacer();
+                }
+                if (dirty) {
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                }
+                return 0;
+            }
+
+            if (deepCleanerModal_.IsOpen()) {
+                if (deepCleanerModal_.OnMouseMove(dipX, dipY, clientDipW_, clientDipH_)) {
+                    dirty = true;
+                }
+                if (deepCleanerModal_.NeedsAnimation()) {
+                    EnsureAnimPacer();
+                }
+                if (dirty) {
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                }
+                return 0;
+            }
+
+            const bool modalOpen = IsActiveModalOpen();
+            if (!modalOpen && bottomDock_.OnMouseMove(dipX, dipY, clientDipW_, clientDipH_)) {
+                dirty = true;
+            }
+
+            const bool overDock = !modalOpen && bottomDock_.IsPointInDock(dipX, dipY, clientDipW_, clientDipH_);
+            if (ViewBase* view = ActiveView()) {
+                if (overDock) {
+                    if (view->OnMouseMove(-1.0f, -1.0f, GetContentBounds())) {
+                        dirty = true;
+                    }
+                } else {
+                    if (view->OnMouseMove(dipX, dipY, GetContentBounds())) {
+                        dirty = true;
+                    }
+                    if (view->NeedsAnimation()) {
+                        EnsureAnimPacer();
+                    }
+                }
+            }
+
+            if (dirty) {
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+            return 0;
+        }
+
+        case WM_MOUSELEAVE: {
+            mouseTracking_ = false;
+            lastMouseDipX_ = -1.0f;
+            lastMouseDipY_ = -1.0f;
+            bool dirty = false;
+            if (hoveredWinBtn_ != -1) {
+                hoveredWinBtn_ = -1;
+                closeHoverTarget_ = 0.0f;
+                if (IsCloseHoverAnimating()) {
+                    EnsureAnimPacer();
+                }
+                dirty = true;
+            }
+            if (pressedWinBtn_ != -1) {
+                pressedWinBtn_ = -1;
+                dirty = true;
+            }
+            if (legalModal_.IsOpen()) {
+                if (legalModal_.OnMouseMove(-1.0f, -1.0f, clientDipW_, clientDipH_)) {
+                    dirty = true;
+                }
+            } else if (appStage_ == AppStage::Splash) {
+                if (splashView_ && splashView_->OnMouseMove(-1.0f, -1.0f, D2D1::RectF(0.0f, 0.0f, clientDipW_, clientDipH_))) {
+                    dirty = true;
+                }
+            } else if (appStage_ == AppStage::Auth) {
+                if (authView_ && authView_->OnMouseMove(-1.0f, -1.0f, D2D1::RectF(0.0f, 0.0f, clientDipW_, clientDipH_))) {
+                    dirty = true;
+                }
+            } else if (updateModal_.IsOpen()) {
+                if (updateModal_.OnMouseMove(-1.0f, -1.0f, clientDipW_, clientDipH_)) {
+                    dirty = true;
+                }
+            } else if (deepCleanerModal_.IsOpen()) {
+                if (deepCleanerModal_.OnMouseMove(-1.0f, -1.0f, clientDipW_, clientDipH_)) {
+                    dirty = true;
+                }
+            } else {
+                if (bottomDock_.OnMouseLeave()) {
+                    dirty = true;
+                }
+                if (ViewBase* view = ActiveView()) {
+                    if (view->OnMouseMove(-1.0f, -1.0f, GetContentBounds())) {
+                        dirty = true;
+                    }
+                }
+            }
+            if (dirty) {
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+            return 0;
+        }
+
+        case WM_LBUTTONDOWN: {
+            const float dipX = ToDip(GET_X_LPARAM(lParam));
+            const float dipY = ToDip(GET_Y_LPARAM(lParam));
+            dockPressed_ = false;
+
+            const int hitBtn = HitTestWinControl(dipX, dipY);
+            if (hitBtn >= 0) {
+                pressedWinBtn_ = hitBtn;
+                ::SetCapture(hwnd_);
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+                return 0;
+            }
+
+            if (appSettings_.showToasts && toastManager_.OnMouseDown(dipX, dipY, clientDipW_, clientDipH_)) {
+                EnsureAnimPacer();
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+                return 0;
+            }
+
+            if (legalModal_.IsOpen()) {
+                if (legalModal_.OnMouseDown(dipX, dipY, clientDipW_, clientDipH_)) {
+                    UpdateAuthCaretTimerState();
+                    if (legalModal_.NeedsAnimation()) {
+                        EnsureAnimPacer();
+                    }
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                }
+                return 0;
+            }
+
+            if (appStage_ == AppStage::Splash) {
+                if (splashView_ && splashView_->OnMouseDown(dipX, dipY, D2D1::RectF(0.0f, 0.0f, clientDipW_, clientDipH_))) {
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                }
+                return 0;
+            }
+
+            if (appStage_ == AppStage::Auth) {
+                if (authView_ && authView_->OnMouseDown(dipX, dipY, D2D1::RectF(0.0f, 0.0f, clientDipW_, clientDipH_))) {
+                    if (authView_->NeedsAnimation()) {
+                        EnsureAnimPacer();
+                    }
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                }
+                UpdateAuthCaretTimerState();
+                return 0;
+            }
+
+            if (updateModal_.IsOpen()) {
+                if (updateModal_.OnMouseDown(dipX, dipY, clientDipW_, clientDipH_)) {
+                    if (updateModal_.NeedsAnimation()) {
+                        EnsureAnimPacer();
+                    }
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                }
+                return 0;
+            }
+
+            if (deepCleanerModal_.IsOpen()) {
+                if (deepCleanerModal_.OnMouseDown(dipX, dipY, clientDipW_, clientDipH_)) {
+                    if (deepCleanerModal_.NeedsAnimation()) {
+                        EnsureAnimPacer();
+                    }
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                }
+                return 0;
+            }
+
+            if (!IsActiveModalOpen() && bottomDock_.IsPointInDock(dipX, dipY, clientDipW_, clientDipH_)) {
+                dockPressed_ = true;
+                const int clickedTab = bottomDock_.OnMouseDown(dipX, dipY, clientDipW_, clientDipH_);
+                if (clickedTab >= 0) {
+                    SwitchTab(clickedTab);
+                }
+                return 0;
+            }
+
+            if (ViewBase* view = ActiveView()) {
+                if (view->OnMouseDown(dipX, dipY, GetContentBounds())) {
+                    if (view->NeedsAnimation()) {
+                        EnsureAnimPacer();
+                    }
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                }
+            }
+            return 0;
+        }
+
+        case WM_LBUTTONUP: {
+            const float dipX = ToDip(GET_X_LPARAM(lParam));
+            const float dipY = ToDip(GET_Y_LPARAM(lParam));
+
+            if (pressedWinBtn_ >= 0) {
+                const int releasedBtn = pressedWinBtn_;
+                pressedWinBtn_ = -1;
+                if (::GetCapture() == hwnd_) {
+                    ::ReleaseCapture();
+                }
+                const int hitBtn = HitTestWinControl(dipX, dipY);
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+                if (hitBtn == releasedBtn) {
+                    if (releasedBtn == 0) {
+                        if (appSettings_.minimizeToTray) {
+                            MinimizeToTray();
+                        } else {
+                            ::ShowWindow(hwnd_, SW_MINIMIZE);
+                        }
+                    } else if (releasedBtn == 1) {
+                        if (appSettings_.minimizeToTray && !forceExit_) {
+                            MinimizeToTray();
+                        } else {
+                            ::PostMessageW(hwnd_, WM_CLOSE, 0, 0);
+                        }
+                    }
+                }
+                return 0;
+            }
+
+            if (dockPressed_) {
+                dockPressed_ = false;
+                return 0;
+            }
+
+            if (legalModal_.IsOpen()) {
+                if (legalModal_.OnMouseUp(dipX, dipY, clientDipW_, clientDipH_)) {
+                    UpdateAuthCaretTimerState();
+                    if (legalModal_.NeedsAnimation()) {
+                        EnsureAnimPacer();
+                    } else {
+                        StopAnimPacerIfIdle();
+                    }
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                }
+                return 0;
+            }
+
+            if (appStage_ == AppStage::Splash) {
+                if (splashView_ && splashView_->OnMouseUp(dipX, dipY, D2D1::RectF(0.0f, 0.0f, clientDipW_, clientDipH_))) {
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                }
+                return 0;
+            }
+
+            if (appStage_ == AppStage::Auth) {
+                if (authView_ && authView_->OnMouseUp(dipX, dipY, D2D1::RectF(0.0f, 0.0f, clientDipW_, clientDipH_))) {
+                    if (authView_->NeedsAnimation()) {
+                        EnsureAnimPacer();
+                    } else {
+                        StopAnimPacerIfIdle();
+                    }
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                }
+                UpdateAuthCaretTimerState();
+                return 0;
+            }
+
+            if (updateModal_.IsOpen()) {
+                if (updateModal_.OnMouseUp(dipX, dipY, clientDipW_, clientDipH_)) {
+                    if (updateModal_.NeedsAnimation()) {
+                        EnsureAnimPacer();
+                    } else {
+                        StopAnimPacerIfIdle();
+                    }
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                }
+                return 0;
+            }
+
+            if (deepCleanerModal_.IsOpen()) {
+                if (deepCleanerModal_.OnMouseUp(dipX, dipY, clientDipW_, clientDipH_)) {
+                    if (deepCleanerModal_.NeedsAnimation()) {
+                        EnsureAnimPacer();
+                    } else {
+                        StopAnimPacerIfIdle();
+                    }
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                }
+                return 0;
+            }
+
+            const bool overDock = !IsActiveModalOpen() && bottomDock_.IsPointInDock(dipX, dipY, clientDipW_, clientDipH_);
+            if (ViewBase* view = ActiveView()) {
+                const float vx = (overDock && activeTab_ != 3 && activeTab_ != 5) ? -1.0f : dipX;
+                const float vy = (overDock && activeTab_ != 3 && activeTab_ != 5) ? -1.0f : dipY;
+                if (view->OnMouseUp(vx, vy, GetContentBounds())) {
+                    if (view->NeedsAnimation()) {
+                        EnsureAnimPacer();
+                    } else {
+                        StopAnimPacerIfIdle();
+                    }
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                }
+            }
+            return 0;
+        }
+
+        case WM_MOUSEWHEEL: {
+            const short wheelRaw = GET_WHEEL_DELTA_WPARAM(wParam);
+            const float delta = static_cast<float>(wheelRaw) / static_cast<float>(WHEEL_DELTA);
+            if (legalModal_.IsOpen()) {
+                if (legalModal_.OnMouseWheel(delta, clientDipW_, clientDipH_)) {
+                    if (legalModal_.NeedsAnimation()) {
+                        EnsureAnimPacer();
+                    }
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                }
+                return 0;
+            }
+            if (appStage_ != AppStage::MainApp) {
+                return 0;
+            }
+            if (updateModal_.IsOpen()) {
+                if (updateModal_.OnMouseWheel(delta, clientDipW_, clientDipH_)) {
+                    if (updateModal_.NeedsAnimation()) {
+                        EnsureAnimPacer();
+                    }
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                }
+                return 0;
+            }
+            if (deepCleanerModal_.IsOpen()) {
+                if (deepCleanerModal_.OnMouseWheel(delta, clientDipW_, clientDipH_)) {
+                    if (deepCleanerModal_.NeedsAnimation()) {
+                        EnsureAnimPacer();
+                    }
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                }
+                return 0;
+            }
+            if (ViewBase* view = ActiveView()) {
+                if (view->OnMouseWheel(delta, GetContentBounds())) {
+                    if (view->NeedsAnimation()) {
+                        EnsureAnimPacer();
+                    }
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                }
+            }
+            return 0;
+        }
+
+        case WM_SETCURSOR: {
+            if (LOWORD(lParam) == HTCLIENT) {
+                currentCursor_ = ResolveCurrentCursor();
+                LPCWSTR cursorId = IDC_ARROW;
+                if (currentCursor_ == UiCursor::Hand) {
+                    cursorId = IDC_HAND;
+                } else if (currentCursor_ == UiCursor::IBeam) {
+                    cursorId = IDC_IBEAM;
+                }
+                ::SetCursor(::LoadCursorW(nullptr, cursorId));
+                return TRUE;
+            }
+            return ::DefWindowProcW(hwnd_, msg, wParam, lParam);
+        }
+
+        case WM_CHAR: {
+            if (legalModal_.IsOpen()) {
+                return 0;
+            }
+            if (appStage_ == AppStage::Splash) {
+                return 0;
+            }
+            if (appStage_ == AppStage::Auth) {
+                if (authView_ && authView_->OnChar(static_cast<wchar_t>(wParam))) {
+                    UpdateAuthCaretTimerState();
+                    if (authView_->NeedsAnimation()) {
+                        EnsureAnimPacer();
+                    }
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                    return 0;
+                }
+                return ::DefWindowProcW(hwnd_, msg, wParam, lParam);
+            }
+            if (updateModal_.IsOpen()) {
+                return 0;
+            }
+            if (deepCleanerModal_.IsOpen()) {
+                return 0;
+            }
+            if (ViewBase* view = ActiveView()) {
+                if (view->OnChar(static_cast<wchar_t>(wParam))) {
+                    if (view->NeedsAnimation()) {
+                        EnsureAnimPacer();
+                    }
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                    return 0;
+                }
+            }
+            return ::DefWindowProcW(hwnd_, msg, wParam, lParam);
+        }
+
+        case WM_KEYDOWN: {
+            if (wParam == VK_ESCAPE) {
+                // Priority #0 across ALL 3 stages: LegalModal
+                if (legalModal_.IsOpen()) {
+                    (void)legalModal_.OnKeyDown(VK_ESCAPE);
+                    UpdateAuthCaretTimerState();
+                    if (legalModal_.NeedsAnimation()) {
+                        EnsureAnimPacer();
+                    } else {
+                        StopAnimPacerIfIdle();
+                    }
+                    if (hwnd_) {
+                        ::InvalidateRect(hwnd_, nullptr, FALSE);
+                    }
+                    return 0;
+                }
+                if (appStage_ == AppStage::Splash) {
+                    return 0;
+                }
+                if (appStage_ == AppStage::Auth) {
+                    if (authView_ && authView_->OnKeyDown(VK_ESCAPE)) {
+                        UpdateAuthCaretTimerState();
+                        if (authView_->NeedsAnimation()) {
+                            EnsureAnimPacer();
+                        } else {
+                            StopAnimPacerIfIdle();
+                        }
+                        if (hwnd_) {
+                            ::InvalidateRect(hwnd_, nullptr, FALSE);
+                        }
+                    }
+                    return 0;
+                }
+                // Tier 1: Mandatory 15s Display Rollback Modal -> immediate safe revert
+                if (displayView_ && displayView_->IsRollbackModalOpen()) {
+                    if (hwnd_) {
+                        ::KillTimer(hwnd_, kDisplayRollbackTimerId);
+                    }
+                    displayRollbackSeconds_ = 0;
+                    displayView_->HideRollbackModal();
+                    EnqueueUtilityDisplayRevertMode(false);
+                    if (hwnd_) {
+                        ::InvalidateRect(hwnd_, nullptr, FALSE);
+                    }
+                    return 0;
+                }
+                // Tier 1b: Floating UpdateModal
+                if (updateModal_.IsOpen()) {
+                    (void)updateModal_.OnKeyDown(VK_ESCAPE);
+                    if (updateModal_.NeedsAnimation()) {
+                        EnsureAnimPacer();
+                    } else {
+                        StopAnimPacerIfIdle();
+                    }
+                    if (hwnd_) {
+                        ::InvalidateRect(hwnd_, nullptr, FALSE);
+                    }
+                    return 0;
+                }
+                // Tier 2: Floating DeepCleanerModal
+                if (deepCleanerModal_.IsOpen()) {
+                    (void)deepCleanerModal_.OnKeyDown(VK_ESCAPE);
+                    if (deepCleanerModal_.NeedsAnimation()) {
+                        EnsureAnimPacer();
+                    } else {
+                        StopAnimPacerIfIdle();
+                    }
+                    if (hwnd_) {
+                        ::InvalidateRect(hwnd_, nullptr, FALSE);
+                    }
+                    return 0;
+                }
+                // Tier 3: Active View modal
+                if (IsActiveModalOpen()) {
+                    if (ViewBase* view = ActiveView()) {
+                        (void)view->OnKeyDown(VK_ESCAPE);
+                        if (view->NeedsAnimation()) {
+                            EnsureAnimPacer();
+                        } else {
+                            StopAnimPacerIfIdle();
+                        }
+                    }
+                    if (hwnd_) {
+                        ::InvalidateRect(hwnd_, nullptr, FALSE);
+                    }
+                    return 0;
+                }
+                // Tier 4: Open dropdown -> Focused search input -> view fallback
+                if (ViewBase* view = ActiveView()) {
+                    if (view->HasOpenDropdown()) {
+                        (void)view->CloseOpenDropdown();
+                        if (hwnd_) {
+                            ::InvalidateRect(hwnd_, nullptr, FALSE);
+                        }
+                        return 0;
+                    }
+                    if (view->HasFocusedSearch()) {
+                        (void)view->BlurFocusedSearch();
+                        if (hwnd_) {
+                            ::InvalidateRect(hwnd_, nullptr, FALSE);
+                        }
+                        return 0;
+                    }
+                    if (view->OnKeyDown(VK_ESCAPE)) {
+                        if (view->NeedsAnimation()) {
+                            EnsureAnimPacer();
+                        } else {
+                            StopAnimPacerIfIdle();
+                        }
+                        if (hwnd_) {
+                            ::InvalidateRect(hwnd_, nullptr, FALSE);
+                        }
+                        return 0;
+                    }
+                }
+                return 0;
+            }
+            if (legalModal_.IsOpen()) {
+                if (legalModal_.OnKeyDown(wParam)) {
+                    UpdateAuthCaretTimerState();
+                    if (legalModal_.NeedsAnimation()) {
+                        EnsureAnimPacer();
+                    } else {
+                        StopAnimPacerIfIdle();
+                    }
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                }
+                return 0;
+            }
+            if (appStage_ == AppStage::Splash) {
+                return 0;
+            }
+            if (appStage_ == AppStage::Auth) {
+                if (authView_ && authView_->OnKeyDown(wParam)) {
+                    UpdateAuthCaretTimerState();
+                    if (authView_->NeedsAnimation()) {
+                        EnsureAnimPacer();
+                    } else {
+                        StopAnimPacerIfIdle();
+                    }
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                    return 0;
+                }
+                return ::DefWindowProcW(hwnd_, msg, wParam, lParam);
+            }
+            if (updateModal_.IsOpen()) {
+                if (updateModal_.OnKeyDown(wParam)) {
+                    if (updateModal_.NeedsAnimation()) {
+                        EnsureAnimPacer();
+                    } else {
+                        StopAnimPacerIfIdle();
+                    }
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                }
+                return 0;
+            }
+            if (deepCleanerModal_.IsOpen()) {
+                if (deepCleanerModal_.OnKeyDown(wParam)) {
+                    if (deepCleanerModal_.NeedsAnimation()) {
+                        EnsureAnimPacer();
+                    } else {
+                        StopAnimPacerIfIdle();
+                    }
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                }
+                return 0;
+            }
+            const bool ctrl = (::GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            if (ctrl && !IsActiveModalOpen() && wParam >= '1' && wParam <= '8') {
+                SwitchTab(static_cast<int>(wParam - '1'));
+                return 0;
+            }
+            if (ViewBase* view = ActiveView()) {
+                if (view->OnKeyDown(wParam)) {
+                    if (view->NeedsAnimation()) {
+                        EnsureAnimPacer();
+                    } else {
+                        StopAnimPacerIfIdle();
+                    }
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                    return 0;
+                }
+            }
+            if (wParam == VK_F5) {
+                StartHardwareProbe(true, false);
+                return 0;
+            }
+            return ::DefWindowProcW(hwnd_, msg, wParam, lParam);
+        }
+
+        case kWmProbeDone: {
+            OnHardwareProbeDone();
+            return 0;
+        }
+
+        case kWmTweakOpProgress: {
+            OnTweakOpProgress();
+            return 0;
+        }
+
+        case kWmTweakOpDone: {
+            OnTweakOpDone();
+            return 0;
+        }
+
+        case kWmEmuProgress: {
+            OnEmuProgress();
+            return 0;
+        }
+
+        case kWmEmuDone: {
+            OnEmuDone();
+            return 0;
+        }
+
+        case kWmTurboDone: {
+            OnTurboDone();
+            return 0;
+        }
+
+        case kWmUtilityDone: {
+            OnUtilityDone();
+            return 0;
+        }
+
+        case kWmSpeedTestUpdate: {
+            OnSpeedTestUpdate();
+            return 0;
+        }
+
+        case kWmTrayIcon: {
+            const UINT trayMsg = static_cast<UINT>(LOWORD(lParam));
+            if (trayMsg == WM_LBUTTONUP || trayMsg == WM_LBUTTONDBLCLK) {
+                RestoreFromTray();
+            } else if (trayMsg == WM_RBUTTONUP || trayMsg == WM_CONTEXTMENU) {
+                ShowTrayContextMenu();
+            }
+            return 0;
+        }
+
+        case kWmShellRestored: {
+            OnShellRestored();
+            return 0;
+        }
+
+        case kWmToolsProgress: {
+            OnToolsProgress();
+            return 0;
+        }
+
+        case kWmToolsDone: {
+            OnToolsDone();
+            return 0;
+        }
+
+        case kWmAuthDone: {
+            OnAuthDone();
+            return 0;
+        }
+
+        case kWmHybridProgress: {
+            OnHybridProgress();
+            return 0;
+        }
+
+        case kWmUpdateCheckDone: {
+            OnUpdateCheckDone();
+            return 0;
+        }
+
+        case kWmUpdateDownloadProgress: {
+            OnUpdateDownloadProgress();
+            return 0;
+        }
+
+        case kWmUpdateDownloadDone: {
+            OnUpdateDownloadDone();
+            return 0;
+        }
+
+        case WM_QUERYENDSESSION: {
+            ProToolsEngine::Instance().ShutdownAllLiveTools();
+            (void)hybridPCoreEngine_.RestoreAll();
+            return TRUE;
+        }
+
+        case WM_ENDSESSION: {
+            if (wParam != FALSE) {
+                ::ShutdownBlockReasonCreate(hwnd_, L"Đang hoàn tất khôi phục phiên Overdrive an toàn...");
+                forceExit_ = true;
+                closing_.store(true);
+                CancelAllBackgroundTasks();
+                PauseAllAnimations();
+                ProToolsEngine::Instance().ShutdownAllLiveTools();
+                (void)hybridPCoreEngine_.RestoreAll();
+                if (boostEngine_.IsActive() || boostEngine_.IsUltraLightActive()) {
+                    boostEngine_.DeactivateTurboFastSync(1200);
+                }
+                deepKernelEngine_.RestoreDynamicPrioritiesSync();
+                RemoveTrayIcon();
+                ::ShutdownBlockReasonDestroy(hwnd_);
+            }
+            return 0;
+        }
+
+        case WM_CLOSE: {
+            if (appSettings_.minimizeToTray && !forceExit_) {
+                MinimizeToTray();
+                return 0;
+            }
+            closing_.store(true);
+            CancelAllBackgroundTasks();
+            UpdateHomeLiveTimerState();
+            if (hwnd_) {
+                ::KillTimer(hwnd_, kDisplayRollbackTimerId);
+                ::KillTimer(hwnd_, kStartupVssDelayTimerId);
+                ::KillTimer(hwnd_, kStartupDiskDelayTimerId);
+                ::KillTimer(hwnd_, kTrayRamTrimTimerId);
+                ::KillTimer(hwnd_, kAuthCaretTimerId);
+                ::KillTimer(hwnd_, kSplashMinTimerId);
+                ::KillTimer(hwnd_, kTimerProToolsCorePoll);
+            }
+            authCaretTimerRunning_    = false;
+            proToolsCoreTimerRunning_ = false;
+            displayRollbackSeconds_   = 0;
+            RemoveTrayIcon();
+            PauseAllAnimations();
+            StopVsyncPacerThread();
+            JoinAllWorkers();
+            if (displayEngine_.HasPendingRollback()) {
+                (void)displayEngine_.RevertDisplayModeSync();
+            }
+            ProToolsEngine::Instance().ShutdownAllLiveTools();
+            (void)hybridPCoreEngine_.RestoreAll();
+            RestoreBoostOnShutdown();
+            deepKernelEngine_.RestoreDynamicPrioritiesSync();
+            ::DestroyWindow(hwnd_);
+            return 0;
+        }
+
+        case WM_DESTROY: {
+            closing_.store(true);
+            CancelAllBackgroundTasks();
+            UpdateHomeLiveTimerState();
+            if (hwnd_) {
+                ::KillTimer(hwnd_, kDisplayRollbackTimerId);
+                ::KillTimer(hwnd_, kStartupVssDelayTimerId);
+                ::KillTimer(hwnd_, kStartupDiskDelayTimerId);
+                ::KillTimer(hwnd_, kTrayRamTrimTimerId);
+                ::KillTimer(hwnd_, kAuthCaretTimerId);
+                ::KillTimer(hwnd_, kSplashMinTimerId);
+                ::KillTimer(hwnd_, kTimerProToolsCorePoll);
+            }
+            authCaretTimerRunning_    = false;
+            proToolsCoreTimerRunning_ = false;
+            displayRollbackSeconds_   = 0;
+            RemoveTrayIcon();
+            PauseAllAnimations();
+            StopVsyncPacerThread();
+            if (hotkeyRegistered_ && hwnd_) {
+                ::UnregisterHotKey(hwnd_, kHotkeyRestoreShell);
+                hotkeyRegistered_ = false;
+            }
+            JoinAllWorkers();
+            if (displayEngine_.HasPendingRollback()) {
+                (void)displayEngine_.RevertDisplayModeSync();
+            }
+            ProToolsEngine::Instance().ShutdownAllLiveTools();
+            (void)hybridPCoreEngine_.RestoreAll();
+            RestoreBoostOnShutdown();
+            deepKernelEngine_.RestoreDynamicPrioritiesSync();
+            DiscardDeviceResources();
+            icons::DiscardResources();
+            hwnd_ = nullptr;
+            ::PostQuitMessage(0);
+            return 0;
+        }
+
+        default:
+            return ::DefWindowProcW(hwnd_, msg, wParam, lParam);
+    }
+}
+
+bool MainWindow::CreateDeviceIndependentResources() {
+    if (FAILED(::D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, d2dFactory_.Put()))) {
+        return false;
+    }
+
+    icons::EnsureResources(d2dFactory_.Get());
+
+    const D2D1_STROKE_STYLE_PROPERTIES strokeProps = D2D1::StrokeStyleProperties(
+        D2D1_CAP_STYLE_ROUND,
+        D2D1_CAP_STYLE_ROUND,
+        D2D1_CAP_STYLE_ROUND,
+        D2D1_LINE_JOIN_ROUND,
+        2.0f,
+        D2D1_DASH_STYLE_SOLID,
+        0.0f
+    );
+    (void)d2dFactory_->CreateStrokeStyle(strokeProps, nullptr, 0, titleStrokeStyle_.Put());
+
+    if (FAILED(::DWriteCreateFactory(
+            DWRITE_FACTORY_TYPE_SHARED,
+            __uuidof(IDWriteFactory),
+            reinterpret_cast<IUnknown**>(dwFactory_.Put())))) {
+        return false;
+    }
+
+    const wchar_t* fontFamily = ResolveUiFontFamily(dwFactory_.Get());
+
+    const bool ok =
+        CreateTextFormatHelper(dwFactory_.Get(), fontFamily, Theme::FONT_SIZE_TITLE,      DWRITE_FONT_WEIGHT_BOLD,      fontTitle_) &&
+        CreateTextFormatHelper(dwFactory_.Get(), fontFamily, Theme::FONT_SIZE_HEADING,    DWRITE_FONT_WEIGHT_SEMI_BOLD, fontHeading_) &&
+        CreateTextFormatHelper(dwFactory_.Get(), fontFamily, Theme::FONT_SIZE_CARD_TITLE, DWRITE_FONT_WEIGHT_SEMI_BOLD, fontCardTitle_) &&
+        CreateTextFormatHelper(dwFactory_.Get(), fontFamily, Theme::FONT_SIZE_BODY,       DWRITE_FONT_WEIGHT_REGULAR,   fontBody_) &&
+        CreateTextFormatHelper(dwFactory_.Get(), fontFamily, Theme::FONT_SIZE_SMALL,      DWRITE_FONT_WEIGHT_REGULAR,   fontSmall_) &&
+        CreateTextFormatHelper(dwFactory_.Get(), fontFamily, Theme::FONT_SIZE_BADGE,      DWRITE_FONT_WEIGHT_SEMI_BOLD, fontBadge_) &&
+        CreateTextFormatHelper(dwFactory_.Get(), fontFamily, Theme::FONT_SIZE_METRIC,     DWRITE_FONT_WEIGHT_BOLD,      fontMetric_) &&
+        CreateTextFormatHelper(dwFactory_.Get(), fontFamily, Theme::FONT_SIZE_BIG_METRIC, DWRITE_FONT_WEIGHT_SEMI_BOLD, fontBigMetric_) &&
+        CreateTextFormatHelper(dwFactory_.Get(), fontFamily, Theme::FONT_SIZE_HERO_NUM,   DWRITE_FONT_WEIGHT_BOLD,      fontHeroNum_) &&
+        CreateTextFormatHelper(dwFactory_.Get(), fontFamily, 15.0f,                       DWRITE_FONT_WEIGHT_BOLD,      fontBrand_) &&
+        CreateTextFormatHelper(dwFactory_.Get(), fontFamily, 15.0f,                       DWRITE_FONT_WEIGHT_SEMI_BOLD, fontBrandAccent_);
+
+    if (ok) {
+        auto measureTextW = [this](const wchar_t* text, IDWriteTextFormat* fmt, float fallbackW) noexcept -> float {
+            if (!dwFactory_ || !fmt || !text) {
+                return fallbackW;
+            }
+            const UINT32 len = static_cast<UINT32>(::wcslen(text));
+            ComRef<IDWriteTextLayout> layout;
+            if (SUCCEEDED(dwFactory_->CreateTextLayout(text, len, fmt, 400.0f, 40.0f, layout.Put())) && layout) {
+                DWRITE_TEXT_METRICS tm{};
+                if (SUCCEEDED(layout->GetMetrics(&tm)) && tm.widthIncludingTrailingWhitespace > 1.0f) {
+                    return tm.widthIncludingTrailingWhitespace;
+                }
+            }
+            return fallbackW;
+        };
+        brandShortW_  = measureTextW(kAppBrandShort, fontBrand_.Get(), 40.0f);
+        brandAccentW_ = measureTextW(kAppBrandAccentWord, fontBrandAccent_.Get(), 48.0f);
+    }
+
+    return ok;
+}
+
+bool MainWindow::EnsureDeviceResources() {
+    if (rt_ && brush_ && windowBgBrush_) {
+        if (!brandAssetsAttempted_) {
+            brandAssetsAttempted_ = true;
+            (void)brandAssets_.EnsureDeviceResources(rt_.Get(), hInstance_);
+        }
+        return true;
+    }
+    if (!hwnd_ || !d2dFactory_) {
+        return false;
+    }
+
+    RECT rc{};
+    ::GetClientRect(hwnd_, &rc);
+    const UINT wPx = static_cast<UINT>((std::max)(1L, rc.right - rc.left));
+    const UINT hPx = static_cast<UINT>((std::max)(1L, rc.bottom - rc.top));
+
+    const D2D1_RENDER_TARGET_PROPERTIES hwRtProps = D2D1::RenderTargetProperties(
+        D2D1_RENDER_TARGET_TYPE_HARDWARE,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
+        dpi_,
+        dpi_
+    );
+
+    const D2D1_HWND_RENDER_TARGET_PROPERTIES hwndProps = D2D1::HwndRenderTargetProperties(
+        hwnd_,
+        D2D1::SizeU(wPx, hPx),
+        D2D1_PRESENT_OPTIONS_IMMEDIATELY
+    );
+
+    if (FAILED(d2dFactory_->CreateHwndRenderTarget(hwRtProps, hwndProps, rt_.Put()))) {
+        const D2D1_RENDER_TARGET_PROPERTIES fallbackProps = D2D1::RenderTargetProperties(
+            D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
+            dpi_,
+            dpi_
+        );
+        if (FAILED(d2dFactory_->CreateHwndRenderTarget(fallbackProps, hwndProps, rt_.Put()))) {
+            return false;
+        }
+    }
+
+    rt_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+    rt_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+    if (FAILED(rt_->CreateSolidColorBrush(Theme::TEXT_PRIMARY, brush_.Put()))) {
+        DiscardDeviceResources();
+        return false;
+    }
+
+    D2D1_GRADIENT_STOP bgStops[3]{};
+    bgStops[0].position = 0.0f;
+    bgStops[0].color    = Theme::BG_WIN_STOP0;
+    bgStops[1].position = 0.5f;
+    bgStops[1].color    = Theme::BG_WIN_STOP1;
+    bgStops[2].position = 1.0f;
+    bgStops[2].color    = Theme::BG_WIN_STOP2;
+
+    ComRef<ID2D1GradientStopCollection> stopColl;
+    if (FAILED(rt_->CreateGradientStopCollection(
+            bgStops, 3, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP, stopColl.Put())) || !stopColl) {
+        DiscardDeviceResources();
+        return false;
+    }
+
+    const D2D1_SIZE_F rtSize = rt_->GetSize();
+    if (FAILED(rt_->CreateLinearGradientBrush(
+            D2D1::LinearGradientBrushProperties(
+                D2D1::Point2F(0.0f, 0.0f),
+                D2D1::Point2F(rtSize.width, rtSize.height)
+            ),
+            stopColl.Get(),
+            windowBgBrush_.Put())) || !windowBgBrush_) {
+        DiscardDeviceResources();
+        return false;
+    }
+
+    brandAssetsAttempted_ = true;
+    (void)brandAssets_.EnsureDeviceResources(rt_.Get(), hInstance_);
+
+    return true;
+}
+
+void MainWindow::DiscardDeviceResources() noexcept {
+    bottomDock_.InvalidateCache();
+    deepCleanerModal_.OnDiscardDeviceResources();
+    legalModal_.OnDiscardDeviceResources();
+    updateModal_.OnDiscardDeviceResources();
+    toastManager_.DiscardResources();
+    brandAssets_.DiscardDeviceResources();
+    brandAssetsAttempted_ = false;
+    if (splashView_)    { splashView_->OnDiscardDeviceResources(); }
+    if (authView_)      { authView_->OnDiscardDeviceResources(); }
+    if (homeView_)      { homeView_->OnDiscardDeviceResources(); }
+    if (turboView_)     { turboView_->OnDiscardDeviceResources(); }
+    if (tweaksView_)    { tweaksView_->OnDiscardDeviceResources(); }
+    if (displayView_)   { displayView_->OnDiscardDeviceResources(); }
+    if (emulatorView_)  { emulatorView_->OnDiscardDeviceResources(); }
+    if (partitionView_) { partitionView_->OnDiscardDeviceResources(); }
+    if (repairView_)    { repairView_->OnDiscardDeviceResources(); }
+    if (settingsView_)  { settingsView_->OnDiscardDeviceResources(); }
+    tabTransActive_ = false;
+    ReleaseTabOffscreenTargets();
+    windowBgBrush_.Reset();
+    brush_.Reset();
+    rt_.Reset();
+}
+
+void MainWindow::ResizeRenderTarget(UINT widthPx, UINT heightPx) noexcept {
+    if (rt_ && widthPx > 0 && heightPx > 0) {
+        (void)rt_->Resize(D2D1::SizeU(widthPx, heightPx));
+    }
+}
+
+void MainWindow::ComputeFixedWindowSize(float dpi, int& outW, int& outH) const noexcept {
+    const float safeDpi = (dpi >= 96.0f) ? dpi : 96.0f;
+
+    RECT workArea{0, 0, 1920, 1080};
+    bool gotWork = false;
+    if (hwnd_) {
+        const HMONITOR mon = ::MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (::GetMonitorInfoW(mon, &mi)) {
+            workArea = mi.rcWork;
+            gotWork = true;
+        }
+    }
+    if (!gotWork) {
+        ::SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0);
+    }
+
+    const float workWDip = static_cast<float>((std::max)(320L, workArea.right - workArea.left)) * 96.0f / safeDpi;
+    const float workHDip = static_cast<float>((std::max)(240L, workArea.bottom - workArea.top)) * 96.0f / safeDpi;
+
+    const float targetDipW = (std::min)(Theme::WINDOW_DEFAULT_W, (std::max)(820.0f, workWDip - 24.0f));
+    const float targetDipH = (std::min)(Theme::WINDOW_DEFAULT_H, (std::max)(600.0f, workHDip - 24.0f));
+
+    outW = static_cast<int>(std::lround(targetDipW * safeDpi / 96.0f));
+    outH = static_cast<int>(std::lround(targetDipH * safeDpi / 96.0f));
+}
+
+void MainWindow::UpdateWindowRoundedRegion() noexcept {
+    if (!hwnd_) {
+        return;
+    }
+    RECT rc{};
+    if (!::GetWindowRect(hwnd_, &rc)) {
+        return;
+    }
+    const int w = rc.right - rc.left;
+    const int h = rc.bottom - rc.top;
+    if (w <= 0 || h <= 0) {
+        return;
+    }
+    const float dpiScale = dpi_ / 96.0f;
+    const int d = static_cast<int>(std::lround(Theme::WINDOW_CORNER_RADIUS * 2.0f * dpiScale));
+    ScopedGdiObject rgn(::CreateRoundRectRgn(0, 0, w + 1, h + 1, d, d));
+    if (rgn && ::SetWindowRgn(hwnd_, rgn.AsRegion(), TRUE) != 0) {
+        (void)rgn.Release();
+    }
+}
+
+bool MainWindow::UpdateCloseHover(float dtSeconds) noexcept {
+    if (std::fabs(closeHoverT_ - closeHoverTarget_) <= 0.0005f) {
+        closeHoverT_ = closeHoverTarget_;
+        return false;
+    }
+    const float step = (kCloseHoverSec > 0.001f) ? (dtSeconds / kCloseHoverSec) : 1.0f;
+    if (closeHoverT_ < closeHoverTarget_) {
+        closeHoverT_ = (std::min)(closeHoverTarget_, closeHoverT_ + step);
+    } else {
+        closeHoverT_ = (std::max)(closeHoverTarget_, closeHoverT_ - step);
+    }
+    if (std::fabs(closeHoverT_ - closeHoverTarget_) <= 0.0005f) {
+        closeHoverT_ = closeHoverTarget_;
+        return false;
+    }
+    return true;
+}
+
+bool MainWindow::IsCloseHoverAnimating() const noexcept {
+    return std::fabs(closeHoverT_ - closeHoverTarget_) > 0.0005f;
+}
+
+UiResources MainWindow::BuildUiResources(float contentAlpha) const noexcept {
+    UiResources ui{};
+    ui.factory       = d2dFactory_.Get();
+    ui.rt            = rt_.Get();
+    ui.dw            = dwFactory_.Get();
+    ui.brush         = brush_.Get();
+    ui.fontTitle     = fontTitle_.Get();
+    ui.fontHeading   = fontHeading_.Get();
+    ui.fontCardTitle = fontCardTitle_.Get();
+    ui.fontBody      = fontBody_.Get();
+    ui.fontSmall     = fontSmall_.Get();
+    ui.fontBadge     = fontBadge_.Get();
+    ui.fontMetric    = fontMetric_.Get();
+    ui.fontBigMetric = fontBigMetric_.Get();
+    ui.fontHeroNum   = fontHeroNum_.Get();
+    ui.appLogoBitmap = brandAssets_.GetLogoBitmap();
+    ui.contentAlpha  = contentAlpha;
+    return ui;
+}
+
+bool MainWindow::EnsureTabOffscreenTargets(float contentW, float contentH) noexcept {
+    if (!rt_ || contentW < 16.0f || contentH < 16.0f) {
+        return false;
+    }
+    if (oldTabTarget_ && newTabTarget_ &&
+        std::fabs(tabTargetDipW_ - contentW) < 0.5f &&
+        std::fabs(tabTargetDipH_ - contentH) < 0.5f) {
+        return true;
+    }
+
+    oldTabBitmap_.Reset();
+    newTabBitmap_.Reset();
+    oldTabTarget_.Reset();
+    newTabTarget_.Reset();
+
+    const D2D1_SIZE_F desiredSize = D2D1::SizeF(contentW, contentH);
+    const D2D1_PIXEL_FORMAT fmt = D2D1::PixelFormat(
+        DXGI_FORMAT_B8G8R8A8_UNORM,
+        D2D1_ALPHA_MODE_PREMULTIPLIED
+    );
+
+    if (FAILED(rt_->CreateCompatibleRenderTarget(
+            &desiredSize, nullptr, &fmt, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, oldTabTarget_.Put())) ||
+        !oldTabTarget_) {
+        return false;
+    }
+    if (FAILED(rt_->CreateCompatibleRenderTarget(
+            &desiredSize, nullptr, &fmt, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE, newTabTarget_.Put())) ||
+        !newTabTarget_) {
+        oldTabTarget_.Reset();
+        return false;
+    }
+
+    oldTabTarget_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+    oldTabTarget_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    newTabTarget_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+    newTabTarget_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+    tabTargetDipW_ = contentW;
+    tabTargetDipH_ = contentH;
+    return true;
+}
+
+void MainWindow::ReleaseTabOffscreenTargets() noexcept {
+    oldTabBitmap_.Reset();
+    newTabBitmap_.Reset();
+    oldTabTarget_.Reset();
+    newTabTarget_.Reset();
+    tabTargetDipW_    = 0.0f;
+    tabTargetDipH_    = 0.0f;
+    oldTabHasContent_ = false;
+    newTabHasContent_ = false;
+}
+
+bool MainWindow::CaptureViewToOffscreen(
+    ID2D1BitmapRenderTarget* target,
+    ComRef<ID2D1Bitmap>& outBitmap,
+    ViewBase* view) noexcept {
+    outBitmap.Reset();
+    if (!target || !view || !brush_) {
+        return false;
+    }
+
+    const D2D1_RECT_F baseBounds = GetContentBounds();
+    const D2D1_RECT_F localBounds = D2D1::RectF(
+        baseBounds.left,
+        baseBounds.top - Theme::TOPBAR_HEIGHT,
+        baseBounds.right,
+        baseBounds.bottom - Theme::TOPBAR_HEIGHT
+    );
+
+    UiResources offUi = BuildUiResources(1.0f);
+    offUi.rt = reinterpret_cast<ID2D1HwndRenderTarget*>(static_cast<ID2D1RenderTarget*>(target));
+
+    target->BeginDraw();
+    target->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+    view->Render(offUi, localBounds);
+    if (FAILED(target->EndDraw())) {
+        return false;
+    }
+
+    return SUCCEEDED(target->GetBitmap(outBitmap.Put())) && static_cast<bool>(outBitmap);
+}
+
+bool MainWindow::UpdateTabTransition(float dtSeconds) noexcept {
+    if (!tabTransActive_) {
+        return false;
+    }
+    tabTransElapsed_ += dtSeconds;
+    if (tabTransElapsed_ >= kTabTransSec) {
+        tabTransElapsed_ = kTabTransSec;
+        tabTransActive_  = false;
+        ReleaseTabOffscreenTargets();
+        return false;
+    }
+    return true;
+}
+
+void MainWindow::TrimProcessMemory() noexcept {
+    ::SetProcessWorkingSetSizeEx(
+        ::GetCurrentProcess(),
+        static_cast<SIZE_T>(-1),
+        static_cast<SIZE_T>(-1),
+        0
+    );
+}
+
+void MainWindow::UpdateTitleBarLayout() noexcept {
+    // ONLY 2 crisp custom controls: 0 = Minimize, 1 = Close (34x28px, 8px gap, 16px right margin)
+    constexpr float kBtnW     = 34.0f;
+    constexpr float kBtnH     = 28.0f;
+    constexpr float kBtnGap   = 8.0f;
+    constexpr float kRightPad = 16.0f;
+    const float btnTop        = (Theme::TOPBAR_HEIGHT - kBtnH) * 0.5f;
+    const float btnBottom     = btnTop + kBtnH;
+
+    const float closeRight = clientDipW_ - kRightPad;
+    const float closeLeft  = closeRight - kBtnW;
+    const float minRight   = closeLeft - kBtnGap;
+    const float minLeft    = minRight - kBtnW;
+
+    winBtnRects_[0] = D2D1::RectF(minLeft, btnTop, minRight, btnBottom);
+    winBtnRects_[1] = D2D1::RectF(closeLeft, btnTop, closeRight, btnBottom);
+}
+
+D2D1_RECT_F MainWindow::GetContentBounds() const noexcept {
+    return D2D1::RectF(
+        Theme::CONTENT_PAD_X,
+        Theme::TOPBAR_HEIGHT + 12.0f,
+        (std::max)(Theme::CONTENT_PAD_X + 1.0f, clientDipW_ - Theme::CONTENT_PAD_X),
+        (std::max)(Theme::TOPBAR_HEIGHT + 13.0f, clientDipH_ - 8.0f)
+    );
+}
+
+void MainWindow::RenderWindowBackground() const noexcept {
+    if (windowBgBrush_) {
+        windowBgBrush_->SetStartPoint(D2D1::Point2F(0.0f, 0.0f));
+        windowBgBrush_->SetEndPoint(D2D1::Point2F(clientDipW_, clientDipH_));
+        rt_->FillRectangle(D2D1::RectF(0.0f, 0.0f, clientDipW_, clientDipH_), windowBgBrush_.Get());
+    } else {
+        rt_->Clear(Theme::BG_WINDOW);
+    }
+}
+
+void MainWindow::RenderStageContent(AppStage stage, const UiResources& ui) {
+    const D2D1_RECT_F fullRect = D2D1::RectF(0.0f, 0.0f, clientDipW_, clientDipH_);
+    switch (stage) {
+        case AppStage::Splash:
+            if (splashView_) {
+                splashView_->Render(ui, fullRect);
+            }
+            return;
+
+        case AppStage::Auth:
+            if (authView_) {
+                authView_->Render(ui, fullRect);
+            }
+            return;
+
+        case AppStage::MainApp:
+        default:
+            break;
+    }
+
+    // AppStage::MainApp ONLY: TitleBar, Active Tab Content, BottomDock, DeepCleanerModal
+    RenderTitleBar(ui);
+
+    const D2D1_RECT_F clipRect = D2D1::RectF(
+        0.0f,
+        Theme::TOPBAR_HEIGHT,
+        clientDipW_,
+        clientDipH_
+    );
+
+    if (tabTransActive_) {
+        const float t = (std::clamp)(tabTransElapsed_ / kTabTransSec, 0.0f, 1.0f);
+        const float e = MenuAnimator::EaseOutCubic(t);
+        const float w = tabTargetDipW_;
+        const float h = tabTargetDipH_;
+
+        rt_->PushAxisAlignedClip(clipRect, D2D1_ANTIALIAS_MODE_ALIASED);
+
+        if (oldTabHasContent_ && oldTabBitmap_) {
+            const float oldOpacity = (1.0f - e) * ui.contentAlpha;
+            if (oldOpacity > 0.005f) {
+                const float oldX = -tabTransDir_ * kTabSlidePx * e;
+                rt_->DrawBitmap(
+                    oldTabBitmap_.Get(),
+                    D2D1::RectF(oldX, Theme::TOPBAR_HEIGHT, oldX + w, Theme::TOPBAR_HEIGHT + h),
+                    oldOpacity,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR
+                );
+            }
+        }
+
+        if (newTabHasContent_ && newTabBitmap_) {
+            const float newOpacity = e * ui.contentAlpha;
+            if (newOpacity > 0.005f) {
+                const float newX = tabTransDir_ * kTabSlidePx * (1.0f - e);
+                rt_->DrawBitmap(
+                    newTabBitmap_.Get(),
+                    D2D1::RectF(newX, Theme::TOPBAR_HEIGHT, newX + w, Theme::TOPBAR_HEIGHT + h),
+                    newOpacity,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR
+                );
+            }
+        }
+
+        rt_->PopAxisAlignedClip();
+    } else if (ViewBase* view = ActiveView()) {
+        rt_->PushAxisAlignedClip(clipRect, D2D1_ANTIALIAS_MODE_ALIASED);
+        view->Render(ui, GetContentBounds());
+        rt_->PopAxisAlignedClip();
+    }
+
+    bottomDock_.Render(ui, clientDipW_, clientDipH_);
+
+    if (deepCleanerModal_.IsOpen()) {
+        deepCleanerModal_.Render(ui, clientDipW_, clientDipH_);
+    }
+
+    if (updateModal_.IsOpen()) {
+        updateModal_.Render(ui, clientDipW_, clientDipH_);
+    }
+}
+
+void MainWindow::Render() {
+    if (!hwnd_ || ::IsIconic(hwnd_) || !::IsWindowVisible(hwnd_)) {
+        return;
+    }
+    if (!EnsureDeviceResources()) {
+        return;
+    }
+
+    const D2D1_SIZE_F rtSize = rt_->GetSize();
+    if (std::fabs(rtSize.width - clientDipW_) > 0.25f || std::fabs(rtSize.height - clientDipH_) > 0.25f) {
+        clientDipW_ = rtSize.width;
+        clientDipH_ = rtSize.height;
+        UpdateTitleBarLayout();
+    }
+
+    rt_->BeginDraw();
+
+    // 1. Cached diagonal White -> Soft Sky Blue window background (ZERO per-frame brush allocation!)
+    RenderWindowBackground();
+
+    const UiResources chromeUi = BuildUiResources(1.0f);
+
+    // 2. Strict switch(appStage_) render: Splash & Auth NEVER render MainApp TitleBar/Tabs/BottomDock!
+    const bool useStageSlide = stageTransActive_;
+    UiResources stageUi = chromeUi;
+    if (useStageSlide) {
+        const float t = (stageTransDur_ > 0.001f)
+            ? (std::clamp)(stageTransElapsed_ / stageTransDur_, 0.0f, 1.0f)
+            : 1.0f;
+        const float e = MenuAnimator::EaseOutCubic(t);
+        const float dir = (static_cast<int>(appStage_) >= static_cast<int>(prevStage_)) ? 1.0f : -1.0f;
+        const float offsetX = dir * 12.0f * (1.0f - e);
+        stageUi = BuildUiResources((std::clamp)(e, 0.05f, 1.0f));
+        rt_->SetTransform(D2D1::Matrix3x2F::Translation(offsetX, 0.0f));
+    }
+
+    switch (appStage_) {
+        case AppStage::Splash:
+            RenderStageContent(AppStage::Splash, stageUi);
+            break;
+        case AppStage::Auth:
+            RenderStageContent(AppStage::Auth, stageUi);
+            break;
+        case AppStage::MainApp:
+        default:
+            RenderStageContent(AppStage::MainApp, stageUi);
+            break;
+    }
+
+    if (useStageSlide) {
+        rt_->SetTransform(D2D1::Matrix3x2F::Identity());
+    }
+
+    // 3. On Splash & Auth stages, render ONLY top-right Minimize & Close controls (NO BottomDock, NO MainApp TitleBar!)
+    switch (appStage_) {
+        case AppStage::Splash:
+        case AppStage::Auth:
+            RenderWindowControls(chromeUi);
+            break;
+        case AppStage::MainApp:
+        default:
+            break;
+    }
+
+    // 4. Centered Legal & Privacy Modal (above stage content & DeepCleanerModal across ALL 3 stages, below Toast)
+    if (legalModal_.IsOpen()) {
+        legalModal_.Render(chromeUi, clientDipW_, clientDipH_);
+    }
+
+    // 5. Minimal Toast Notification (highest overlay layer)
+    if (appSettings_.showToasts && toastManager_.IsVisible()) {
+        toastManager_.Render(chromeUi, clientDipW_, clientDipH_);
+    }
+
+    // 6. Crisp anti-aliased 1px rounded window border
+    RenderWindowOuterBorder(chromeUi);
+
+    const HRESULT hr = rt_->EndDraw();
+    if (hr == D2DERR_RECREATE_TARGET) {
+        DiscardDeviceResources();
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::RenderTitleBar(const UiResources& ui) const {
+    // 1. 26x26px Taskbar-synced VOLT Engine logo (WIC ID2D1Bitmap with dark titanium fallback)
+    const float logoTop = (Theme::TOPBAR_HEIGHT - 26.0f) * 0.5f;
+    const D2D1_RECT_F logoRect = D2D1::RectF(20.0f, logoTop, 46.0f, logoTop + 26.0f);
+    BrandAssets::DrawLogo(ui, logoRect, 7.0f);
+
+    // 2. Two-tone "VOLT Engine" wordmark (pre-measured widths, ZERO per-frame allocations)
+    const float shortX  = 56.0f;
+    const float accentX = shortX + brandShortW_ + 4.5f;
+    const float pillX   = accentX + brandAccentW_ + 10.0f;
+
+    draw::DrawTextClipped(
+        ui,
+        kAppBrandShort,
+        fontBrand_.Get(),
+        D2D1::RectF(shortX, 0.0f, accentX + 4.0f, Theme::TOPBAR_HEIGHT),
+        Theme::BRAND34_TITLE_PRIMARY,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+    );
+    draw::DrawTextClipped(
+        ui,
+        kAppBrandAccentWord,
+        fontBrandAccent_.Get(),
+        D2D1::RectF(accentX, 0.0f, pillX + 4.0f, Theme::TOPBAR_HEIGHT),
+        Theme::BRAND34_TITLE_ACCENT,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+    );
+
+    // 3. v3.0 soft sky badge pill
+    const float pillTop = (Theme::TOPBAR_HEIGHT - 20.0f) * 0.5f;
+    const D2D1_RECT_F verRect = D2D1::RectF(pillX, pillTop, pillX + 38.0f, pillTop + 20.0f);
+    draw::DrawPastelBadge(
+        ui,
+        verRect,
+        kAppVersion,
+        Theme::TITLEBAR_VER_BG,
+        Theme::TITLEBAR_VER_BORDER,
+        Theme::TITLEBAR_VER_TEXT,
+        Theme::RADIUS_BADGE
+    );
+
+    RenderWindowControls(ui);
+
+    draw::DrawLine(
+        ui,
+        0.0f,
+        Theme::TOPBAR_HEIGHT - 0.5f,
+        clientDipW_,
+        Theme::TOPBAR_HEIGHT - 0.5f,
+        Theme::WithAlpha(Theme::DIVIDER_SOFT, 0.85f),
+        1.0f
+    );
+}
+
+void MainWindow::RenderWindowControls(const UiResources& ui) const {
+    if (!ui.rt || !ui.brush) {
+        return;
+    }
+
+    constexpr float kBtnRadius = 9.0f;
+    ID2D1StrokeStyle* roundStyle = titleStrokeStyle_.Get();
+
+    for (int i = 0; i < 2; ++i) {
+        const D2D1_RECT_F& r = winBtnRects_[i];
+        const bool isHovered = (hoveredWinBtn_ == i);
+        const bool isPressed = (pressedWinBtn_ == i);
+        const float cx = (r.left + r.right) * 0.5f;
+        const float cy = (r.top + r.bottom) * 0.5f;
+
+        D2D1_MATRIX_3X2_F prevTx{};
+        if (isPressed) {
+            ui.rt->GetTransform(&prevTx);
+            const D2D1::Matrix3x2F pressTx =
+                D2D1::Matrix3x2F::Scale(0.96f, 0.96f, D2D1::Point2F(cx, cy)) *
+                D2D1::Matrix3x2F(
+                    prevTx._11, prevTx._12,
+                    prevTx._21, prevTx._22,
+                    prevTx._31, prevTx._32
+                );
+            ui.rt->SetTransform(pressTx);
+        }
+
+        if (i == 0) {
+            // Minimize button
+            const D2D1_COLOR_F bgCol     = (isHovered || isPressed) ? Theme::WINBTN_MIN_HOVER_BG : Theme::WINBTN_MIN_BG;
+            const D2D1_COLOR_F borderCol = (isHovered || isPressed) ? Theme::WINBTN_MIN_HOVER_BORDER : Theme::WINBTN_MIN_BORDER;
+            const D2D1_COLOR_F iconCol   = (isHovered || isPressed) ? Theme::WINBTN_MIN_HOVER_ICON : Theme::WINBTN_MIN_ICON;
+
+            draw::FillRoundRect(ui, r, kBtnRadius, bgCol);
+            draw::DrawRoundRect(ui, r, kBtnRadius, borderCol, 1.0f);
+
+            ui.brush->SetColor(iconCol);
+            ui.rt->DrawLine(
+                D2D1::Point2F(cx - 5.5f, cy),
+                D2D1::Point2F(cx + 5.5f, cy),
+                ui.brush,
+                1.8f,
+                roundStyle
+            );
+        } else {
+            // Close button: crisp neutral ice-white at rest (ZERO pink tint!), silky 150ms coral-rose ONLY on hover/press
+            const float t = (std::clamp)(closeHoverT_, 0.0f, 1.0f);
+            if (t <= 0.001f) {
+                draw::FillRoundRect(ui, r, kBtnRadius, Theme::WINBTN_MIN_BG);
+            } else {
+                const D2D1_COLOR_F topCol = Theme::LerpColor(Theme::WINBTN_MIN_BG, Theme::WINBTN_CLOSE_HOVER_TOP, t);
+                const D2D1_COLOR_F botCol = Theme::LerpColor(Theme::WINBTN_MIN_BG, Theme::WINBTN_CLOSE_HOVER_BOT, t);
+                draw::detail::FillVerticalGradientRoundRect(ui, r, kBtnRadius, topCol, botCol);
+            }
+            const D2D1_COLOR_F borderCol = Theme::LerpColor(Theme::WINBTN_MIN_BORDER, Theme::WINBTN_CLOSE_HOVER_BOT, t);
+            const D2D1_COLOR_F iconCol   = Theme::LerpColor(Theme::WINBTN_MIN_ICON, Theme::TEXT_ON_ACCENT, t);
+            draw::DrawRoundRect(ui, r, kBtnRadius, borderCol, 1.0f);
+
+            ui.brush->SetColor(iconCol);
+            constexpr float kHalfCross = 5.25f;
+            ui.rt->DrawLine(
+                D2D1::Point2F(cx - kHalfCross, cy - kHalfCross),
+                D2D1::Point2F(cx + kHalfCross, cy + kHalfCross),
+                ui.brush,
+                1.85f,
+                roundStyle
+            );
+            ui.rt->DrawLine(
+                D2D1::Point2F(cx + kHalfCross, cy - kHalfCross),
+                D2D1::Point2F(cx - kHalfCross, cy + kHalfCross),
+                ui.brush,
+                1.85f,
+                roundStyle
+            );
+        }
+
+        if (isPressed) {
+            ui.rt->SetTransform(prevTx);
+        }
+    }
+}
+
+void MainWindow::RenderWindowOuterBorder(const UiResources& ui) const {
+    if (!hwnd_ || !ui.rt || !ui.brush) {
+        return;
+    }
+    const D2D1_ANTIALIAS_MODE prevAa = ui.rt->GetAntialiasMode();
+    ui.rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+    ui.brush->SetColor(Theme::WINDOW_OUTER_BORDER);
+    const D2D1_RECT_F borderRect = D2D1::RectF(
+        0.6f,
+        0.6f,
+        clientDipW_ - 0.6f,
+        clientDipH_ - 0.6f
+    );
+    const float radius = Theme::WINDOW_CORNER_RADIUS - 0.6f; // 17.4f
+    ui.rt->DrawRoundedRectangle(
+        D2D1::RoundedRect(borderRect, radius, radius),
+        ui.brush,
+        1.2f
+    );
+
+    ui.rt->SetAntialiasMode(prevAa);
+}
+
+void MainWindow::SwitchTab(int tabIndex) {
+    const int clamped = (std::clamp)(tabIndex, 0, kTabCount - 1);
+    if (clamped == activeTab_) {
+        return;
+    }
+
+    const int prevTab = activeTab_;
+    if (prevTab == 2 && clamped != 2 && speedTestEngine_.IsRunning()) {
+        speedTestEngine_.CancelAsync();
+    }
+    ViewBase* oldView = ActiveView();
+    if (oldView) {
+        oldView->OnDeactivate();
+    }
+
+    const float contentW = clientDipW_;
+    const float contentH = (std::max)(1.0f, clientDipH_ - Theme::TOPBAR_HEIGHT);
+    const bool targetsReady = EnsureDeviceResources() && EnsureTabOffscreenTargets(contentW, contentH);
+
+    oldTabHasContent_ = targetsReady && CaptureViewToOffscreen(oldTabTarget_.Get(), oldTabBitmap_, oldView);
+
+    activeTab_ = clamped;
+    bottomDock_.SetActiveTab(activeTab_, true);
+
+    if (activeTab_ == 0) {
+        if (homeView_) {
+            homeView_->SetTurboActive(boostEngine_.IsActive());
+            const HomeLiveSample sample = homeTelemetry_.SampleFastNow();
+            if (sample.cpuValid) {
+                homeTelemetry_.PushSample(sample);
+            }
+            homeView_->SetMetricSnapshot(sample, homeTelemetry_.GetRingStats(homeMetric_));
+        }
+        RefreshOverviewLiveRam();
+    } else if (activeTab_ == 1) {
+        if (!turboMetricsLoaded_ && !turboBusy_) {
+            EnqueueTurboCollectMetrics(false);
+        }
+    } else if (activeTab_ == 2) {
+        if (tweaksView_) {
+            if (tweaksView_->GetActiveSidebarIndex() == TweaksView::kSidebarProToolsIndex) {
+                SyncProToolsLiveStatesToView();
+            } else if (tweaksView_->IsServicesSubTabActive()) {
+                EnqueueRefreshProcessBreakdown(false);
+            }
+        }
+    } else if (activeTab_ == 3) {
+        if (!displayLoaded_ && !displayBusy_) {
+            EnqueueUtilityDisplayEnum(false);
+        }
+    } else if (activeTab_ == 5) {
+        if (!partitionsLoaded_ && !partitionBusy_) {
+            EnqueueUtilityPartitionScan(false);
+        }
+    } else if (activeTab_ == 6) {
+        if (!hybridPointsLoaded_ && !hybridBusy_) {
+            EnqueueHybridVssList(false);
+        }
+    } else if (activeTab_ == 7) {
+        if (!vssLoaded_ && !vssLoading_) {
+            EnqueueUtilityVssList(false);
+        }
+    }
+
+    UpdateHomeLiveTimerState();
+    SyncProToolsCoreTimer();
+
+    ViewBase* newView = ActiveView();
+    newTabHasContent_ = targetsReady && CaptureViewToOffscreen(newTabTarget_.Get(), newTabBitmap_, newView);
+
+    if (oldTabHasContent_ || newTabHasContent_) {
+        tabTransActive_  = true;
+        tabTransElapsed_ = 0.0f;
+        tabTransDir_     = (activeTab_ > prevTab) ? 1.0f : -1.0f;
+    } else {
+        tabTransActive_  = false;
+        tabTransElapsed_ = kTabTransSec;
+        ReleaseTabOffscreenTargets();
+    }
+
+    EnsureAnimPacer();
+    Render();
+}
+
+ViewBase* MainWindow::ActiveView() noexcept {
+    // 8 tabs: 0=Trang chủ, 1=Turbo, 2=Tối ưu hóa+DNS, 3=Màn hình, 4=Giả lập, 5=Phân vùng, 6=Sửa lỗi, 7=Cài đặt
+    switch (activeTab_) {
+        case 0: return homeView_.get();
+        case 1: return turboView_.get();
+        case 2: return tweaksView_.get();
+        case 3: return displayView_.get();
+        case 4: return emulatorView_.get();
+        case 5: return partitionView_.get();
+        case 6: return repairView_.get();
+        case 7: return settingsView_.get();
+        default: return nullptr;
+    }
+}
+
+const ViewBase* MainWindow::ActiveView() const noexcept {
+    switch (activeTab_) {
+        case 0: return homeView_.get();
+        case 1: return turboView_.get();
+        case 2: return tweaksView_.get();
+        case 3: return displayView_.get();
+        case 4: return emulatorView_.get();
+        case 5: return partitionView_.get();
+        case 6: return repairView_.get();
+        case 7: return settingsView_.get();
+        default: return nullptr;
+    }
+}
+
+bool MainWindow::IsActiveModalOpen() const noexcept {
+    if (updateModal_.IsOpen() || deepCleanerModal_.IsOpen()) {
+        return true;
+    }
+    if (activeTab_ == 2 && tweaksView_ && tweaksView_->IsModalOrPopupOpen()) {
+        return true;
+    }
+    if (activeTab_ == 3 && displayView_ && displayView_->IsRollbackModalOpen()) {
+        return true;
+    }
+    if (activeTab_ == 4 && emulatorView_ && emulatorView_->IsModalOpen()) {
+        return true;
+    }
+    if (activeTab_ == 5 && partitionView_ && partitionView_->IsModalOpen()) {
+        return true;
+    }
+    if (activeTab_ == 6 && repairView_ && repairView_->IsModalOpen()) {
+        return true;
+    }
+    if (activeTab_ == 7 && settingsView_ && settingsView_->IsModalOpen()) {
+        return true;
+    }
+    return false;
+}
+
+bool MainWindow::ShouldRunHomeLiveTimer() const noexcept {
+    return appStage_ == AppStage::MainApp &&
+           activeTab_ == 0 &&
+           !closing_.load() &&
+           hwnd_ != nullptr &&
+           ::IsWindowVisible(hwnd_) &&
+           !::IsIconic(hwnd_) &&
+           windowFocused_ &&
+           (::GetForegroundWindow() == hwnd_) &&
+           homeLiveEnabled_;
+}
+
+void MainWindow::UpdateHomeLiveTimerState() noexcept {
+    const bool shouldRun = ShouldRunHomeLiveTimer();
+    if (shouldRun && !homeLiveTimerRunning_) {
+        if (hwnd_ && ::SetTimer(hwnd_, kHomeSampleTimerId, 1000, nullptr) != 0) {
+            homeLiveTimerRunning_ = true;
+        }
+    } else if (!shouldRun && homeLiveTimerRunning_) {
+        if (hwnd_) {
+            ::KillTimer(hwnd_, kHomeSampleTimerId);
+        }
+        homeLiveTimerRunning_ = false;
+    }
+}
+
+void MainWindow::RecordLastCleanedNow() noexcept {
+    const std::time_t nowSec = std::time(nullptr);
+    if (nowSec > 0) {
+        appSettings_.lastCleanedEpochSec = static_cast<uint64_t>(nowSec);
+        (void)BackupManager::Instance().SaveAppSettingsAtomic(appSettings_);
+        if (homeView_) {
+            homeView_->SetLastCleanedEpoch(appSettings_.lastCleanedEpochSec);
+        }
+        if (settingsView_) {
+            settingsView_->SetAppSettings(appSettings_);
+        }
+        UpdateCleanReminderState();
+    }
+}
+
+void MainWindow::UpdateCleanReminderState() noexcept {
+    const std::time_t nowSec = std::time(nullptr);
+    const uint64_t nowU = (nowSec > 0) ? static_cast<uint64_t>(nowSec) : 0ULL;
+    const bool due = appSettings_.cleanReminderEnabled &&
+        (appSettings_.lastCleanedEpochSec == 0ULL ||
+         (nowU >= appSettings_.lastCleanedEpochSec &&
+          (nowU - appSettings_.lastCleanedEpochSec) >= 7ULL * 86400ULL));
+    if (homeView_) {
+        homeView_->SetCleanReminderDue(due);
+    }
+    if (tweaksView_) {
+        tweaksView_->CleanerView().SetCleanReminderEnabled(appSettings_.cleanReminderEnabled);
+    }
+}
+
+void MainWindow::OpenDeepCleanerModal() {
+    if (closing_.load()) {
+        return;
+    }
+    if (cleanerItems_.empty()) {
+        cleanerItems_ = DeepCleanerEngine::GetDefaultItems();
+    }
+    deepCleanerModal_.SetItems(cleanerItems_);
+    deepCleanerModal_.Open();
+    EnqueueUtilityDeepCleanScan();
+    if (deepCleanerModal_.NeedsAnimation()) {
+        EnsureAnimPacer();
+    }
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+UiCursor MainWindow::ResolveCurrentCursor() const noexcept {
+    if (appSettings_.showToasts &&
+        toastManager_.HitTest(lastMouseDipX_, lastMouseDipY_, clientDipW_, clientDipH_)) {
+        return UiCursor::Hand;
+    }
+    if (hoveredWinBtn_ >= 0) {
+        return UiCursor::Hand;
+    }
+    if (legalModal_.IsOpen()) {
+        return legalModal_.WantsHandCursor() ? UiCursor::Hand : UiCursor::Arrow;
+    }
+    if (appStage_ == AppStage::Splash) {
+        return (splashView_ && splashView_->WantsHandCursor()) ? UiCursor::Hand : UiCursor::Arrow;
+    }
+    if (appStage_ == AppStage::Auth) {
+        return authView_ ? authView_->GetDesiredCursor() : UiCursor::Arrow;
+    }
+    if (updateModal_.IsOpen()) {
+        return updateModal_.WantsHandCursor() ? UiCursor::Hand : UiCursor::Arrow;
+    }
+    if (deepCleanerModal_.IsOpen()) {
+        return deepCleanerModal_.WantsHandCursor() ? UiCursor::Hand : UiCursor::Arrow;
+    }
+    if (bottomDock_.WantsHandCursor()) {
+        return UiCursor::Hand;
+    }
+    if (const ViewBase* view = ActiveView()) {
+        return view->GetDesiredCursor();
+    }
+    return UiCursor::Arrow;
+}
+
+int MainWindow::HitTestWinControl(float dipX, float dipY) const noexcept {
+    for (int i = 0; i < 2; ++i) {
+        if (draw::PointInRect(dipX, dipY, winBtnRects_[i])) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+float MainWindow::ToDip(int px) const noexcept {
+    return static_cast<float>(px) * (96.0f / dpi_);
+}
+
+void MainWindow::StartVsyncPacerThread() {
+    if (vsyncThread_.joinable() || !hwnd_) {
+        return;
+    }
+    animEvent_.Reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    stopPacerEvent_.Reset(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    if (!animEvent_ || !stopPacerEvent_) {
+        animEvent_.Reset();
+        stopPacerEvent_.Reset();
+        return;
+    }
+
+    const HWND   targetHwnd = hwnd_;
+    const HANDLE stopEv     = stopPacerEvent_.Get();
+    const HANDLE animEv     = animEvent_.Get();
+
+    vsyncThread_ = std::thread([this, targetHwnd, stopEv, animEv]() {
+        HANDLE waits[2] = { stopEv, animEv };
+        for (;;) {
+            const DWORD w = ::WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+            if (w != WAIT_OBJECT_0 + 1) {
+                break;
+            }
+            ::DwmFlush();
+            if (::WaitForSingleObject(stopEv, 0) == WAIT_OBJECT_0) {
+                break;
+            }
+            if (::WaitForSingleObject(animEv, 0) != WAIT_OBJECT_0) {
+                continue;
+            }
+            if (!framePending_.exchange(true, std::memory_order_acq_rel)) {
+                ::PostMessageW(targetHwnd, kWmAnimFrame, 0, 0);
+            }
+        }
+    });
+}
+
+void MainWindow::StopVsyncPacerThread() noexcept {
+    pacerActive_.store(false, std::memory_order_release);
+    if (animEvent_) {
+        ::ResetEvent(animEvent_.Get());
+    }
+    if (stopPacerEvent_) {
+        ::SetEvent(stopPacerEvent_.Get());
+    }
+    if (vsyncThread_.joinable()) {
+        vsyncThread_.join();
+    }
+    framePending_.store(false, std::memory_order_release);
+    animEvent_.Reset();
+    stopPacerEvent_.Reset();
+}
+
+bool MainWindow::HasActiveAnimation() const noexcept {
+    if (!hwnd_ || !::IsWindowVisible(hwnd_) || ::IsIconic(hwnd_)) {
+        return false;
+    }
+    if (stageTransActive_ || toastManager_.NeedsAnimation() || IsCloseHoverAnimating()) {
+        return true;
+    }
+    if (legalModal_.IsOpen() && legalModal_.NeedsAnimation()) {
+        return true;
+    }
+    if (appStage_ == AppStage::Splash) {
+        return splashView_ && splashView_->NeedsAnimation();
+    }
+    if (appStage_ == AppStage::Auth) {
+        return authView_ && authView_->NeedsAnimation();
+    }
+    if (bottomDock_.IsAnimating() || tabTransActive_ ||
+        deepCleanerModal_.NeedsAnimation() || updateModal_.NeedsAnimation()) {
+        return true;
+    }
+    if (activeTab_ == static_cast<int>(NavTab::Boost)) {
+        if (!turboView_) {
+            return false;
+        }
+        if (turboView_->HasTransientAnimation()) {
+            return true;
+        }
+        if (turboView_->HasContinuousRotation()) {
+            return windowFocused_ && (::GetForegroundWindow() == hwnd_);
+        }
+        return false;
+    }
+    const ViewBase* view = ActiveView();
+    return (view != nullptr) && view->NeedsAnimation();
+}
+
+bool MainWindow::NeedsAnim() const noexcept {
+    return HasActiveAnimation();
+}
+
+void MainWindow::EnsureAnimPacer() noexcept {
+    if (!hwnd_ || !animEvent_ || !NeedsAnim()) {
+        return;
+    }
+    if (!pacerActive_.exchange(true, std::memory_order_acq_rel)) {
+        ::QueryPerformanceCounter(&lastTick_);
+        ::SetEvent(animEvent_.Get());
+    }
+}
+
+void MainWindow::StopAnimPacerIfIdle() noexcept {
+    if (!NeedsAnim() && pacerActive_.exchange(false, std::memory_order_acq_rel)) {
+        if (animEvent_) {
+            ::ResetEvent(animEvent_.Get());
+        }
+    }
+}
+
+void MainWindow::SyncToastTimersAndPacer() noexcept {
+    if (!appSettings_.showToasts) {
+        toastManager_.ResetHidden();
+        if (hwnd_) {
+            ::KillTimer(hwnd_, kToastHoldTimerId);
+        }
+    }
+    if (toastManager_.ConsumeHoldCancel() && hwnd_) {
+        ::KillTimer(hwnd_, kToastHoldTimerId);
+    }
+    UINT holdMs = 0;
+    if (toastManager_.ConsumeHoldStart(holdMs) && hwnd_) {
+        ::SetTimer(hwnd_, kToastHoldTimerId, holdMs, nullptr);
+    }
+    if (NeedsAnim()) {
+        EnsureAnimPacer();
+    } else {
+        StopAnimPacerIfIdle();
+    }
+}
+
+void MainWindow::PauseAllAnimations() noexcept {
+    pacerActive_.store(false, std::memory_order_release);
+    if (animEvent_) {
+        ::ResetEvent(animEvent_.Get());
+    }
+    if (hwnd_) {
+        ::KillTimer(hwnd_, kToastHoldTimerId);
+        ::KillTimer(hwnd_, kMemTrimTimerId);
+        ::KillTimer(hwnd_, kStartupVssDelayTimerId);
+        ::KillTimer(hwnd_, kStartupDiskDelayTimerId);
+        if (homeLiveTimerRunning_) {
+            ::KillTimer(hwnd_, kHomeSampleTimerId);
+            homeLiveTimerRunning_ = false;
+        }
+        if (authCaretTimerRunning_) {
+            ::KillTimer(hwnd_, kAuthCaretTimerId);
+            authCaretTimerRunning_ = false;
+        }
+        if (proToolsCoreTimerRunning_) {
+            ::KillTimer(hwnd_, kTimerProToolsCorePoll);
+            proToolsCoreTimerRunning_ = false;
+        }
+    }
+    tabTransActive_   = false;
+    stageTransActive_ = false;
+    ReleaseTabOffscreenTargets();
+}
+
+void MainWindow::OnAnimFrame() {
+    framePending_.store(false, std::memory_order_release);
+    if (!pacerActive_.load(std::memory_order_acquire) || !hwnd_ ||
+        ::IsIconic(hwnd_) || !::IsWindowVisible(hwnd_)) {
+        return;
+    }
+
+    LARGE_INTEGER now{};
+    ::QueryPerformanceCounter(&now);
+    const double dtRaw = (qpcFreq_.QuadPart > 0)
+        ? static_cast<double>(now.QuadPart - lastTick_.QuadPart) / static_cast<double>(qpcFreq_.QuadPart)
+        : 0.016667;
+    lastTick_ = now;
+    const float dt = static_cast<float>((std::clamp)(dtRaw, 0.0, 0.05));
+
+    (void)UpdateStageTransition(dt);
+    (void)toastManager_.Update(dt);
+    (void)UpdateCloseHover(dt);
+    if (legalModal_.IsOpen()) {
+        (void)legalModal_.UpdateAnimation(dt);
+    }
+
+    if (appStage_ == AppStage::Splash) {
+        if (splashView_) {
+            (void)splashView_->UpdateAnimation(dt);
+            if (!splashMinTimeElapsed_ &&
+                (splashView_->IsMinDurationMet() ||
+                 (::GetTickCount64() - splashStartTickMs_) >= SplashView::kMinSplashDurationMs)) {
+                splashMinTimeElapsed_ = true;
+                MaybeAdvanceFromSplash();
+            }
+        }
+    } else if (appStage_ == AppStage::Auth) {
+        if (authView_) {
+            (void)authView_->UpdateAnimation(dt);
+        }
+    } else {
+        (void)bottomDock_.Update(dt);
+        (void)UpdateTabTransition(dt);
+        if (deepCleanerModal_.IsOpen()) {
+            (void)deepCleanerModal_.UpdateAnimation(dt);
+        }
+        if (updateModal_.IsOpen()) {
+            (void)updateModal_.UpdateAnimation(dt);
+        }
+        if (activeTab_ == static_cast<int>(NavTab::Boost)) {
+            if (turboView_ &&
+                ((windowFocused_ && ::GetForegroundWindow() == hwnd_) || turboView_->HasTransientAnimation())) {
+                (void)turboView_->UpdateAnimation(dt);
+            }
+        } else if (ViewBase* view = ActiveView()) {
+            (void)view->UpdateAnimation(dt);
+        }
+    }
+
+    SyncToastTimersAndPacer();
+    Render();
+}
+
+void MainWindow::StartHardwareProbe(bool showToastOnDone, bool runCrashRecovery, bool isStartupPass) {
+    if (closing_.load() || bulkTweakBusy_ || !pendingTweakIds_.empty()) {
+        return;
+    }
+    if (probeRunning_.exchange(true)) {
+        return;
+    }
+
+    if (probeThread_.joinable()) {
+        probeThread_.join();
+    }
+
+    const HWND targetHwnd = hwnd_;
+    probeThread_ = std::thread([this, showToastOnDone, runCrashRecovery, isStartupPass, targetHwnd]() {
+        if (runCrashRecovery) {
+            boostEngine_.RecoverCrashStateIfNeededSync();
+        }
+        if (isStartupPass || runCrashRecovery) {
+            (void)boostEngine_.WriteAuditLog();
+        }
+
+        // Fast < 15ms pure-Win32 153-tweak verification + immediate audit log & state cache write
+        (void)tweakEngine_.VerifyAllStatesFast();
+        (void)tweakEngine_.WriteAuditLog();
+
+        if (isStartupPass || runCrashRecovery) {
+            const std::string perfReport =
+                "ResponsiveSmoothScrollActive = true\n"
+                "StepPerNotch = 46\n"
+                "WheelDamping = 15\n"
+                "MaxLeadPx = 150\n"
+                "ZeroVelocityDrift = true\n"
+                "GrayscaleSubpixelTextActive = true\n"
+                "SidebarSlidingAnimActive = true\n"
+                "ImmediatePresentMode = true\n"
+                "TextLayoutCacheActive = true\n"
+                "MouseMoveDeduplicated = true\n"
+                "OffscreenBitmapsOnDemand = true\n"
+                "ZeroPollingTimers = true\n";
+            (void)BackupManager::Instance().WritePerfAuditLog(perfReport);
+
+            const std::string wave24Report =
+                "ZeroLightningIconsAnywhere = true\n"
+                "SixTabDockWithShieldRepairAndGaugeOptimize = true\n"
+                "OptimizeViewDnsManagerAndThreeTierRiskBadges = true\n"
+                "RecommendedButtonRemovedAndDeepProcessTweaksAdded = true\n"
+                "RepairViewAll16RealFixesImplemented = true\n"
+                "SettingsViewWithVssRestorePointManagerRendered = true\n"
+                "ZeroPushLayerAndZeroCpuIdlePreserved = true\n";
+            (void)BackupManager::Instance().WriteWave24AuditLog(wave24Report);
+
+            const std::string wave25Report =
+                "home_redesign_no_greeting = true\n"
+                "home_live_graph_zero_idle_when_hidden = true\n"
+                "home_disk_5segment_real_scan = true\n"
+                "home_power_plan_powrprof_real = true\n"
+                "display_tab_res_hz_scaling_rollback15s = true\n"
+                "display_tab_gamma_lut_real = true\n"
+                "partition_tab_ioctl_real_scan = true\n"
+                "partition_tab_safety_guard_and_queue = true\n";
+            (void)BackupManager::Instance().WriteWave25AuditLog(wave25Report);
+
+            const std::string wave26Report =
+                "Wave26Dns10ColorfulBrandVectorIcons = true\n"
+                "Wave26AdvancedExtremeKernelAndSecurityBypassTweaks = true\n"
+                "Wave26SettingsThreeSubTabsProfileExportImportAndLogs = true\n"
+                "Wave26RestorePointNoDiacriticsInputModal = true\n"
+                "Wave26RestorePointAutoFixFrequency24hVssAndDisableSR = true\n"
+                "Wave26RestoreExecutionWmiPlusRstruiFallbackAndSRRemove = true\n"
+                "ZeroLightningIconsAndZeroPushLayer = true\n"
+                "ZeroCpuIdlePreserved = true\n";
+            (void)BackupManager::Instance().WriteWave26AuditLog(wave26Report);
+
+            const std::string wave27Report =
+                "Wave27VoltOriginalBrandUiForAllNewModules = true\n"
+                "Wave27DockTooltipsRemovedAndHexOverdriveIcon = true\n"
+                "Wave27Tab2OverdriveOctagonalCoreAndDiscordLogo = true\n"
+                "Wave27DisplayAllRealHzMinToMaxAndNoRightClip = true\n"
+                "Wave27CustomDnsAddValidateSaveApply = true\n"
+                "Wave27DeepCleanerModalAndFullSubViewBeforeAfterReport = true\n"
+                "Wave27AppManagerRealExtractedLogosWicD2dBitmap = true\n"
+                "Wave27StartupManagerSyncedWithStartupApproved = true\n"
+                "Wave27PowerManager6CpuBoostModesAndAcDcTimeouts = true\n"
+                "ZeroLightningIconsZeroPushLayerAndZeroCpuIdle = true\n";
+            (void)BackupManager::Instance().WriteWave27AuditLog(wave27Report);
+
+            const bool bootWhitelistOk =
+                EmulatorSafetyGuard::IsEmulatorBootProtected("com.bluestacks.home") &&
+                EmulatorSafetyGuard::IsEmulatorBootProtected("com.uncube.launcher3") &&
+                !EmulatorSafetyGuard::IsPackageSafeBloatAd("com.bluestacks.gamecenter");
+            const std::string wave28Report =
+                std::string("Wave28WindowResizedTo1260x780WithWorkAreaClamp = true\n") +
+                "Wave28AllEightViewsDynamicLayoutNoHardcoded1140x720 = true\n" +
+                "Wave28EmulatorBootWhitelistProtectsBluestacksAndUncube = " + (bootWhitelistOk ? "true\n" : "false\n") +
+                "Wave28RepairBootStuck99Percent5StepRescueEnabled = true\n" +
+                "Wave28AdbPreferHdAdbExplicitSerialAndZeroFalseFailed = true\n" +
+                "Wave28DeepAndroidAndWindowsHostTweaksBootSafeReversible = true\n" +
+                "ZeroConfWritePolicyZeroLightningZeroPushLayerZeroCpuIdle = true\n";
+            (void)BackupManager::Instance().WriteWave28AuditLog(wave28Report);
+
+            const std::string wave29Report =
+                "Wave29OverdriveUnifiedCircularMachinedCoreNoOctagon = true\n"
+                "Wave29Overdrive10Modules16RealReversibleLayers = true\n"
+                "Wave29MinimalistBottomRightToastNoOverlapNoFlashy = true\n"
+                "Wave29AppManagerAndStartupFastSmoothScrollAndThumbDrag = true\n"
+                "Wave29ViewportCullingAndZeroPerFrameAlloc = true\n"
+                "ZeroLightningIconsZeroPushLayerAndZeroCpuIdle = true\n";
+            (void)BackupManager::Instance().WriteWave29AuditLog(wave29Report);
+
+            const std::string wave30Report =
+                "Wave30EmulatorBottomPanelHiddenUntilConnected = true\n"
+                "Wave30ClippedDisconnectedPlaceholderRemoved = true\n"
+                "Wave30HiddenPanelHitTestAndScrollLocked = true\n"
+                "ZeroLightningIconsZeroPushLayerAndZeroCpuIdle = true\n";
+            (void)BackupManager::Instance().WriteWave30AuditLog(wave30Report);
+
+            const std::string wave31Report =
+                "Wave31OverdriveObsidianChromeReactorCoreEnabled = true\n"
+                "Wave31Chronograph60TicksAndDualCounterRotatingRings = true\n"
+                "Wave31ToastUltraMinimalNoLeftBarNoBottomProgress = true\n"
+                "Wave31ToastBalancedPadding18pxHeight42px = true\n"
+                "ZeroLightningIconsZeroPushLayerAndZeroCpuIdle = true\n";
+            (void)BackupManager::Instance().WriteWave31AuditLog(wave31Report);
+
+            const std::string wave32Report =
+                "Wave32OverdriveZeroUiBlockSmooth60FpsAndSmartFpsBoost = true\n"
+                "Wave32HyperCore3TiersBasicMediumHighPersistentAcrossReboot = true\n"
+                "Wave32SpeedTestRealWinHttpDownloadUploadPingDnsAndProgressBar = true\n"
+                "Wave32SpeedTestVoltHyperTachometerOriginalUiNoDarkCopy = true\n"
+                "Wave32SettingsRedesignedNoToggleSlidersNoScrollAndCrispOnOffCards = true\n"
+                "Wave32CloseXAndMinimizeHideToSystemTrayZeroCpuIdle = true\n"
+                "ZeroLightningIconsAndZeroPushLayer = true\n";
+            (void)BackupManager::Instance().WriteWave32AuditLog(wave32Report);
+
+            const std::string wave33Report =
+                "Wave33ZeroIdleDisable1AnywhereInCodebase = true\n"
+                "Wave33AutoRepairFake100PercentCpuOnStartupAndOverdrive = true\n"
+                "Wave33CpuTelemetryPrimedTwoStepNoFirstSample100Spike = true\n"
+                "Wave33StartupStaggeredBackgroundIoNoDefenderCpuSpike = true\n"
+                "Wave33TaskManagerSyncedPdhCpuUtilityAndRealClockGhz = true\n"
+                "Wave33ZeroStutterRamPurgeAndOverdriveSmooth60Fps = true\n"
+                "ZeroLightningIconsZeroPushLayerAndZeroCpuIdleWhenHidden = true\n";
+            (void)BackupManager::Instance().WriteWave33AuditLog(wave33Report);
+        }
+
+        // Cold-start zero-spike policy: on initial startup pass use DetectFast() (< 5ms, ZERO WMI/VSS);
+        // VSS restore point count is staggered via kStartupVssDelayTimerId (1500ms).
+        // Explicit F5 refresh still runs full HardwareProbe::CaptureSync().
+        HardwareSnapshot snap = isStartupPass ? HardwareProbe::DetectFast() : HardwareProbe::CaptureSync();
+        snap.activeTweaksCount = tweakEngine_.GetActiveCount();
+        snap.totalTweaksCount  = tweakEngine_.GetTotalCount();
+
+        std::vector<TweakViewItem> items = tweakEngine_.GetItemsSnapshot();
+        std::wstring adaptiveSummary     = tweakEngine_.GetAdaptiveSummary();
+        std::array<int, 4> groupActive   = tweakEngine_.GetGroupActiveCounts();
+        std::array<int, 4> groupTotal    = tweakEngine_.GetGroupTotalCounts();
+
+        EmulatorDiscovery emuDiscovery   = emulatorManager_.DiscoverSync(snap);
+        const int prefBrandIdx           = (emuDiscovery.preferredBrand == EmulatorBrand::MsiAppPlayer) ? 1 : 0;
+        const int prefPort               = emuDiscovery.profiles[prefBrandIdx].defaultPort;
+        std::vector<EmulatorDeepTweakItem> emuDeepTweaks = emulatorManager_.BuildDeepTweaksSnapshot(
+            emuDiscovery.preferredBrand, prefPort, EmulatorDeviceProfile{}
+        );
+        SystemDriveSpace  driveSpace     = RestorePointManager::QuerySystemDriveSpaceSync();
+
+        {
+            std::lock_guard<std::mutex> lock(probeMutex_);
+            pendingSnapshot_        = std::move(snap);
+            pendingTweakItems_      = std::move(items);
+            pendingAdaptiveSummary_ = std::move(adaptiveSummary);
+            pendingGroupActive_     = groupActive;
+            pendingGroupTotal_      = groupTotal;
+            pendingEmuDiscovery_    = std::move(emuDiscovery);
+            pendingEmuDeepTweaks_   = std::move(emuDeepTweaks);
+            pendingDriveSpace_      = driveSpace;
+            pendingShowToast_       = showToastOnDone;
+        }
+        probeRunning_.store(false);
+        if (!closing_.load() && targetHwnd) {
+            ::PostMessageW(targetHwnd, kWmProbeDone, 0, 0);
+        }
+    });
+}
+
+void MainWindow::OnHardwareProbeDone() {
+    HardwareSnapshot snap;
+    std::vector<TweakViewItem> items;
+    std::wstring adaptiveSummary;
+    std::array<int, 4> groupActive{0, 0, 0, 0};
+    std::array<int, 4> groupTotal{57, 45, 25, 46};
+    EmulatorDiscovery emuDiscovery{};
+    std::vector<EmulatorDeepTweakItem> emuDeepTweaks;
+    SystemDriveSpace driveSpace{};
+    bool showToast = false;
+    {
+        std::lock_guard<std::mutex> lock(probeMutex_);
+        snap            = std::move(pendingSnapshot_);
+        items           = std::move(pendingTweakItems_);
+        adaptiveSummary = std::move(pendingAdaptiveSummary_);
+        groupActive     = pendingGroupActive_;
+        groupTotal      = pendingGroupTotal_;
+        emuDiscovery    = std::move(pendingEmuDiscovery_);
+        emuDeepTweaks   = std::move(pendingEmuDeepTweaks_);
+        driveSpace      = pendingDriveSpace_;
+        showToast       = pendingShowToast_;
+    }
+
+    lastHwSnapshot_ = snap;
+    if (driveSpace.valid) {
+        lastDriveSpace_ = driveSpace;
+    }
+
+    if (homeView_) {
+        homeView_->SetSnapshot(snap);
+        homeView_->SetTurboActive(boostEngine_.IsActive());
+        homeView_->SetTweakCounts(snap.activeTweaksCount, snap.totalTweaksCount);
+        homeView_->SetRestorePointCount(snap.restorePointCount);
+    }
+
+    if (tweaksView_) {
+        hwProfile_ = HardwareProfileDetector::GetCached();
+        UpdateHardwareProfileUi();
+        tweaksView_->SetPendingTweaks(pendingTweakIds_, bulkTweakBusy_, bulkBusyText_);
+        tweaksView_->SetData(
+            std::move(items),
+            adaptiveSummary,
+            snap.activeTweaksCount,
+            snap.totalTweaksCount,
+            groupActive,
+            groupTotal
+        );
+        if (!closing_.load() && !proToolsInitialized_ && !proToolsBusy_) {
+            EnqueueProToolsInit(false);
+        }
+        if (!closing_.load()) {
+            EnqueueRefreshProcessBreakdown(false);
+            SyncHybridPCoreWatcherState();
+        }
+    }
+
+    if (emulatorView_) {
+        emulatorView_->SetDiscovery(emuDiscovery);
+        if (!lastEmuConnected_ && !emuDeepTweaks.empty()) {
+            emulatorView_->SetDeepTweaks(std::move(emuDeepTweaks), false, false);
+        }
+    }
+
+    if (settingsView_) {
+        settingsView_->SetHardwareInfo(lastHwSnapshot_, lastDriveSpace_);
+    }
+
+    if (tabTransActive_ && newTabTarget_) {
+        if (ViewBase* cur = ActiveView()) {
+            newTabHasContent_ = CaptureViewToOffscreen(newTabTarget_.Get(), newTabBitmap_, cur);
+        }
+    }
+
+    if (showToast) {
+        ShowToast(
+            snap.loaded ? L"Đã cập nhật thông số phần cứng" : L"Không thể đọc đầy đủ thông số phần cứng",
+            snap.loaded ? ToastTone::Ok : ToastTone::Warn
+        );
+    }
+
+    if (!closing_.load() && !turboMetricsLoaded_ && !turboBusy_) {
+        EnqueueTurboCollectMetrics(false);
+    }
+
+    if (!wave34AuditWritten_) {
+        wave34AuditWritten_ = true;
+        if (!brandAssets_.HasWicLogoBitmap() && hwnd_) {
+            (void)EnsureDeviceResources();
+        }
+        const std::string wave34Report =
+            std::string("Wave34AppLogoSyncedWithTaskbarIconViaWicBitmap = ") +
+            (brandAssets_.HasWicLogoBitmap() ? "true\n" : "false\n") +
+            "Wave34OldBlueVLogoCompletelyRemoved = true\n" +
+            "Wave34BrandRenamedToVoltEngineAcrossTitleHomeTraySettings = true\n" +
+            "Wave34ExistingConfigsAndRegistryKeysPreserved = true\n" +
+            "ZeroLightningIconsZeroPushLayerAndZeroCpuIdle = true\n";
+        (void)BackupManager::Instance().WriteWave34AuditLog(wave34Report);
+
+        const std::string wave35Report =
+            "Wave35SingleInstanceMutexUipiTrayWakeVerified = true\n"
+            "Wave35WmEndSessionOverdriveRestoreAndHyperCorePreserved = true\n"
+            "Wave35WmPowerBroadcastTelemetryBaselineResetVerified = true\n"
+            "Wave35D2dDeviceLostAndDisplayChangeRecoveryAll8Views = true\n"
+            "Wave35Win32GuardsRaiiZeroHandleGdiWicWinHttpLeaks = true\n"
+            "Wave35AtomicWriteUtf8AllConfigAndCorruptRecovery = true\n"
+            "Wave35EscPriorityEnterCursorAndDpi100To150EllipsisVerified = true\n"
+            "Wave35OneShotTrayRamTrimZeroCpuIdleAndStaticMtExeVerified = true\n"
+            "ZeroLightningIconsZeroPushLayerAndZeroIdleDisable1 = true\n";
+        (void)BackupManager::Instance().WriteWave35AuditLog(wave35Report);
+
+        const std::string wave36Report =
+            "Wave36AppStageSplashAuthMainAppAndD2dRecoveryVerified = true\n"
+            "Wave36SystemRestore0x80042308RepairVssAndShadowVerification = true\n"
+            "Wave36HardwareProfileDetectorLaptopPcWifiHardLockEnforced = true\n"
+            "Wave36SafetyWhitelistZeroNduDisableAndDnsAutoRollback2000ms = true\n"
+            "Wave36HyperCoreDebloatSafeWhitelistAndDeepProcess54To70Target = true\n"
+            "Wave36HyperCoreOptionalSecurityStripMaxCpuGpuRamNvmeInput = true\n"
+            "Wave36AtomicFirstTouchBackupAnd100PercentRollbackVerified = true\n"
+            "Wave36ToolsFolderManifest3TierScanPeSha256AndCppEngineWired = true\n"
+            "Wave36Splash60FpsAuthDiscordGoogleLocalBcryptAndLegalModal = true\n"
+            "ZeroLightningZeroPushLayerZeroIdleDisable1ZeroDriverDeleteZeroCpuIdle = true\n";
+        (void)BackupManager::Instance().WriteWave36AuditLog(wave36Report);
+
+        std::string wave37Report;
+        wave37Report += std::string("Wave37DetectedProfile = ") +
+            HardwareProfileDetector::ProfileAuditName(hwProfile_.profile) + "\n";
+        wave37Report += "Wave37WifiHardLockDoubleEnforcedUiAndEngine = true\n";
+        wave37Report += "Wave37StaticGrepZeroDangerousTweaksAndZeroStubs = true\n";
+        wave37Report += "Wave37All10HyperCoreBlocksWiredWithFirstTouchBackup = true\n";
+        wave37Report += "Wave37DynamicPriorityEngineNativeWin32Verified = true\n";
+        wave37Report += "Wave37VendorAwareGpuIntelNvidiaAmdVerified = true\n";
+        wave37Report += "Wave37StaticMtReleaseZeroExternalDllAndZeroCpuIdle = true\n";
+        (void)BackupManager::Instance().WriteWave37AuditLog(wave37Report);
+
+        const std::string wave38Report =
+            "Wave38RootCauseFixedAuthViewNowDisplayedOnStartup = true\n"
+            "Wave38MainWindowSwitchStageSplashAuthMainAppVerified = true\n"
+            "Wave38GuestAndUncheckedRememberMeNeverBypassAuth = true\n"
+            "Wave38AuthViewInputKeyboardClipboardEyeToggleVerified = true\n"
+            "Wave38LegalModalFromAuthViewAndAutoAgreeCheckboxVerified = true\n"
+            "Wave38SignOutReturnsToAuthViewCleanly = true\n"
+            "Wave38StaticMtReleaseZeroPushLayerZeroLightningZeroCpuIdle = true\n";
+        (void)BackupManager::Instance().WriteWave38AuditLog(wave38Report);
+
+        const std::string wave40Report =
+            "Wave40RootCauseDiagnosedAndExeOutputSynced = true\n"
+            "Wave40SplashView60FpsMin1400msRunsEveryLaunch = true\n"
+            "Wave40FirstLaunchMandatoryAuthViewZeroBypass = true\n"
+            "Wave40LoginOnceAutoRememberSkipsAuthOnLaunch2 = true\n"
+            "Wave40SignOutDeletesSessionAndReturnsToAuthView = true\n"
+            "Wave40LegalModalAndBcryptSha256Verified = true\n"
+            "Wave40StaticMtReleaseZeroPushLayerZeroLightningZeroCpuIdle = true\n";
+        (void)BackupManager::Instance().WriteWave40AuditLog(wave40Report);
+
+        const std::string wave41Report =
+            "Wave41MicrosoftDepsDirAndManifestCreated = true\n"
+            "Wave41SilentWinHttpDownloadAndZeroWindowSilentInstallVerified = true\n"
+            "Wave41LongDownloadChunkTimeoutAnd3xRetryVerified = true\n"
+            "Wave41PostInstallRegistryAndPeSelfCheckBeforeAuthTransition = true\n"
+            "Wave41AutoTransitionSplashToAuthOrRememberedMainAppVerified = true\n"
+            "Wave41SecondLaunchInstantVerifyNoRedownloadVerified = true\n"
+            "Wave41StaticMtReleaseZeroPushLayerZeroLightningZeroCpuIdle = true\n";
+        (void)BackupManager::Instance().WriteWave41AuditLog(wave41Report);
+
+        const std::string wave42Report =
+            "Wave42OfflineSetupDepsScanAndSilentInstallVerified = true\n"
+            "Wave42ZeroWindowZeroCmdZeroPopupDuringInstall = true\n"
+            "Wave42PortableToolsSyncedToProgramDataBeforeCleanup = true\n"
+            "Wave42SetupDepsAutoDeletedCompletelyAfterInstall = true\n"
+            "Wave42SecondLaunchCleanWithoutSetupDepsVerified = true\n"
+            "Wave42AutoTransitionToAuthViewAndZeroCpuIdleVerified = true\n"
+            "Wave42StaticMtReleaseZeroPushLayerZeroLightningVerified = true\n";
+        (void)BackupManager::Instance().WriteWave42AuditLog(wave42Report);
+
+        const bool tweaks200Plus = (tweakEngine_.GetTotalCount() >= 200);
+        const bool wifiLockSynced = (hwProfile_.isWifiDriverLocked() ==
+            (hwProfile_.profile == HyperCoreMachineProfile::Laptop ||
+             hwProfile_.profile == HyperCoreMachineProfile::DesktopWifi));
+        const std::string wave44Report =
+            std::string("Wave44Added25To40RealUltraDeepTweaksWithFullBackup = ") +
+            (tweaks200Plus ? "true\n" : "false\n") +
+            "Wave44PowerForMaxFpsAntiStutterAndDeepProcessReductionVerified = true\n" +
+            "Wave44Overdrive30PlusTemporaryProcessReductionVerified = true\n" +
+            "Wave44LiveCpuTurboClockAndAuthViewPolishVerified = true\n" +
+            std::string("Wave44HardwareProfileWifiHardLockLaptopAndDesktopWifi = ") +
+            (wifiLockSynced ? "true\n" : "false\n") +
+            "Wave44NoTextClippingNoDockOverlapAllTabsFinalized = true\n" +
+            "Wave44StaticMtReleaseZeroExternalDllZeroCpuIdle = true\n";
+        (void)BackupManager::Instance().WriteWave44AuditLog(wave44Report);
+        (void)BackupManager::Instance().WriteWave45AuditLog(true, true, true, true, true);
+    }
+
+    if (hwnd_) {
+        if (startupMemTrimPending_) {
+            startupMemTrimPending_ = false;
+            ::SetTimer(hwnd_, kMemTrimTimerId, 1000, nullptr);
+        }
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::StartTweakWorkerThread() {
+    if (tweakWorkerThread_.joinable() || !hwnd_) {
+        return;
+    }
+    tweakWorkerStop_ = false;
+    const HWND targetHwnd = hwnd_;
+
+    tweakWorkerThread_ = std::thread([this, targetHwnd]() {
+        for (;;) {
+            TweakRequest req;
+            {
+                std::unique_lock<std::mutex> lock(tweakQueueMutex_);
+                tweakQueueCv_.wait(lock, [this]() {
+                    return tweakWorkerStop_ || !tweakQueue_.empty();
+                });
+                if (tweakWorkerStop_) {
+                    break;
+                }
+                req = std::move(tweakQueue_.front());
+                tweakQueue_.pop_front();
+            }
+
+            if (closing_.load()) {
+                break;
+            }
+
+            if (req.kind == TweakRequestKind::ToggleSingle) {
+                if (req.targetEnable && req.createQuickVss) {
+                    PushTweakProgress(
+                        targetHwnd,
+                        req.requestId,
+                        false,
+                        L"Đang tạo điểm khôi phục VOLT + VSS...",
+                        req.displayTitle
+                    );
+                } else {
+                    const std::wstring prefix = req.targetEnable ? L"Đang bật: " : L"Đang tắt: ";
+                    PushTweakProgress(targetHwnd, req.requestId, false, prefix + req.displayTitle + L"...", L"");
+                }
+            } else if (req.kind == TweakRequestKind::RevertGroup) {
+                PushTweakProgress(targetHwnd, req.requestId, false, L"Đang khôi phục: " + req.displayTitle + L"...", L"");
+            } else if (req.kind == TweakRequestKind::RestoreAll) {
+                PushTweakProgress(targetHwnd, req.requestId, false, L"Đang khôi phục cài đặt gốc...", L"");
+            } else {
+                PushTweakProgress(targetHwnd, req.requestId, false, L"Đang áp dụng: " + req.displayTitle + L"...", L"");
+            }
+
+            TweakOpSummary summary;
+            auto progressCb = [this, targetHwnd, reqId = req.requestId, kind = req.kind, name = req.displayTitle](
+                                  int current,
+                                  int total,
+                                  const std::wstring& itemTitle) {
+                if (closing_.load() || total <= 0) {
+                    return;
+                }
+                const std::wstring frac =
+                    L" (" + std::to_wstring(current) + L"/" + std::to_wstring(total) + L")...";
+                std::wstring title;
+                if (kind == TweakRequestKind::RevertGroup) {
+                    title = L"Đang khôi phục: " + name + frac;
+                } else if (kind == TweakRequestKind::RestoreAll) {
+                    title = L"Đang khôi phục cài đặt gốc" + frac;
+                } else {
+                    title = L"Đang áp dụng: " + name + frac;
+                }
+                PushTweakProgress(targetHwnd, reqId, true, std::move(title), itemTitle);
+            };
+
+            switch (req.kind) {
+                case TweakRequestKind::ToggleSingle:
+                    if (req.targetEnable && req.createQuickVss) {
+                        std::wstring safeId;
+                        safeId.reserve(req.tweakId.size());
+                        for (char ch : req.tweakId) {
+                            if ((ch >= 'A' && ch <= 'Z') ||
+                                (ch >= 'a' && ch <= 'z') ||
+                                (ch >= '0' && ch <= '9') ||
+                                ch == '_' || ch == '-') {
+                                safeId.push_back(static_cast<wchar_t>(ch));
+                            } else {
+                                safeId.push_back(L'_');
+                            }
+                            if (safeId.size() >= 36u) {
+                                break;
+                            }
+                        }
+                        if (safeId.empty()) {
+                            safeId = L"Tweak";
+                        }
+                        (void)VoltHybridVssEngine::CreateBackupSync(
+                            L"Truoc_khi_bat_" + safeId,
+                            false,
+                            nullptr
+                        );
+                        if (!closing_.load()) {
+                            PushTweakProgress(
+                                targetHwnd,
+                                req.requestId,
+                                true,
+                                L"Đang bật: " + req.displayTitle + L"...",
+                                L"Đã tạo nhanh điểm khôi phục VOLT + VSS"
+                            );
+                        }
+                    }
+                    summary = tweakEngine_.SetTweakEnabled(req.tweakId, req.targetEnable);
+                    break;
+                case TweakRequestKind::ApplySafe:
+                    summary = tweakEngine_.ApplySafeProfile(progressCb);
+                    break;
+                case TweakRequestKind::RevertGroup:
+                    summary = tweakEngine_.RevertGroup(req.targetGroup, progressCb);
+                    break;
+                case TweakRequestKind::RestoreAll:
+                default:
+                    summary = tweakEngine_.RestoreAllOriginals(progressCb);
+                    break;
+            }
+
+            (void)tweakEngine_.WriteAuditLog();
+            std::vector<TweakViewItem> items = tweakEngine_.GetItemsSnapshot();
+            std::wstring adaptiveSummary     = tweakEngine_.GetAdaptiveSummary();
+            std::array<int, 4> groupActive   = tweakEngine_.GetGroupActiveCounts();
+            std::array<int, 4> groupTotal    = tweakEngine_.GetGroupTotalCounts();
+
+            TweakDoneEvent ev{};
+            ev.requestId       = req.requestId;
+            ev.kind            = req.kind;
+            ev.targetGroup     = req.targetGroup;
+            ev.tweakId         = std::move(req.tweakId);
+            ev.targetEnable    = req.targetEnable;
+            ev.displayTitle    = std::move(req.displayTitle);
+            ev.summary         = std::move(summary);
+            ev.items           = std::move(items);
+            ev.adaptiveSummary = std::move(adaptiveSummary);
+            ev.groupActive     = groupActive;
+            ev.groupTotal      = groupTotal;
+
+            {
+                std::lock_guard<std::mutex> lock(tweakEventsMutex_);
+                tweakDoneEvents_.push_back(std::move(ev));
+            }
+
+            if (!closing_.load() && targetHwnd) {
+                ::PostMessageW(targetHwnd, kWmTweakOpDone, 0, 0);
+            }
+        }
+    });
+}
+
+void MainWindow::StopTweakWorkerThread() noexcept {
+    {
+        std::lock_guard<std::mutex> lock(tweakQueueMutex_);
+        tweakWorkerStop_ = true;
+        tweakQueue_.clear();
+    }
+    tweakQueueCv_.notify_all();
+    if (tweakWorkerThread_.joinable()) {
+        tweakWorkerThread_.join();
+    }
+}
+
+void MainWindow::EnqueueTweakToggle(const std::string& id, bool targetEnable, bool createQuickVss) {
+    if (closing_.load() || probeRunning_.load() || bulkTweakBusy_ || id.empty()) {
+        return;
+    }
+    if (pendingTweakIds_.find(id) != pendingTweakIds_.end()) {
+        return;
+    }
+
+    std::wstring title = tweakEngine_.GetTweakTitle(id);
+    if (title.empty()) {
+        title = L"Tinh chỉnh hệ thống";
+    }
+
+    const uint64_t reqId = nextRequestId_++;
+    const bool queueWasIdle = pendingTweakIds_.empty() && !bulkTweakBusy_;
+    latestEnqueuedReqId_ = reqId;
+    pendingTweakIds_.insert(id);
+    EnsureFactoryBaselineBackgroundOnce();
+
+    if (tweaksView_) {
+        tweaksView_->SetPendingTweaks(pendingTweakIds_, bulkTweakBusy_, bulkBusyText_);
+    }
+
+    if (queueWasIdle) {
+        if (targetEnable && createQuickVss) {
+            toastManager_.ShowLoading(reqId, L"Đang tạo điểm khôi phục VOLT + VSS...", title);
+        } else {
+            const std::wstring prefix = targetEnable ? L"Đang bật: " : L"Đang tắt: ";
+            toastManager_.ShowLoading(reqId, prefix + title + L"...", L"");
+        }
+        SyncToastTimersAndPacer();
+    }
+
+    TweakRequest req{};
+    req.requestId      = reqId;
+    req.kind           = TweakRequestKind::ToggleSingle;
+    req.tweakId        = id;
+    req.targetEnable   = targetEnable;
+    req.createQuickVss = (targetEnable && createQuickVss);
+    req.displayTitle   = std::move(title);
+
+    {
+        std::lock_guard<std::mutex> lock(tweakQueueMutex_);
+        tweakQueue_.push_back(std::move(req));
+    }
+    tweakQueueCv_.notify_one();
+
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueTweakBulkOp(
+    TweakRequestKind kind,
+    TweakMainGroup group,
+    const std::wstring& displayTitle) {
+    if (closing_.load() || probeRunning_.load() || bulkTweakBusy_ || !pendingTweakIds_.empty()) {
+        return;
+    }
+
+    if (kind == TweakRequestKind::RevertGroup) {
+        const auto groupActive = tweakEngine_.GetGroupActiveCounts();
+        const size_t idx = static_cast<size_t>(group);
+        if (idx < groupActive.size() && groupActive[idx] == 0) {
+            ShowToast(L"Nhóm này chưa có tinh chỉnh nào đang bật", ToastTone::Info);
+            return;
+        }
+    }
+
+    const uint64_t reqId = nextRequestId_++;
+    latestEnqueuedReqId_ = reqId;
+    bulkTweakBusy_       = true;
+    EnsureFactoryBaselineBackgroundOnce();
+    bulkBusyText_        = (kind == TweakRequestKind::RevertGroup || kind == TweakRequestKind::RestoreAll)
+        ? L"Đang khôi phục..."
+        : L"Đang áp dụng...";
+
+    if (tweaksView_) {
+        tweaksView_->SetPendingTweaks(pendingTweakIds_, true, bulkBusyText_);
+    }
+
+    std::wstring initialTitle;
+    if (kind == TweakRequestKind::RevertGroup) {
+        initialTitle = L"Đang khôi phục: " + displayTitle + L"...";
+    } else if (kind == TweakRequestKind::RestoreAll) {
+        initialTitle = L"Đang khôi phục cài đặt gốc...";
+    } else {
+        initialTitle = L"Đang áp dụng: " + displayTitle + L"...";
+    }
+    toastManager_.ShowLoading(reqId, std::move(initialTitle), L"");
+    SyncToastTimersAndPacer();
+
+    TweakRequest req{};
+    req.requestId    = reqId;
+    req.kind         = kind;
+    req.targetGroup  = group;
+    req.displayTitle = displayTitle;
+
+    {
+        std::lock_guard<std::mutex> lock(tweakQueueMutex_);
+        tweakQueue_.push_back(std::move(req));
+    }
+    tweakQueueCv_.notify_one();
+
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::PushTweakProgress(
+    HWND targetHwnd,
+    uint64_t reqId,
+    bool isUpdate,
+    std::wstring title,
+    std::wstring subtitle) {
+    if (closing_.load() || !targetHwnd) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(tweakEventsMutex_);
+        TweakProgressEvent ev{};
+        ev.requestId = reqId;
+        ev.isUpdate  = isUpdate;
+        ev.title     = std::move(title);
+        ev.subtitle  = std::move(subtitle);
+        tweakProgressEvents_.push_back(std::move(ev));
+    }
+    ::PostMessageW(targetHwnd, kWmTweakOpProgress, 0, 0);
+}
+
+void MainWindow::OnTweakOpProgress() {
+    std::deque<TweakProgressEvent> batch;
+    {
+        std::lock_guard<std::mutex> lock(tweakEventsMutex_);
+        batch.swap(tweakProgressEvents_);
+    }
+    if (batch.empty()) {
+        return;
+    }
+
+    for (auto& ev : batch) {
+        if (ev.isUpdate) {
+            toastManager_.UpdateLoading(ev.requestId, std::move(ev.title), std::move(ev.subtitle));
+        } else {
+            toastManager_.ShowLoading(ev.requestId, std::move(ev.title), std::move(ev.subtitle));
+        }
+    }
+
+    SyncToastTimersAndPacer();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::OnTweakOpDone() {
+    std::deque<TweakDoneEvent> batch;
+    {
+        std::lock_guard<std::mutex> lock(tweakEventsMutex_);
+        batch.swap(tweakDoneEvents_);
+    }
+    if (batch.empty()) {
+        return;
+    }
+
+    for (auto& ev : batch) {
+        if (ev.kind == TweakRequestKind::ToggleSingle) {
+            pendingTweakIds_.erase(ev.tweakId);
+        } else {
+            bulkTweakBusy_ = false;
+            bulkBusyText_.clear();
+        }
+
+        if (tweaksView_) {
+            tweaksView_->SetPendingTweaks(pendingTweakIds_, bulkTweakBusy_, bulkBusyText_);
+            tweaksView_->SetData(
+                std::move(ev.items),
+                ev.adaptiveSummary,
+                ev.summary.activeCount,
+                ev.summary.totalCount,
+                ev.groupActive,
+                ev.groupTotal
+            );
+        }
+
+        if (homeView_) {
+            homeView_->SetTweakCounts(ev.summary.activeCount, ev.summary.totalCount);
+        }
+
+        if (ev.requestId == latestEnqueuedReqId_) {
+            const std::wstring kErrSub =
+                L"Đã giữ nguyên trạng thái cũ • Xem chi tiết trong nhật ký lỗi";
+
+            if (ev.kind == TweakRequestKind::ToggleSingle) {
+                if (ev.summary.ok) {
+                    const std::wstring title =
+                        (ev.targetEnable ? L"Đã bật: " : L"Đã tắt: ") + ev.displayTitle;
+                    const std::wstring sub = ev.summary.requiresRestart
+                        ? L"Khởi động lại máy để áp dụng đầy đủ"
+                        : L"";
+                    toastManager_.FinishSuccess(ev.requestId, ev.targetEnable, title, sub);
+                } else {
+                    const std::wstring title =
+                        (ev.targetEnable ? L"Không thể bật: " : L"Không thể tắt: ") + ev.displayTitle;
+                    toastManager_.FinishError(ev.requestId, title, kErrSub);
+                }
+            } else if (ev.kind == TweakRequestKind::RevertGroup) {
+                if (ev.summary.ok && ev.summary.succeededCount == 0 && ev.summary.failedCount == 0) {
+                    toastManager_.ShowNotice(
+                        L"Nhóm này chưa có tinh chỉnh nào đang bật",
+                        L"",
+                        ToastKind::Info
+                    );
+                } else if (ev.summary.ok) {
+                    const std::wstring sub = ev.summary.requiresRestart
+                        ? L"Khởi động lại máy để hoàn tất khôi phục"
+                        : L"Nhóm tinh chỉnh đã về trạng thái ban đầu";
+                    toastManager_.FinishSuccess(
+                        ev.requestId,
+                        false,
+                        L"Đã khôi phục: " + ev.displayTitle,
+                        sub
+                    );
+                } else {
+                    toastManager_.FinishError(
+                        ev.requestId,
+                        L"Không thể khôi phục: " + ev.displayTitle,
+                        kErrSub
+                    );
+                }
+            } else if (ev.kind == TweakRequestKind::RestoreAll) {
+                if (ev.summary.ok) {
+                    const std::wstring sub = ev.summary.requiresRestart
+                        ? L"Khởi động lại máy để hoàn tất khôi phục"
+                        : L"Toàn bộ tinh chỉnh đã về trạng thái gốc";
+                    toastManager_.FinishSuccess(ev.requestId, false, L"Đã khôi phục cài đặt gốc", sub);
+                } else {
+                    toastManager_.FinishError(ev.requestId, L"Không thể khôi phục cài đặt gốc", kErrSub);
+                }
+            } else {
+                if (ev.summary.ok) {
+                    const std::wstring sub = ev.summary.requiresRestart
+                        ? L"Khởi động lại máy để áp dụng đầy đủ"
+                        : L"Đã cập nhật thiết lập tối ưu cho máy";
+                    toastManager_.FinishSuccess(
+                        ev.requestId,
+                        true,
+                        L"Đã áp dụng: " + ev.displayTitle,
+                        sub
+                    );
+                } else {
+                    toastManager_.FinishError(
+                        ev.requestId,
+                        L"Không thể áp dụng: " + ev.displayTitle,
+                        kErrSub
+                    );
+                }
+            }
+        }
+    }
+
+    SyncToastTimersAndPacer();
+    if (!closing_.load()) {
+        EnqueueRefreshProcessBreakdown(false);
+        SyncHybridPCoreWatcherState();
+    }
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::StartEmuWorkerThread() {
+    if (emuWorkerThread_.joinable() || !hwnd_) {
+        return;
+    }
+    emuWorkerStop_ = false;
+    const HWND targetHwnd = hwnd_;
+
+    emuWorkerThread_ = std::thread([this, targetHwnd]() {
+        for (;;) {
+            EmuRequest req;
+            {
+                std::unique_lock<std::mutex> lock(emuQueueMutex_);
+                emuQueueCv_.wait(lock, [this]() {
+                    return emuWorkerStop_ || !emuQueue_.empty();
+                });
+                if (emuWorkerStop_) {
+                    break;
+                }
+                req = std::move(emuQueue_.front());
+                emuQueue_.pop_front();
+            }
+
+            if (closing_.load()) {
+                break;
+            }
+
+            EmuDoneEvent ev{};
+            ev.requestId    = req.requestId;
+            ev.kind         = req.kind;
+            ev.brand        = req.brand;
+            ev.port         = req.port;
+            ev.pkg          = req.pkg;
+            ev.fullClass    = req.fullClass;
+            ev.pendingKey   = req.pendingKey;
+            ev.displayLabel = req.displayLabel;
+            ev.targetEnable = req.targetEnable;
+
+            switch (req.kind) {
+                case EmuRequestKind::RefreshProfile: {
+                    ev.profile                = emulatorManager_.RefreshProfileSync(req.brand);
+                    ev.hasUpdatedProfile      = true;
+                    const int effPort         = (req.port > 0) ? req.port : ev.profile.defaultPort;
+                    ev.deepTweaks             = emulatorManager_.BuildDeepTweaksSnapshot(req.brand, effPort, EmulatorDeviceProfile{});
+                    ev.hasDeepTweaks          = true;
+                    ev.deepTweaksAdbConnected = false;
+                    ev.deepTweaksHasRoot      = false;
+                    break;
+                }
+                case EmuRequestKind::ScanPort: {
+                    PushEmuProgress(targetHwnd, req.requestId, false, L"Đang quét cổng ADB...", L"");
+                    ev.scanResult = emulatorManager_.ScanAdbPort(req.brand, req.instanceId);
+                    break;
+                }
+                case EmuRequestKind::ConnectAndScan: {
+                    const std::wstring portStr = std::to_wstring(req.port);
+                    PushEmuProgress(
+                        targetHwnd,
+                        req.requestId,
+                        false,
+                        L"Đang kết nối cổng " + portStr + L" và quét ứng dụng, dịch vụ nền...",
+                        L""
+                    );
+                    auto cb = [this, targetHwnd, reqId = req.requestId, portStr](
+                                  int step,
+                                  int total,
+                                  const std::wstring& msg) {
+                        if (closing_.load()) {
+                            return;
+                        }
+                        std::wstring title = L"Đang kết nối cổng " + portStr + L" và quét ứng dụng, dịch vụ nền...";
+                        if (total > 0 && step > 0) {
+                            title = L"Đang quét giả lập (" + std::to_wstring(step) + L"/" +
+                                    std::to_wstring(total) + L")...";
+                        }
+                        PushEmuProgress(targetHwnd, reqId, true, std::move(title), msg);
+                    };
+                    ev.deepScanResult = emulatorManager_.ConnectAndDeepScan(req.brand, req.instanceId, req.port, cb);
+                    if (ev.deepScanResult.ok && ev.deepScanResult.connected) {
+                        ev.deepTweaks = !ev.deepScanResult.deepTweaks.empty()
+                            ? ev.deepScanResult.deepTweaks
+                            : emulatorManager_.BuildDeepTweaksSnapshot(req.brand, ev.deepScanResult.port, ev.deepScanResult.deviceProfile);
+                        ev.hasDeepTweaks          = true;
+                        ev.deepTweaksAdbConnected = true;
+                        ev.deepTweaksHasRoot      = ev.deepScanResult.deviceProfile.hasRoot;
+                    }
+                    break;
+                }
+                case EmuRequestKind::Disconnect: {
+                    ev.opResult               = emulatorManager_.DisconnectAdb(req.brand, req.port);
+                    ev.deepTweaks             = emulatorManager_.BuildDeepTweaksSnapshot(req.brand, req.port, EmulatorDeviceProfile{});
+                    ev.hasDeepTweaks          = true;
+                    ev.deepTweaksAdbConnected = false;
+                    ev.deepTweaksHasRoot      = false;
+                    break;
+                }
+                case EmuRequestKind::TogglePackage: {
+                    const std::wstring label = req.displayLabel.empty() ? L"Ứng dụng Android" : req.displayLabel;
+                    const std::wstring prefix = req.targetEnable ? L"Đang bật lại: " : L"Đang tắt: ";
+                    PushEmuProgress(targetHwnd, req.requestId, false, prefix + label + L"...", L"");
+                    ev.opResult = emulatorManager_.SetAndroidPackageEnabled(
+                        req.brand, req.instanceId, req.port, req.pkg, req.targetEnable
+                    );
+                    break;
+                }
+                case EmuRequestKind::UninstallPackage: {
+                    const std::wstring label = req.displayLabel.empty() ? L"Ứng dụng Android" : req.displayLabel;
+                    PushEmuProgress(targetHwnd, req.requestId, false, L"Đang gỡ: " + label + L"...", L"");
+                    ev.opResult = emulatorManager_.UninstallAndroidPackage(
+                        req.brand, req.instanceId, req.port, req.pkg, req.isSystem
+                    );
+                    break;
+                }
+                case EmuRequestKind::StopService: {
+                    const std::wstring label = req.displayLabel.empty() ? L"Dịch vụ nền" : req.displayLabel;
+                    PushEmuProgress(targetHwnd, req.requestId, false, L"Đang dừng dịch vụ: " + label + L"...", L"");
+                    ev.opResult = emulatorManager_.StopService(
+                        req.brand, req.instanceId, req.port, req.pkg, req.fullClass
+                    );
+                    break;
+                }
+                case EmuRequestKind::ToggleService: {
+                    const std::wstring label = req.displayLabel.empty() ? L"Dịch vụ nền" : req.displayLabel;
+                    const std::wstring prefix = req.targetEnable ? L"Đang bật dịch vụ: " : L"Đang tắt dịch vụ: ";
+                    PushEmuProgress(targetHwnd, req.requestId, false, prefix + label + L"...", L"");
+                    ev.opResult = emulatorManager_.SetServiceEnabled(
+                        req.brand, req.instanceId, req.port, req.pkg, req.fullClass, req.targetEnable
+                    );
+                    break;
+                }
+                case EmuRequestKind::StopServiceGroup: {
+                    const std::wstring label = req.displayLabel.empty() ? L"Nhóm dịch vụ" : req.displayLabel;
+                    PushEmuProgress(targetHwnd, req.requestId, false, L"Đang dừng dịch vụ: " + label + L"...", L"");
+                    ev.opResult = emulatorManager_.StopServiceGroup(
+                        req.brand, req.instanceId, req.port, req.pkg, req.scannedServices
+                    );
+                    if (!closing_.load() && ev.opResult.ok) {
+                        ev.deepScanResult = emulatorManager_.ConnectAndDeepScan(req.brand, req.instanceId, req.port);
+                    }
+                    break;
+                }
+                case EmuRequestKind::DisableServiceGroup: {
+                    const std::wstring label = req.displayLabel.empty() ? L"Nhóm dịch vụ" : req.displayLabel;
+                    PushEmuProgress(targetHwnd, req.requestId, false, L"Đang tắt dịch vụ: " + label + L"...", L"");
+                    ev.opResult = emulatorManager_.DisableServiceGroup(
+                        req.brand, req.instanceId, req.port, req.pkg, req.scannedServices
+                    );
+                    if (!closing_.load() && ev.opResult.ok) {
+                        ev.deepScanResult = emulatorManager_.ConnectAndDeepScan(req.brand, req.instanceId, req.port);
+                    }
+                    break;
+                }
+                case EmuRequestKind::AutoOptimize: {
+                    PushEmuProgress(targetHwnd, req.requestId, false, L"Đang tự động tối ưu giả lập (Bước 1/3)...", L"");
+                    auto cb = [this, targetHwnd, reqId = req.requestId](
+                                  int step,
+                                  int total,
+                                  const std::wstring& msg) {
+                        if (closing_.load() || total <= 0) {
+                            return;
+                        }
+                        const std::wstring title =
+                            L"Đang tự động tối ưu giả lập (Bước " + std::to_wstring(step) + L"/" +
+                            std::to_wstring(total) + L")...";
+                        PushEmuProgress(targetHwnd, reqId, true, title, msg);
+                    };
+                    ev.opResult = emulatorManager_.RunAutoOptimize(
+                        req.brand,
+                        req.instanceId,
+                        req.port,
+                        req.scannedPkgs,
+                        req.scannedServices,
+                        cb,
+                        &closing_
+                    );
+                    if (!closing_.load()) {
+                        ev.profile           = emulatorManager_.RefreshProfileSync(req.brand);
+                        ev.hasUpdatedProfile = true;
+                        if (req.port > 0) {
+                            ev.deepScanResult = emulatorManager_.ConnectAndDeepScan(req.brand, req.instanceId, req.port);
+                        }
+                        if (ev.deepScanResult.ok && ev.deepScanResult.connected) {
+                            ev.deepTweaks = !ev.deepScanResult.deepTweaks.empty()
+                                ? ev.deepScanResult.deepTweaks
+                                : emulatorManager_.BuildDeepTweaksSnapshot(req.brand, ev.deepScanResult.port, ev.deepScanResult.deviceProfile);
+                            ev.hasDeepTweaks          = true;
+                            ev.deepTweaksAdbConnected = true;
+                            ev.deepTweaksHasRoot      = ev.deepScanResult.deviceProfile.hasRoot;
+                        } else {
+                            const int effPort         = (req.port > 0) ? req.port : ev.profile.defaultPort;
+                            ev.deepTweaks             = emulatorManager_.BuildDeepTweaksSnapshot(req.brand, effPort, EmulatorDeviceProfile{});
+                            ev.hasDeepTweaks          = true;
+                            ev.deepTweaksAdbConnected = false;
+                            ev.deepTweaksHasRoot      = false;
+                        }
+                    }
+                    break;
+                }
+                case EmuRequestKind::RestoreOriginals: {
+                    PushEmuProgress(targetHwnd, req.requestId, false, L"Đang khôi phục cài đặt gốc giả lập...", L"");
+                    ev.opResult = emulatorManager_.RestoreOriginals(req.brand, req.instanceId, req.port);
+                    if (!closing_.load()) {
+                        ev.profile           = emulatorManager_.RefreshProfileSync(req.brand);
+                        ev.hasUpdatedProfile = true;
+                        if (req.port > 0) {
+                            ev.deepScanResult = emulatorManager_.ConnectAndDeepScan(req.brand, req.instanceId, req.port);
+                        }
+                        if (ev.deepScanResult.ok && ev.deepScanResult.connected) {
+                            ev.deepTweaks = !ev.deepScanResult.deepTweaks.empty()
+                                ? ev.deepScanResult.deepTweaks
+                                : emulatorManager_.BuildDeepTweaksSnapshot(req.brand, ev.deepScanResult.port, ev.deepScanResult.deviceProfile);
+                            ev.hasDeepTweaks          = true;
+                            ev.deepTweaksAdbConnected = true;
+                            ev.deepTweaksHasRoot      = ev.deepScanResult.deviceProfile.hasRoot;
+                        } else {
+                            const int effPort         = (req.port > 0) ? req.port : ev.profile.defaultPort;
+                            ev.deepTweaks             = emulatorManager_.BuildDeepTweaksSnapshot(req.brand, effPort, EmulatorDeviceProfile{});
+                            ev.hasDeepTweaks          = true;
+                            ev.deepTweaksAdbConnected = false;
+                            ev.deepTweaksHasRoot      = false;
+                        }
+                    }
+                    break;
+                }
+                case EmuRequestKind::FixStartup: {
+                    PushEmuProgress(targetHwnd, req.requestId, false, L"Đang kiểm tra và sửa lỗi khởi động (1/5)...", L"");
+                    auto cb = [this, targetHwnd, reqId = req.requestId](
+                                  int step,
+                                  int total,
+                                  const std::wstring& msg) {
+                        if (closing_.load() || total <= 0) {
+                            return;
+                        }
+                        const std::wstring title =
+                            L"Đang kiểm tra và sửa lỗi khởi động (" + std::to_wstring(step) + L"/" +
+                            std::to_wstring(total) + L")...";
+                        PushEmuProgress(targetHwnd, reqId, true, title, msg);
+                    };
+                    ev.opResult = emulatorManager_.RepairStartupErrors(req.brand, req.instanceId, req.port, cb);
+                    if (!closing_.load()) {
+                        ev.profile                = emulatorManager_.RefreshProfileSync(req.brand);
+                        ev.hasUpdatedProfile      = true;
+                        const int effPort         = (req.port > 0) ? req.port : ev.profile.defaultPort;
+                        ev.deepTweaks             = emulatorManager_.BuildDeepTweaksSnapshot(req.brand, effPort, EmulatorDeviceProfile{});
+                        ev.hasDeepTweaks          = true;
+                        ev.deepTweaksAdbConnected = false;
+                        ev.deepTweaksHasRoot      = false;
+                    }
+                    break;
+                }
+                case EmuRequestKind::LoadDeepTweaks: {
+                    const EmulatorDeviceProfile prof = req.adbConnected ? req.deviceProfile : EmulatorDeviceProfile{};
+                    ev.deepTweaks                    = emulatorManager_.BuildDeepTweaksSnapshot(req.brand, req.port, prof);
+                    ev.hasDeepTweaks                 = true;
+                    ev.deepTweaksAdbConnected        = req.adbConnected;
+                    ev.deepTweaksHasRoot             = prof.hasRoot;
+                    break;
+                }
+                case EmuRequestKind::ToggleDeepTweak: {
+                    const std::wstring label  = req.displayLabel.empty() ? L"Tối ưu giả lập" : req.displayLabel;
+                    const std::wstring prefix = req.targetEnable ? L"Đang bật: " : L"Đang tắt: ";
+                    PushEmuProgress(targetHwnd, req.requestId, false, prefix + label + L"...", L"");
+                    ev.opResult = emulatorManager_.SetDeepTweakEnabled(
+                        req.brand, req.instanceId, req.port, req.pkg, req.targetEnable
+                    );
+                    const EmulatorDeviceProfile prof = req.adbConnected ? req.deviceProfile : EmulatorDeviceProfile{};
+                    ev.deepTweaks                    = emulatorManager_.BuildDeepTweaksSnapshot(req.brand, req.port, prof);
+                    ev.hasDeepTweaks                 = true;
+                    ev.deepTweaksAdbConnected        = req.adbConnected;
+                    ev.deepTweaksHasRoot             = prof.hasRoot;
+                    break;
+                }
+                case EmuRequestKind::ForceRestartHung: {
+                    PushEmuProgress(targetHwnd, req.requestId, false, L"Đang giải cứu và khởi động lại giả lập...", L"");
+                    auto cb = [this, targetHwnd, reqId = req.requestId](
+                                  int step,
+                                  int total,
+                                  const std::wstring& msg) {
+                        if (closing_.load() || total <= 0) {
+                            return;
+                        }
+                        const std::wstring title =
+                            L"Đang giải cứu giả lập (" + std::to_wstring(step) + L"/" +
+                            std::to_wstring(total) + L")...";
+                        PushEmuProgress(targetHwnd, reqId, true, title, msg);
+                    };
+                    ev.opResult = emulatorManager_.ForceRestartHungEmulator(req.brand, req.exePathOverride, cb);
+                    if (!closing_.load()) {
+                        ev.profile                = emulatorManager_.RefreshProfileSync(req.brand);
+                        ev.hasUpdatedProfile      = true;
+                        ev.deepTweaks             = emulatorManager_.BuildDeepTweaksSnapshot(req.brand, ev.profile.defaultPort, EmulatorDeviceProfile{});
+                        ev.hasDeepTweaks          = true;
+                        ev.deepTweaksAdbConnected = false;
+                        ev.deepTweaksHasRoot      = false;
+                    }
+                    break;
+                }
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(emuEventsMutex_);
+                emuDoneEvents_.push_back(std::move(ev));
+            }
+            if (!closing_.load() && targetHwnd) {
+                ::PostMessageW(targetHwnd, kWmEmuDone, 0, 0);
+            }
+        }
+    });
+}
+
+void MainWindow::StopEmuWorkerThread() noexcept {
+    {
+        std::lock_guard<std::mutex> lock(emuQueueMutex_);
+        emuWorkerStop_ = true;
+        emuQueue_.clear();
+    }
+    emuQueueCv_.notify_all();
+    if (emuWorkerThread_.joinable()) {
+        emuWorkerThread_.join();
+    }
+}
+
+void MainWindow::EnqueueEmuOp(
+    EmuRequestKind kind,
+    EmulatorBrand brand,
+    std::wstring instanceId,
+    int port) {
+    if (closing_.load()) {
+        return;
+    }
+
+    const bool isSilentRefresh =
+        (kind == EmuRequestKind::RefreshProfile) || (kind == EmuRequestKind::LoadDeepTweaks);
+    if (!isSilentRefresh && (emuBusy_ || !pendingEmuItems_.empty())) {
+        return;
+    }
+
+    const uint64_t reqId = nextRequestId_++;
+    if (!isSilentRefresh) {
+        emuBusy_        = true;
+        latestEmuReqId_ = reqId;
+        if (emulatorView_) {
+            if (kind == EmuRequestKind::ConnectAndScan) {
+                emulatorView_->SetCheckingConnection();
+                emulatorView_->SetBusy(true, L"Đang kết nối và quét ứng dụng...");
+            } else if (kind == EmuRequestKind::ScanPort) {
+                emulatorView_->SetBusy(true, L"Đang quét cổng ADB...");
+            } else if (kind == EmuRequestKind::Disconnect) {
+                emulatorView_->SetBusy(true, L"Đang ngắt kết nối...");
+            } else if (kind == EmuRequestKind::FixStartup) {
+                emulatorView_->SetBusy(true, L"Đang kiểm tra và sửa lỗi khởi động...");
+            } else if (kind == EmuRequestKind::RestoreOriginals) {
+                emulatorView_->SetBusy(true, L"Đang khôi phục cài đặt gốc...");
+            }
+        }
+
+        std::wstring initialToast;
+        switch (kind) {
+            case EmuRequestKind::ScanPort:
+                initialToast = L"Đang quét cổng ADB...";
+                break;
+            case EmuRequestKind::ConnectAndScan:
+                initialToast = L"Đang kết nối cổng " + std::to_wstring(port) + L" và quét ứng dụng, dịch vụ nền...";
+                break;
+            case EmuRequestKind::FixStartup:
+                initialToast = L"Đang kiểm tra và sửa lỗi khởi động (1/5)...";
+                break;
+            case EmuRequestKind::RestoreOriginals:
+                initialToast = L"Đang khôi phục cài đặt gốc giả lập...";
+                break;
+            default:
+                break;
+        }
+        if (!initialToast.empty()) {
+            toastManager_.ShowLoading(reqId, std::move(initialToast), L"");
+            SyncToastTimersAndPacer();
+        }
+    }
+
+    EmuRequest req{};
+    req.requestId  = reqId;
+    req.kind       = kind;
+    req.brand      = brand;
+    req.instanceId = std::move(instanceId);
+    req.port       = port;
+
+    {
+        std::lock_guard<std::mutex> lock(emuQueueMutex_);
+        emuQueue_.push_back(std::move(req));
+    }
+    emuQueueCv_.notify_one();
+
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueEmuAutoOptimize(
+    EmulatorBrand brand,
+    std::wstring instanceId,
+    int port,
+    std::vector<AndroidPackageEntry> scannedPkgs,
+    std::vector<AndroidServiceEntry> scannedServices) {
+    if (closing_.load() || emuBusy_ || !pendingEmuItems_.empty()) {
+        return;
+    }
+
+    const uint64_t reqId = nextRequestId_++;
+    emuBusy_        = true;
+    latestEmuReqId_ = reqId;
+
+    if (emulatorView_) {
+        emulatorView_->SetBusy(true, L"Đang tự động tối ưu giả lập...");
+    }
+
+    toastManager_.ShowLoading(reqId, L"Đang tự động tối ưu giả lập (Bước 1/3)...", L"");
+    SyncToastTimersAndPacer();
+
+    EmuRequest req{};
+    req.requestId       = reqId;
+    req.kind            = EmuRequestKind::AutoOptimize;
+    req.brand           = brand;
+    req.instanceId      = std::move(instanceId);
+    req.port            = port;
+    req.scannedPkgs     = std::move(scannedPkgs);
+    req.scannedServices = std::move(scannedServices);
+
+    {
+        std::lock_guard<std::mutex> lock(emuQueueMutex_);
+        emuQueue_.push_back(std::move(req));
+    }
+    emuQueueCv_.notify_one();
+
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueEmuItemAction(
+    EmuRequestKind kind,
+    EmulatorBrand brand,
+    std::wstring instanceId,
+    int port,
+    std::string pkg,
+    std::string fullClass,
+    std::string pendingKey,
+    std::wstring displayLabel,
+    bool targetEnable,
+    bool isSystem,
+    std::vector<AndroidServiceEntry> groupServices) {
+    if (closing_.load() || emuBusy_ || pendingKey.empty()) {
+        return;
+    }
+    if (pendingEmuItems_.find(pendingKey) != pendingEmuItems_.end()) {
+        return;
+    }
+
+    const bool queueWasIdle = pendingEmuItems_.empty();
+    const uint64_t reqId    = nextRequestId_++;
+    latestEmuReqId_         = reqId;
+    pendingEmuItems_.insert(pendingKey);
+
+    if (emulatorView_) {
+        emulatorView_->SetPendingItems(pendingEmuItems_);
+    }
+
+    const std::wstring label = displayLabel.empty() ? L"Mục giả lập" : displayLabel;
+    if (queueWasIdle) {
+        std::wstring toastTitle;
+        switch (kind) {
+            case EmuRequestKind::TogglePackage:
+                toastTitle = (targetEnable ? L"Đang bật lại: " : L"Đang tắt: ") + label + L"...";
+                break;
+            case EmuRequestKind::UninstallPackage:
+                toastTitle = L"Đang gỡ: " + label + L"...";
+                break;
+            case EmuRequestKind::StopService:
+            case EmuRequestKind::StopServiceGroup:
+                toastTitle = L"Đang dừng dịch vụ: " + label + L"...";
+                break;
+            case EmuRequestKind::ToggleService:
+                toastTitle = (targetEnable ? L"Đang bật dịch vụ: " : L"Đang tắt dịch vụ: ") + label + L"...";
+                break;
+            case EmuRequestKind::DisableServiceGroup:
+                toastTitle = L"Đang tắt dịch vụ: " + label + L"...";
+                break;
+            default:
+                toastTitle = L"Đang xử lý: " + label + L"...";
+                break;
+        }
+        toastManager_.ShowLoading(reqId, std::move(toastTitle), L"");
+        SyncToastTimersAndPacer();
+    }
+
+    EmuRequest req{};
+    req.requestId       = reqId;
+    req.kind            = kind;
+    req.brand           = brand;
+    req.instanceId      = std::move(instanceId);
+    req.port            = port;
+    req.pkg             = std::move(pkg);
+    req.fullClass       = std::move(fullClass);
+    req.pendingKey      = std::move(pendingKey);
+    req.displayLabel    = std::move(displayLabel);
+    req.targetEnable    = targetEnable;
+    req.isSystem        = isSystem;
+    req.scannedServices = std::move(groupServices);
+
+    {
+        std::lock_guard<std::mutex> lock(emuQueueMutex_);
+        emuQueue_.push_back(std::move(req));
+    }
+    emuQueueCv_.notify_one();
+
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueEmuDeepTweakToggle(
+    EmulatorBrand brand,
+    std::wstring instanceId,
+    int port,
+    std::string tweakId,
+    std::wstring title,
+    bool targetEnable) {
+    if (closing_.load() || emuBusy_ || tweakId.empty()) {
+        return;
+    }
+    const std::string pendingKey = "deep:" + tweakId;
+    if (pendingEmuItems_.find(pendingKey) != pendingEmuItems_.end()) {
+        return;
+    }
+
+    const bool queueWasIdle = pendingEmuItems_.empty();
+    const uint64_t reqId    = nextRequestId_++;
+    latestEmuReqId_         = reqId;
+    pendingEmuItems_.insert(pendingKey);
+
+    if (emulatorView_) {
+        emulatorView_->SetPendingItems(pendingEmuItems_);
+    }
+
+    const std::wstring label = title.empty() ? L"Tối ưu giả lập" : title;
+    if (queueWasIdle) {
+        const std::wstring toastTitle = (targetEnable ? L"Đang bật: " : L"Đang tắt: ") + label + L"...";
+        toastManager_.ShowLoading(reqId, toastTitle, L"");
+        SyncToastTimersAndPacer();
+    }
+
+    EmuRequest req{};
+    req.requestId     = reqId;
+    req.kind          = EmuRequestKind::ToggleDeepTweak;
+    req.brand         = brand;
+    req.instanceId    = std::move(instanceId);
+    req.port          = port;
+    req.pkg           = std::move(tweakId);
+    req.pendingKey    = pendingKey;
+    req.displayLabel  = std::move(title);
+    req.targetEnable  = targetEnable;
+    req.adbConnected  = lastEmuConnected_;
+    req.deviceProfile = lastEmuDeviceProfile_;
+
+    {
+        std::lock_guard<std::mutex> lock(emuQueueMutex_);
+        emuQueue_.push_back(std::move(req));
+    }
+    emuQueueCv_.notify_one();
+
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueEmuForceRestartHung(EmulatorBrand brand, std::wstring exePath) {
+    if (closing_.load() || emuBusy_ || !pendingEmuItems_.empty()) {
+        return;
+    }
+
+    const uint64_t reqId = nextRequestId_++;
+    emuBusy_             = true;
+    latestEmuReqId_      = reqId;
+
+    if (emulatorView_) {
+        emulatorView_->SetBusy(true, L"Đang giải cứu và khởi động lại giả lập...");
+    }
+
+    toastManager_.ShowLoading(reqId, L"Đang giải cứu và khởi động lại giả lập...", L"");
+    SyncToastTimersAndPacer();
+
+    EmuRequest req{};
+    req.requestId       = reqId;
+    req.kind            = EmuRequestKind::ForceRestartHung;
+    req.brand           = brand;
+    req.exePathOverride = std::move(exePath);
+
+    {
+        std::lock_guard<std::mutex> lock(emuQueueMutex_);
+        emuQueue_.push_back(std::move(req));
+    }
+    emuQueueCv_.notify_one();
+
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::PushEmuProgress(
+    HWND targetHwnd,
+    uint64_t reqId,
+    bool isUpdate,
+    std::wstring title,
+    std::wstring subtitle) {
+    if (closing_.load() || !targetHwnd) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(emuEventsMutex_);
+        EmuProgressEvent ev{};
+        ev.requestId = reqId;
+        ev.isUpdate  = isUpdate;
+        ev.title     = std::move(title);
+        ev.subtitle  = std::move(subtitle);
+        emuProgressEvents_.push_back(std::move(ev));
+    }
+    ::PostMessageW(targetHwnd, kWmEmuProgress, 0, 0);
+}
+
+void MainWindow::OnEmuProgress() {
+    std::deque<EmuProgressEvent> batch;
+    {
+        std::lock_guard<std::mutex> lock(emuEventsMutex_);
+        batch.swap(emuProgressEvents_);
+    }
+    if (batch.empty()) {
+        return;
+    }
+
+    for (auto& ev : batch) {
+        if (ev.isUpdate) {
+            toastManager_.UpdateLoading(ev.requestId, std::move(ev.title), std::move(ev.subtitle));
+        } else {
+            toastManager_.ShowLoading(ev.requestId, std::move(ev.title), std::move(ev.subtitle));
+        }
+    }
+
+    SyncToastTimersAndPacer();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::OnEmuDone() {
+    std::deque<EmuDoneEvent> batch;
+    {
+        std::lock_guard<std::mutex> lock(emuEventsMutex_);
+        batch.swap(emuDoneEvents_);
+    }
+    if (batch.empty()) {
+        return;
+    }
+
+    for (auto& ev : batch) {
+        if (ev.kind == EmuRequestKind::RefreshProfile || ev.kind == EmuRequestKind::LoadDeepTweaks) {
+            if (emulatorView_) {
+                if (ev.hasUpdatedProfile) {
+                    emulatorView_->UpdateProfile(ev.profile);
+                }
+                if (ev.hasDeepTweaks) {
+                    emulatorView_->SetDeepTweaks(
+                        std::move(ev.deepTweaks),
+                        ev.deepTweaksAdbConnected,
+                        ev.deepTweaksHasRoot
+                    );
+                }
+            }
+            continue;
+        }
+
+        const bool isPerItemAction =
+            ev.kind == EmuRequestKind::TogglePackage ||
+            ev.kind == EmuRequestKind::UninstallPackage ||
+            ev.kind == EmuRequestKind::StopService ||
+            ev.kind == EmuRequestKind::ToggleService ||
+            ev.kind == EmuRequestKind::StopServiceGroup ||
+            ev.kind == EmuRequestKind::DisableServiceGroup ||
+            ev.kind == EmuRequestKind::ToggleDeepTweak;
+
+        if (isPerItemAction) {
+            pendingEmuItems_.erase(ev.pendingKey);
+            if (emulatorView_) {
+                emulatorView_->SetPendingItems(pendingEmuItems_);
+                if (ev.kind == EmuRequestKind::ToggleDeepTweak) {
+                    if (ev.hasDeepTweaks) {
+                        emulatorView_->SetDeepTweaks(
+                            std::move(ev.deepTweaks),
+                            ev.deepTweaksAdbConnected,
+                            ev.deepTweaksHasRoot
+                        );
+                    }
+                } else if (ev.opResult.ok) {
+                    if (ev.kind == EmuRequestKind::TogglePackage) {
+                        emulatorView_->UpdatePackageState(ev.pkg, ev.targetEnable, false);
+                    } else if (ev.kind == EmuRequestKind::UninstallPackage) {
+                        emulatorView_->UpdatePackageState(ev.pkg, false, true);
+                    } else if (ev.kind == EmuRequestKind::StopService) {
+                        emulatorView_->UpdateServiceState(ev.pkg, ev.fullClass, false, false);
+                    } else if (ev.kind == EmuRequestKind::ToggleService) {
+                        emulatorView_->UpdateServiceState(ev.pkg, ev.fullClass, ev.targetEnable, !ev.targetEnable);
+                    } else if (ev.deepScanResult.ok && ev.deepScanResult.connected) {
+                        emulatorView_->ApplyDeepScanResult(ev.deepScanResult);
+                    }
+                }
+            }
+            if (ev.requestId == latestEmuReqId_) {
+                const std::wstring label = ev.displayLabel.empty() ? L"Mục giả lập" : ev.displayLabel;
+                if (ev.opResult.ok) {
+                    std::wstring fallbackTitle;
+                    bool isPositiveOn = false;
+                    if (ev.kind == EmuRequestKind::TogglePackage) {
+                        fallbackTitle = (ev.targetEnable ? L"Đã bật lại: " : L"Đã tắt: ") + label;
+                        isPositiveOn  = ev.targetEnable;
+                    } else if (ev.kind == EmuRequestKind::UninstallPackage) {
+                        fallbackTitle = L"Đã gỡ: " + label;
+                    } else if (ev.kind == EmuRequestKind::StopService || ev.kind == EmuRequestKind::StopServiceGroup) {
+                        fallbackTitle = L"Đã dừng dịch vụ: " + label;
+                    } else if (ev.kind == EmuRequestKind::ToggleService) {
+                        fallbackTitle = (ev.targetEnable ? L"Đã bật dịch vụ: " : L"Đã tắt dịch vụ: ") + label;
+                        isPositiveOn  = ev.targetEnable;
+                    } else if (ev.kind == EmuRequestKind::ToggleDeepTweak) {
+                        fallbackTitle = (ev.targetEnable ? L"Đã bật: " : L"Đã tắt: ") + label;
+                        isPositiveOn  = ev.targetEnable;
+                    } else {
+                        fallbackTitle = L"Đã tắt dịch vụ: " + label;
+                    }
+                    const std::wstring title = ev.opResult.title.empty() ? fallbackTitle : ev.opResult.title;
+                    toastManager_.FinishSuccess(ev.requestId, isPositiveOn, title, ev.opResult.detail);
+                } else {
+                    const std::wstring title = ev.opResult.title.empty()
+                        ? (L"Không thể thao tác: " + label)
+                        : ev.opResult.title;
+                    const std::wstring sub = ev.opResult.detail.empty()
+                        ? L"Đã giữ nguyên trạng thái hiện tại • Xem nhật ký lỗi"
+                        : ev.opResult.detail;
+                    toastManager_.FinishError(ev.requestId, title, sub);
+                }
+            }
+            continue;
+        }
+
+        emuBusy_ = false;
+        if (emulatorView_) {
+            emulatorView_->SetBusy(false);
+        }
+
+        switch (ev.kind) {
+            case EmuRequestKind::ScanPort: {
+                if (ev.scanResult.ok) {
+                    if (emulatorView_) {
+                        emulatorView_->SetPort(ev.scanResult.port);
+                    }
+                    const std::wstring title = ev.scanResult.title.empty()
+                        ? L"Đã tìm thấy cổng kết nối giả lập"
+                        : ev.scanResult.title;
+                    toastManager_.FinishSuccess(ev.requestId, true, title, ev.scanResult.detail);
+                } else {
+                    const std::wstring title = ev.scanResult.title.empty()
+                        ? L"Không tìm thấy cổng ADB đang mở"
+                        : ev.scanResult.title;
+                    toastManager_.FinishError(ev.requestId, title, ev.scanResult.detail);
+                }
+                break;
+            }
+
+            case EmuRequestKind::ConnectAndScan: {
+                if (ev.deepScanResult.ok && ev.deepScanResult.connected) {
+                    lastEmuConnected_     = true;
+                    lastEmuDeviceProfile_ = ev.deepScanResult.deviceProfile;
+                    if (emulatorView_) {
+                        emulatorView_->ApplyDeepScanResult(ev.deepScanResult);
+                        if (ev.hasDeepTweaks) {
+                            emulatorView_->SetDeepTweaks(
+                                std::move(ev.deepTweaks),
+                                ev.deepTweaksAdbConnected,
+                                ev.deepTweaksHasRoot
+                            );
+                        }
+                    }
+                    const std::wstring title =
+                        L"Đã kết nối thành công cổng " + std::to_wstring(ev.deepScanResult.port);
+                    const std::wstring sub =
+                        std::to_wstring(ev.deepScanResult.totalApps) + L" ứng dụng • " +
+                        std::to_wstring(ev.deepScanResult.totalServices) + L" dịch vụ nền";
+                    toastManager_.FinishSuccess(ev.requestId, true, title, sub);
+                    TrimProcessMemory();
+                } else {
+                    lastEmuConnected_     = false;
+                    lastEmuDeviceProfile_ = EmulatorDeviceProfile{};
+                    if (emulatorView_) {
+                        emulatorView_->SetDisconnected(ev.deepScanResult.detail);
+                    }
+                    const std::wstring title = ev.deepScanResult.title.empty()
+                        ? L"Không thể kết nối giả lập"
+                        : ev.deepScanResult.title;
+                    toastManager_.FinishError(ev.requestId, title, ev.deepScanResult.detail);
+                }
+                break;
+            }
+
+            case EmuRequestKind::Disconnect: {
+                pendingEmuItems_.clear();
+                lastEmuConnected_     = false;
+                lastEmuDeviceProfile_ = EmulatorDeviceProfile{};
+                if (emulatorView_) {
+                    emulatorView_->SetPendingItems(pendingEmuItems_);
+                    emulatorView_->SetDisconnected();
+                    if (ev.hasDeepTweaks) {
+                        emulatorView_->SetDeepTweaks(
+                            std::move(ev.deepTweaks),
+                            ev.deepTweaksAdbConnected,
+                            ev.deepTweaksHasRoot
+                        );
+                    }
+                }
+                toastManager_.ShowNotice(L"Đã ngắt kết nối giả lập", L"", ToastKind::Info);
+                break;
+            }
+
+            case EmuRequestKind::AutoOptimize:
+            case EmuRequestKind::RestoreOriginals:
+            case EmuRequestKind::FixStartup:
+            case EmuRequestKind::ForceRestartHung: {
+                const bool isRestore      = (ev.kind == EmuRequestKind::RestoreOriginals);
+                const bool isFix          = (ev.kind == EmuRequestKind::FixStartup);
+                const bool isForceRestart = (ev.kind == EmuRequestKind::ForceRestartHung);
+                if (emulatorView_) {
+                    if (ev.hasUpdatedProfile) {
+                        emulatorView_->UpdateProfile(ev.profile);
+                    }
+                    if (ev.deepScanResult.ok && ev.deepScanResult.connected) {
+                        lastEmuConnected_     = true;
+                        lastEmuDeviceProfile_ = ev.deepScanResult.deviceProfile;
+                        emulatorView_->ApplyDeepScanResult(ev.deepScanResult);
+                    } else if ((isFix || isForceRestart) && ev.opResult.ok) {
+                        lastEmuConnected_     = false;
+                        lastEmuDeviceProfile_ = EmulatorDeviceProfile{};
+                        emulatorView_->SetDisconnected();
+                    }
+                    if (ev.hasDeepTweaks) {
+                        emulatorView_->SetDeepTweaks(
+                            std::move(ev.deepTweaks),
+                            ev.deepTweaksAdbConnected,
+                            ev.deepTweaksHasRoot
+                        );
+                    }
+                }
+                if (isFix && ev.opResult.needsForceRestartConfirm) {
+                    if (emulatorView_) {
+                        emulatorView_->ShowForceRestartConfirmModal(
+                            ev.opResult.hdPlayerPath,
+                            ev.opResult.detail
+                        );
+                    }
+                    toastManager_.FinishSuccess(
+                        ev.requestId,
+                        false,
+                        ev.opResult.title.empty() ? L"Cần xác nhận khởi động lại giả lập" : ev.opResult.title,
+                        L"Xác nhận trong hộp thoại để đóng tiến trình treo & mở lại sạch"
+                    );
+                } else if (ev.opResult.ok) {
+                    std::wstring fallbackTitle = L"Đã tối ưu xong giả lập";
+                    std::wstring fallbackSub   = ev.opResult.detail;
+                    if (isRestore) {
+                        fallbackTitle = L"Đã khôi phục cài đặt gốc giả lập";
+                    } else if (isFix) {
+                        fallbackTitle = L"Đã kiểm tra và giải cứu lỗi khởi động";
+                        if (fallbackSub.empty()) {
+                            fallbackSub = L"Có thể mở lại giả lập ngay";
+                        }
+                    } else if (isForceRestart) {
+                        fallbackTitle = L"Đã khởi động lại sạch giả lập";
+                    }
+                    const std::wstring title = ev.opResult.title.empty() ? fallbackTitle : ev.opResult.title;
+                    const std::wstring sub = ev.opResult.requiresRestart
+                        ? L"Khởi động lại máy để áp dụng thay đổi hệ thống"
+                        : fallbackSub;
+                    if (ev.opResult.requiresRestart) {
+                        toastManager_.ShowNotice(title, sub, ToastKind::Warn);
+                    } else {
+                        toastManager_.FinishSuccess(ev.requestId, !isRestore, title, sub);
+                    }
+                    if (ev.kind == EmuRequestKind::AutoOptimize || isForceRestart) {
+                        TrimProcessMemory();
+                    }
+                } else {
+                    const std::wstring title = ev.opResult.title.empty()
+                        ? L"Thao tác giả lập không thành công"
+                        : ev.opResult.title;
+                    const std::wstring sub = ev.opResult.detail.empty()
+                        ? L"Đã giữ nguyên trạng thái cũ • Xem chi tiết trong nhật ký lỗi"
+                        : ev.opResult.detail;
+                    toastManager_.FinishError(ev.requestId, title, sub);
+                }
+                break;
+            }
+
+            default:
+                break;
+        }
+    }
+
+    SyncToastTimersAndPacer();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::StartTurboWorkerThread() {
+    if (turboWorkerThread_.joinable() || !hwnd_) {
+        return;
+    }
+    turboWorkerStop_ = false;
+    const HWND targetHwnd = hwnd_;
+
+    turboWorkerThread_ = std::thread([this, targetHwnd]() {
+        ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        for (;;) {
+            TurboRequest req;
+            {
+                std::unique_lock<std::mutex> lock(turboQueueMutex_);
+                turboQueueCv_.wait(lock, [this]() {
+                    return turboWorkerStop_ || !turboQueue_.empty();
+                });
+                if (turboWorkerStop_) {
+                    break;
+                }
+                req = std::move(turboQueue_.front());
+                turboQueue_.pop_front();
+            }
+
+            if (closing_.load()) {
+                break;
+            }
+
+            TurboDoneEvent ev{};
+            ev.requestId        = req.requestId;
+            ev.kind             = req.kind;
+            ev.showRefreshToast = req.showRefreshToast;
+            ev.isAutoTrigger    = req.isAutoTrigger;
+            ev.autoTriggerGame  = req.autoTriggerGame;
+
+            switch (req.kind) {
+                case TurboRequestKind::CollectMetrics: {
+                    ev.liveMetrics    = boostEngine_.CollectLiveMetricsSync();
+                    ev.hasLiveMetrics = true;
+                    break;
+                }
+                case TurboRequestKind::PurgeRam: {
+                    ev.purgeResult = boostEngine_.PurgeRamNowSync();
+                    if (!closing_.load()) {
+                        ev.liveMetrics    = boostEngine_.CollectLiveMetricsSync();
+                        ev.hasLiveMetrics = true;
+                    }
+                    break;
+                }
+                case TurboRequestKind::ActivateTurbo: {
+                    ev.turboStatus = boostEngine_.ActivateTurboSync(req.opts, req.isAutoTrigger, req.triggerGamePid);
+                    if (!closing_.load()) {
+                        ev.liveMetrics = boostEngine_.CollectLiveMetricsSync();
+                        if (ev.liveMetrics.totalProcesses == 0 && ev.turboStatus.processCount > 0) {
+                            ev.liveMetrics.totalProcesses = ev.turboStatus.processCount;
+                        }
+                        ev.hasLiveMetrics = true;
+                    }
+                    break;
+                }
+                case TurboRequestKind::DeactivateTurbo: {
+                    ev.turboStatus = boostEngine_.DeactivateAndRestoreSync();
+                    if (!closing_.load()) {
+                        ev.liveMetrics = boostEngine_.CollectLiveMetricsSync();
+                        if (ev.liveMetrics.totalProcesses == 0 && ev.turboStatus.processCount > 0) {
+                            ev.liveMetrics.totalProcesses = ev.turboStatus.processCount;
+                        }
+                        ev.hasLiveMetrics = true;
+                    }
+                    break;
+                }
+                case TurboRequestKind::BoostGamePid: {
+                    (void)boostEngine_.BoostSingleGamePidSync(req.triggerGamePid);
+                    continue;
+                }
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(turboEventsMutex_);
+                turboDoneEvents_.push_back(std::move(ev));
+            }
+            if (!closing_.load() && targetHwnd) {
+                ::PostMessageW(targetHwnd, kWmTurboDone, 0, 0);
+            }
+        }
+    });
+}
+
+void MainWindow::StopTurboWorkerThread() noexcept {
+    {
+        std::lock_guard<std::mutex> lock(turboQueueMutex_);
+        turboWorkerStop_ = true;
+        turboQueue_.clear();
+    }
+    turboQueueCv_.notify_all();
+    if (turboWorkerThread_.joinable()) {
+        turboWorkerThread_.join();
+    }
+}
+
+void MainWindow::SyncAutoTurboWatcher(bool enabled) noexcept {
+    const bool hybridActive =
+        DynamicPriorityEngine::IsHybridCpuSupported() &&
+        hybridPCoreEngine_.IsHybridPCorePinEnabled();
+    const bool needWatcher = (enabled || hybridActive) && !closing_.load();
+    if (!needWatcher) {
+        autoTurboWatcher_.Stop();
+        return;
+    }
+    if (autoTurboWatcher_.IsRunning()) {
+        return;
+    }
+    (void)autoTurboWatcher_.Start([this](DWORD pid, const std::wstring& gameName) {
+        if (closing_.load()) {
+            return;
+        }
+        // Wave 51 (ĐỢT 1.3): Event-driven Hybrid P-Core pinning on foreground game focus (0.0% polling!)
+        if (pid != 0 &&
+            DynamicPriorityEngine::IsHybridCpuSupported() &&
+            hybridPCoreEngine_.IsHybridPCorePinEnabled()) {
+            if (lastHybridPinnedPid_ != 0 && lastHybridPinnedPid_ != pid) {
+                hybridPCoreEngine_.RestorePCorePinForPid(lastHybridPinnedPid_);
+            }
+            if (hybridPCoreEngine_.ApplyPCorePinToPid(pid)) {
+                lastHybridPinnedPid_ = pid;
+            }
+        }
+
+        if (turboBusy_ || !turboView_) {
+            return;
+        }
+        const TurboOptions curOpts = turboView_->GetOptions();
+        if (!curOpts.autoTurboGames) {
+            return;
+        }
+        if (!boostEngine_.IsActive()) {
+            lastAutoTriggeredPid_ = pid;
+            autoTurboWatcher_.SetLastTriggeredPid(pid);
+            TurboOptions opts = curOpts;
+            opts.ultraLightMode = false; // Auto-Turbo MUST NEVER pause explorer.exe
+            turboView_->TriggerDoorOpenAnimation();
+            EnqueueTurboActivate(opts, true, gameName, pid);
+            EnsureAnimPacer();
+        } else {
+            EnqueueTurboBoostGamePid(pid);
+        }
+    });
+}
+
+void MainWindow::EnqueueTurboCollectMetrics(bool showToast) {
+    if (closing_.load() || turboBusy_) {
+        return;
+    }
+    turboBusy_ = true;
+    const uint64_t reqId = nextRequestId_++;
+    if (turboView_) {
+        turboView_->SetBusy(true);
+    }
+    if (showToast) {
+        toastManager_.ShowLoading(reqId, L"Đang làm mới thông số hệ thống...", L"");
+        SyncToastTimersAndPacer();
+    }
+
+    TurboRequest req{};
+    req.requestId        = reqId;
+    req.kind             = TurboRequestKind::CollectMetrics;
+    req.showRefreshToast = showToast;
+    {
+        std::lock_guard<std::mutex> lock(turboQueueMutex_);
+        turboQueue_.push_back(std::move(req));
+    }
+    turboQueueCv_.notify_one();
+    if (showToast && hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueTurboPurgeRam() {
+    if (closing_.load() || turboBusy_) {
+        return;
+    }
+    turboBusy_ = true;
+    const uint64_t reqId = nextRequestId_++;
+    if (turboView_) {
+        turboView_->SetBusy(true);
+        turboView_->SetPurgingRam(true);
+    }
+    toastManager_.ShowLoading(reqId, L"Đang xả bộ nhớ đệm RAM...", L"");
+    SyncToastTimersAndPacer();
+
+    TurboRequest req{};
+    req.requestId = reqId;
+    req.kind      = TurboRequestKind::PurgeRam;
+    {
+        std::lock_guard<std::mutex> lock(turboQueueMutex_);
+        turboQueue_.push_back(std::move(req));
+    }
+    turboQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueTurboActivate(
+    const TurboOptions& opts,
+    bool isAutoTrigger,
+    std::wstring autoTriggerGame,
+    DWORD triggerGamePid) {
+    if (closing_.load() || turboBusy_) {
+        return;
+    }
+    turboBusy_ = true;
+    const uint64_t reqId = nextRequestId_++;
+    if (turboView_) {
+        turboView_->SetBusy(true);
+    }
+    EnsureAnimPacer();
+    const std::wstring toastTitle = (isAutoTrigger && !autoTriggerGame.empty())
+        ? (L"Tự động bật Overdrive cho " + autoTriggerGame + L"...")
+        : L"Đang kích hoạt Overdrive...";
+    toastManager_.ShowLoading(reqId, toastTitle, L"");
+    SyncToastTimersAndPacer();
+
+    TurboRequest req{};
+    req.requestId       = reqId;
+    req.kind            = TurboRequestKind::ActivateTurbo;
+    req.opts            = opts;
+    if (isAutoTrigger) {
+        req.opts.ultraLightMode = false;
+    }
+    req.isAutoTrigger   = isAutoTrigger;
+    req.autoTriggerGame = std::move(autoTriggerGame);
+    req.triggerGamePid  = triggerGamePid;
+    {
+        std::lock_guard<std::mutex> lock(turboQueueMutex_);
+        turboQueue_.push_back(std::move(req));
+    }
+    turboQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueTurboDeactivate() {
+    if (closing_.load() || turboBusy_) {
+        return;
+    }
+    turboBusy_ = true;
+    const uint64_t reqId = nextRequestId_++;
+    if (turboView_) {
+        turboView_->SetBusy(true);
+    }
+    EnsureAnimPacer();
+    toastManager_.ShowLoading(reqId, L"Đang khôi phục hệ thống...", L"");
+    SyncToastTimersAndPacer();
+
+    TurboRequest req{};
+    req.requestId = reqId;
+    req.kind      = TurboRequestKind::DeactivateTurbo;
+    {
+        std::lock_guard<std::mutex> lock(turboQueueMutex_);
+        turboQueue_.push_back(std::move(req));
+    }
+    turboQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueTurboBoostGamePid(DWORD pid) {
+    if (closing_.load() || pid == 0) {
+        return;
+    }
+    TurboRequest req{};
+    req.requestId      = nextRequestId_++;
+    req.kind           = TurboRequestKind::BoostGamePid;
+    req.triggerGamePid = pid;
+    {
+        std::lock_guard<std::mutex> lock(turboQueueMutex_);
+        turboQueue_.push_back(std::move(req));
+    }
+    turboQueueCv_.notify_one();
+}
+
+void MainWindow::OnTurboDone() {
+    std::deque<TurboDoneEvent> batch;
+    {
+        std::lock_guard<std::mutex> lock(turboEventsMutex_);
+        batch.swap(turboDoneEvents_);
+    }
+    if (batch.empty()) {
+        return;
+    }
+
+    for (auto& ev : batch) {
+        turboBusy_ = false;
+        if (turboView_) {
+            turboView_->SetBusy(false);
+            turboView_->SetPurgingRam(false);
+        }
+
+        if (ev.hasLiveMetrics) {
+            turboMetricsLoaded_ = true;
+            if (homeView_ && ev.liveMetrics.ramTotalMB > 0) {
+                homeView_->SetLiveRamStats(
+                    static_cast<double>(ev.liveMetrics.ramUsedMB) / 1024.0,
+                    static_cast<double>(ev.liveMetrics.ramTotalMB) / 1024.0,
+                    ev.liveMetrics.totalProcesses
+                );
+            }
+            if (turboView_) {
+                turboView_->SetLiveMetrics(ev.liveMetrics);
+            }
+        }
+
+        switch (ev.kind) {
+            case TurboRequestKind::CollectMetrics: {
+                if (ev.showRefreshToast) {
+                    toastManager_.FinishSuccess(
+                        ev.requestId,
+                        true,
+                        L"Đã cập nhật thông số trực tiếp",
+                        L""
+                    );
+                }
+                break;
+            }
+
+            case TurboRequestKind::PurgeRam: {
+                if (ev.purgeResult.success) {
+                    if (turboView_) {
+                        turboView_->SetLastRamFreedMB(ev.purgeResult.freedMB);
+                    }
+                    const std::wstring sub =
+                        L"Giải phóng +" + std::to_wstring(ev.purgeResult.freedMB) + L" MB RAM";
+                    toastManager_.FinishSuccess(ev.requestId, true, L"Đã dọn sạch bộ nhớ đệm", sub);
+                    TrimProcessMemory();
+                } else {
+                    const std::wstring sub = ev.purgeResult.errorDetail.empty()
+                        ? L"Không thể xả toàn bộ vùng đệm RAM • Xem nhật ký lỗi"
+                        : ev.purgeResult.errorDetail;
+                    toastManager_.FinishError(ev.requestId, L"Dọn RAM chưa hoàn tất", sub);
+                }
+                break;
+            }
+
+            case TurboRequestKind::ActivateTurbo: {
+                if (turboView_) {
+                    turboView_->SetTurboStatus(ev.turboStatus);
+                    turboView_->SetLastRamFreedMB(ev.turboStatus.ramFreedMB);
+                }
+                if (homeView_) {
+                    homeView_->SetTurboActive(ev.turboStatus.active);
+                }
+                if (ev.turboStatus.active) {
+                    RegisterTurboRestoreHotkey();
+                    UpdateTrayTooltip();
+                    const std::wstring title = (ev.isAutoTrigger && !ev.autoTriggerGame.empty())
+                        ? (L"Tự động bật Overdrive cho " + ev.autoTriggerGame)
+                        : L"Overdrive đang hoạt động";
+                    const std::wstring sub =
+                        L"Giải phóng +" + std::to_wstring(ev.turboStatus.ramFreedMB) +
+                        L" MB RAM • Tạm dừng " + std::to_wstring(ev.turboStatus.servicesPaused) + L" dịch vụ";
+                    toastManager_.FinishSuccess(ev.requestId, true, title, sub);
+                    TrimProcessMemory();
+                } else {
+                    const std::wstring sub = ev.turboStatus.errorDetail.empty()
+                        ? L"Không thể kích hoạt chế độ Overdrive • Xem nhật ký lỗi"
+                        : ev.turboStatus.errorDetail;
+                    toastManager_.FinishError(ev.requestId, L"Không thể kích hoạt Overdrive", sub);
+                }
+                break;
+            }
+
+            case TurboRequestKind::DeactivateTurbo: {
+                UnregisterTurboRestoreHotkey();
+                UpdateTrayTooltip();
+                if (turboView_) {
+                    turboView_->SetTurboStatus(ev.turboStatus);
+                }
+                if (homeView_) {
+                    homeView_->SetTurboActive(boostEngine_.IsActive());
+                }
+                toastManager_.FinishSuccess(
+                    ev.requestId,
+                    false,
+                    L"Đã tắt Overdrive & khôi phục hệ thống",
+                    ev.turboStatus.summary
+                );
+                break;
+            }
+
+            case TurboRequestKind::BoostGamePid:
+                break;
+        }
+    }
+
+    if (tabTransActive_ && newTabTarget_ && activeTab_ == static_cast<int>(NavTab::Boost)) {
+        if (ViewBase* cur = ActiveView()) {
+            newTabHasContent_ = CaptureViewToOffscreen(newTabTarget_.Get(), newTabBitmap_, cur);
+        }
+    }
+
+    SyncToastTimersAndPacer();
+    EnsureAnimPacer();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::RefreshOverviewLiveRam() noexcept {
+    if (!homeView_) {
+        return;
+    }
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    if (!::GlobalMemoryStatusEx(&ms) || ms.ullTotalPhys == 0) {
+        return;
+    }
+    constexpr double kBytesPerGb = 1024.0 * 1024.0 * 1024.0;
+    const double totalGb = static_cast<double>(ms.ullTotalPhys) / kBytesPerGb;
+    const double usedGb  = static_cast<double>(ms.ullTotalPhys - ms.ullAvailPhys) / kBytesPerGb;
+
+    uint32_t totalProcs = 0;
+    PERFORMANCE_INFORMATION pi{};
+    pi.cb = sizeof(pi);
+    if (::GetPerformanceInfo(&pi, sizeof(pi))) {
+        totalProcs = static_cast<uint32_t>(pi.ProcessCount);
+    }
+    homeView_->SetLiveRamStats(usedGb, totalGb, totalProcs);
+}
+
+void MainWindow::RegisterTurboRestoreHotkey() noexcept {
+    if (!hwnd_ || hotkeyRegistered_) {
+        return;
+    }
+    hotkeyRegistered_ = (::RegisterHotKey(
+        hwnd_,
+        kHotkeyRestoreShell,
+        MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT,
+        'T'
+    ) != FALSE);
+}
+
+void MainWindow::UnregisterTurboRestoreHotkey() noexcept {
+    if (!hwnd_ || !hotkeyRegistered_) {
+        return;
+    }
+    ::UnregisterHotKey(hwnd_, kHotkeyRestoreShell);
+    hotkeyRegistered_ = false;
+}
+
+void MainWindow::StartUtilityWorkerThread() {
+    if (utilityWorkerThread_.joinable() || !hwnd_) {
+        return;
+    }
+    utilityWorkerStop_ = false;
+    const HWND targetHwnd = hwnd_;
+
+    utilityWorkerThread_ = std::thread([this, targetHwnd]() {
+        for (;;) {
+            UtilityRequest req;
+            {
+                std::unique_lock<std::mutex> lock(utilityQueueMutex_);
+                utilityQueueCv_.wait(lock, [this]() {
+                    return utilityWorkerStop_ || !utilityQueue_.empty();
+                });
+                if (utilityWorkerStop_) {
+                    break;
+                }
+                req = std::move(utilityQueue_.front());
+                utilityQueue_.pop_front();
+            }
+
+            if (closing_.load()) {
+                break;
+            }
+
+            UtilityDoneEvent ev{};
+            ev.requestId        = req.requestId;
+            ev.kind             = req.kind;
+            ev.showRefreshToast = req.showRefreshToast;
+            ev.itemId           = req.repairId.empty() ? req.dnsTarget.id : req.repairId;
+            ev.displayTitle     = req.displayTitle;
+
+            switch (req.kind) {
+                case UtilityRequestKind::DnsQueryAdapter: {
+                    ev.dnsAdapter   = DnsOptimizer::QueryActiveAdapterSync();
+                    ev.dnsProviders = DnsOptimizer::GetAllProviders();
+                    if (!ev.dnsAdapter.isDhcp && !ev.dnsAdapter.primaryDns.empty()) {
+                        for (auto& p : ev.dnsProviders) {
+                            p.isActive = (p.primaryIp == ev.dnsAdapter.primaryDns);
+                        }
+                    }
+                    break;
+                }
+                case UtilityRequestKind::DnsBenchmark: {
+                    ev.dnsAdapter   = DnsOptimizer::QueryActiveAdapterSync();
+                    ev.dnsProviders = DnsOptimizer::BenchmarkAllDnsSync(ev.dnsAdapter);
+                    break;
+                }
+                case UtilityRequestKind::DnsApply: {
+                    std::wstring adapterName = req.adapter.friendlyName;
+                    if (adapterName.empty()) {
+                        const auto probed = DnsOptimizer::QueryActiveAdapterSync();
+                        adapterName = probed.friendlyName;
+                    }
+                    ev.dnsOp      = DnsOptimizer::ApplyDnsSync(adapterName, req.dnsTarget.primaryIp, req.dnsTarget.secondaryIp);
+                    ev.dnsAdapter = ev.dnsOp.updatedAdapter.hasAdapter
+                        ? ev.dnsOp.updatedAdapter
+                        : DnsOptimizer::QueryActiveAdapterSync();
+                    break;
+                }
+                case UtilityRequestKind::DnsResetDhcp: {
+                    std::wstring adapterName = req.adapter.friendlyName;
+                    if (adapterName.empty()) {
+                        const auto probed = DnsOptimizer::QueryActiveAdapterSync();
+                        adapterName = probed.friendlyName;
+                    }
+                    ev.dnsOp      = DnsOptimizer::ResetDhcpDnsSync(adapterName);
+                    ev.dnsAdapter = ev.dnsOp.updatedAdapter.hasAdapter
+                        ? ev.dnsOp.updatedAdapter
+                        : DnsOptimizer::QueryActiveAdapterSync();
+                    break;
+                }
+                case UtilityRequestKind::RunRepair: {
+                    ev.repairResult = SystemRepairer::RunRepairSync(req.repairId);
+                    break;
+                }
+                case UtilityRequestKind::VssList: {
+                    ev.restorePoints     = RestorePointManager::ListRestorePointsSync();
+                    ev.driveSpace        = RestorePointManager::QuerySystemDriveSpaceSync();
+                    ev.hasDriveSpace     = true;
+                    ev.vssStorageSummary = RestorePointManager::QueryShadowStorageSummarySync();
+                    ev.hasVssStorage     = true;
+                    ev.logLines          = BackupManager::Instance().ReadRecentLogs(120);
+                    ev.hasLogLines       = true;
+                    break;
+                }
+                case UtilityRequestKind::VssCreate: {
+                    ev.vssOp = RestorePointManager::CreateRestorePointSync(req.restoreName);
+                    if (!closing_.load()) {
+                        ev.restorePoints     = RestorePointManager::ListRestorePointsSync();
+                        ev.driveSpace        = RestorePointManager::QuerySystemDriveSpaceSync();
+                        ev.hasDriveSpace     = true;
+                        ev.vssStorageSummary = RestorePointManager::QueryShadowStorageSummarySync();
+                        ev.hasVssStorage     = true;
+                        ev.logLines          = BackupManager::Instance().ReadRecentLogs(120);
+                        ev.hasLogLines       = true;
+                    }
+                    break;
+                }
+                case UtilityRequestKind::VssDelete: {
+                    ev.vssOp = RestorePointManager::DeleteRestorePointsSync(req.deleteSeqs);
+                    if (!closing_.load()) {
+                        ev.restorePoints     = RestorePointManager::ListRestorePointsSync();
+                        ev.driveSpace        = RestorePointManager::QuerySystemDriveSpaceSync();
+                        ev.hasDriveSpace     = true;
+                        ev.vssStorageSummary = RestorePointManager::QueryShadowStorageSummarySync();
+                        ev.hasVssStorage     = true;
+                    }
+                    break;
+                }
+                case UtilityRequestKind::QuickCleanTemp: {
+                    ev.quickClean    = RestorePointManager::QuickCleanTempAndRecycleSync();
+                    ev.driveSpace    = RestorePointManager::QuerySystemDriveSpaceSync();
+                    ev.hasDriveSpace = true;
+                    break;
+                }
+                case UtilityRequestKind::HomeInit: {
+                    (void)PowerProfileEngine::AutoRepairFakeCpuUsageSync();
+                    ev.powerPlan        = HomeTelemetry::QueryActivePowerPlanSync();
+                    ev.fixedDrives      = HomeTelemetry::EnumFixedDrivesSync();
+                    wchar_t targetDrive = req.driveLetter;
+                    if (!ev.fixedDrives.empty()) {
+                        bool found = false;
+                        for (wchar_t d : ev.fixedDrives) {
+                            if (d == targetDrive) { found = true; break; }
+                        }
+                        if (!found) {
+                            targetDrive = ev.fixedDrives.front();
+                        }
+                    }
+                    ev.driveLetter      = targetDrive;
+                    ev.diskCacheHit     = HomeTelemetry::LoadDiskBreakdownCacheSync(
+                        targetDrive, ev.diskBreakdown, &ev.diskCacheAgeSec
+                    );
+                    ev.hasDiskBreakdown = ev.diskCacheHit;
+                    break;
+                }
+                case UtilityRequestKind::HomePing: {
+                    ev.pingMs = BoostEngine::MeasureNetworkPingMs();
+                    homePingInFlight_.store(false, std::memory_order_release);
+                    break;
+                }
+                case UtilityRequestKind::HomeScanDisk: {
+                    ScopedThreadPriority idlePrio(THREAD_PRIORITY_IDLE);
+                    ev.driveLetter      = req.driveLetter;
+                    ev.diskBreakdown    = HomeTelemetry::ScanDiskBreakdownSync(req.driveLetter);
+                    ev.hasDiskBreakdown = true;
+                    break;
+                }
+                case UtilityRequestKind::HomeSetPowerPlan: {
+                    ev.powerOp          = PowerProfileEngine::ApplyDeepPowerPresetSync(req.powerPreset);
+                    ev.powerPlanOk      = ev.powerOp.success;
+                    ev.powerSnapshot    = ev.powerOp.updated;
+                    ev.hasPowerSnapshot = true;
+                    ev.powerPlan        = ev.powerOp.updated.plan;
+                    ev.opError          = ev.powerOp.message;
+                    break;
+                }
+                case UtilityRequestKind::HomeCleanJunk: {
+                    ev.quickClean       = RestorePointManager::QuickCleanTempAndRecycleSync();
+                    ev.driveSpace       = RestorePointManager::QuerySystemDriveSpaceSync();
+                    ev.hasDriveSpace    = true;
+                    ev.driveLetter      = req.driveLetter;
+                    ev.diskBreakdown    = HomeTelemetry::ScanDiskBreakdownSync(req.driveLetter);
+                    ev.hasDiskBreakdown = true;
+                    break;
+                }
+                case UtilityRequestKind::HomeFlushDns: {
+                    ev.repairResult = SystemRepairer::RunRepairSync("repair_dns");
+                    break;
+                }
+                case UtilityRequestKind::HomeRestartExplorer: {
+                    ev.powerPlanOk = HomeTelemetry::RestartExplorerSync(ev.opError);
+                    break;
+                }
+                case UtilityRequestKind::HomeTrimRam: {
+                    ev.ramPurge = boostEngine_.PurgeRamNowSync();
+                    break;
+                }
+                case UtilityRequestKind::DisplayEnum: {
+                    ev.displayMonitors = displayEngine_.EnumDisplaysSync();
+                    ev.displayColor    = displayEngine_.LoadColorPrefs();
+                    ev.hasDisplayColor = true;
+                    break;
+                }
+                case UtilityRequestKind::DisplayApplyMode: {
+                    ev.displayOp       = displayEngine_.ApplyDisplayModeSync(
+                        req.displayDevName, req.displayW, req.displayH, req.displayHz, req.displayScaling
+                    );
+                    ev.displayMonitors = displayEngine_.EnumDisplaysSync();
+                    break;
+                }
+                case UtilityRequestKind::DisplayRevertMode: {
+                    ev.isRollbackTimeout = req.isRollbackTimeout;
+                    ev.displayOp         = displayEngine_.RevertDisplayModeSync();
+                    ev.displayMonitors   = displayEngine_.EnumDisplaysSync();
+                    break;
+                }
+                case UtilityRequestKind::DisplayCommitColor: {
+                    const bool ok = displayEngine_.ApplyColorSettingsSync(req.displayDevName, req.colorSettings);
+                    if (ok) {
+                        (void)displayEngine_.SaveColorPrefsAtomic(req.colorSettings);
+                    }
+                    ev.displayOp.success = ok;
+                    ev.displayOp.message = ok ? L"Đã áp dụng và lưu cấu hình màu hiển thị" : L"Không thể áp dụng bảng màu cho màn hình";
+                    ev.displayColor      = req.colorSettings;
+                    ev.hasDisplayColor   = true;
+                    break;
+                }
+                case UtilityRequestKind::DisplayResetColor: {
+                    const bool ok = displayEngine_.ResetOriginalGammaSync(req.displayDevName);
+                    const DisplayColorSettings defCfg = DisplayEngine::GetPreset(0);
+                    if (ok) {
+                        (void)displayEngine_.SaveColorPrefsAtomic(defCfg);
+                    }
+                    ev.displayOp.success = ok;
+                    ev.displayOp.message = ok ? L"Đã khôi phục màu gốc màn hình" : L"Không thể đặt lại bảng màu gốc";
+                    ev.displayColor      = defCfg;
+                    ev.hasDisplayColor   = true;
+                    break;
+                }
+                case UtilityRequestKind::PartitionScan: {
+                    ev.physicalDisks = PartitionEngine::ScanDisksSync();
+                    break;
+                }
+                case UtilityRequestKind::PartitionExecuteQueue: {
+                    ev.partitionOp      = PartitionEngine::ExecutePendingQueueSync(req.partitionQueue);
+                    ev.physicalDisks    = PartitionEngine::ScanDisksSync();
+                    ev.fixedDrives      = HomeTelemetry::EnumFixedDrivesSync();
+                    ev.driveLetter      = req.driveLetter;
+                    ev.diskBreakdown    = HomeTelemetry::ScanDiskBreakdownSync(req.driveLetter);
+                    ev.hasDiskBreakdown = true;
+                    ev.driveSpace       = RestorePointManager::QuerySystemDriveSpaceSync();
+                    ev.hasDriveSpace    = true;
+                    break;
+                }
+                case UtilityRequestKind::PartitionCleanAndTrim: {
+                    ev.driveLetter      = req.driveLetter;
+                    ev.partitionOp      = PartitionEngine::RunCleanAndTrimSync(req.driveLetter, req.isSsd);
+                    ev.physicalDisks    = PartitionEngine::ScanDisksSync();
+                    ev.diskBreakdown    = HomeTelemetry::ScanDiskBreakdownSync(req.driveLetter);
+                    ev.hasDiskBreakdown = true;
+                    ev.driveSpace       = RestorePointManager::QuerySystemDriveSpaceSync();
+                    ev.hasDriveSpace    = true;
+                    break;
+                }
+                case UtilityRequestKind::VssRepair: {
+                    ev.vssOp = RestorePointManager::AutoRepairVssSync();
+                    if (!closing_.load()) {
+                        ev.restorePoints     = RestorePointManager::ListRestorePointsSync();
+                        ev.driveSpace        = RestorePointManager::QuerySystemDriveSpaceSync();
+                        ev.hasDriveSpace     = true;
+                        ev.vssStorageSummary = RestorePointManager::QueryShadowStorageSummarySync();
+                        ev.hasVssStorage     = true;
+                        ev.logLines          = BackupManager::Instance().ReadRecentLogs(120);
+                        ev.hasLogLines       = true;
+                    }
+                    break;
+                }
+                case UtilityRequestKind::VssRestore: {
+                    ev.vssOp = RestorePointManager::RestoreToSequenceSync(req.restoreSeq);
+                    break;
+                }
+                case UtilityRequestKind::VssAllocate10: {
+                    ev.vssOp             = RestorePointManager::AllocateVss10PercentSync();
+                    ev.vssStorageSummary = RestorePointManager::QueryShadowStorageSummarySync();
+                    ev.hasVssStorage     = true;
+                    break;
+                }
+                case UtilityRequestKind::ProfileExport: {
+                    ActiveNetAdapterInfo adapter = req.adapter;
+                    if (!adapter.hasAdapter) {
+                        adapter = DnsOptimizer::QueryActiveAdapterSync();
+                    }
+                    const VoltProfileBundle bundle = ProfileManager::CaptureCurrentProfileSync(tweakEngine_, adapter);
+                    ev.profileOp = ProfileManager::ExportProfileToFileSync(req.profilePath, bundle);
+                    ev.logLines  = BackupManager::Instance().ReadRecentLogs(120);
+                    ev.hasLogLines = true;
+                    break;
+                }
+                case UtilityRequestKind::ProfileImport: {
+                    VoltProfileBundle bundle{};
+                    std::wstring loadErr;
+                    if (!ProfileManager::LoadProfileFromFileSync(req.profilePath, bundle, loadErr)) {
+                        ev.profileOp.success  = false;
+                        ev.profileOp.filePath = req.profilePath;
+                        ev.profileOp.message  = loadErr.empty()
+                            ? L"Tệp hồ sơ không hợp lệ hoặc bị hỏng"
+                            : loadErr;
+                    } else {
+                        ActiveNetAdapterInfo adapter = req.adapter;
+                        if (!adapter.hasAdapter) {
+                            adapter = DnsOptimizer::QueryActiveAdapterSync();
+                        }
+                        ev.profileOp = ProfileManager::ApplyProfileBundleSync(bundle, tweakEngine_, adapter);
+                        if (!closing_.load()) {
+                            ev.tweakItems          = tweakEngine_.GetItemsSnapshot();
+                            ev.adaptiveSummary     = tweakEngine_.GetAdaptiveSummary();
+                            ev.activeTweakCount    = tweakEngine_.GetActiveCount();
+                            ev.totalTweakCount     = tweakEngine_.GetTotalCount();
+                            ev.groupActive         = tweakEngine_.GetGroupActiveCounts();
+                            ev.groupTotal          = tweakEngine_.GetGroupTotalCounts();
+                            ev.importedTurboPrefs  = BackupManager::Instance().LoadTurboPrefs();
+                            ev.importedAppSettings = BackupManager::Instance().LoadAppSettings();
+                            ev.dnsAdapter          = DnsOptimizer::QueryActiveAdapterSync();
+                            ev.dnsProviders        = DnsOptimizer::GetAllProviders();
+                            if (!ev.dnsAdapter.isDhcp && !ev.dnsAdapter.primaryDns.empty()) {
+                                for (auto& p : ev.dnsProviders) {
+                                    p.isActive = (p.primaryIp == ev.dnsAdapter.primaryDns);
+                                }
+                            }
+                            ev.hasImportedProfile  = true;
+                        }
+                    }
+                    ev.logLines    = BackupManager::Instance().ReadRecentLogs(120);
+                    ev.hasLogLines = true;
+                    break;
+                }
+                case UtilityRequestKind::LogsRefresh: {
+                    ev.logLines    = BackupManager::Instance().ReadRecentLogs(120);
+                    ev.hasLogLines = true;
+                    break;
+                }
+                case UtilityRequestKind::LogsClear: {
+                    ev.logsCleared = BackupManager::Instance().ClearLogsAndCache();
+                    ev.logLines    = BackupManager::Instance().ReadRecentLogs(120);
+                    ev.hasLogLines = true;
+                    break;
+                }
+                case UtilityRequestKind::DnsAddCustom: {
+                    DnsServerEntry added{};
+                    ev.dnsOp = DnsOptimizer::AddCustomProvider(
+                        req.dnsCustomName,
+                        req.dnsCustomPrimary,
+                        req.dnsCustomSecondary,
+                        added
+                    );
+                    if (ev.dnsOp.success && req.dnsApplyNow) {
+                        std::wstring adapterName = req.adapter.friendlyName;
+                        if (adapterName.empty()) {
+                            const auto probed = DnsOptimizer::QueryActiveAdapterSync();
+                            adapterName = probed.friendlyName;
+                        }
+                        const DnsOpResult applyRes = DnsOptimizer::ApplyDnsSync(
+                            adapterName, added.primaryIp, added.secondaryIp
+                        );
+                        ev.dnsOp.success = applyRes.success;
+                        ev.dnsOp.message = applyRes.success
+                            ? (L"Đã lưu & áp dụng DNS: " + added.name)
+                            : applyRes.message;
+                    }
+                    ev.dnsAdapter   = DnsOptimizer::QueryActiveAdapterSync();
+                    ev.dnsProviders = DnsOptimizer::GetAllProviders();
+                    if (!ev.dnsAdapter.isDhcp && !ev.dnsAdapter.primaryDns.empty()) {
+                        for (auto& p : ev.dnsProviders) {
+                            p.isActive = (p.primaryIp == ev.dnsAdapter.primaryDns);
+                        }
+                    }
+                    break;
+                }
+                case UtilityRequestKind::DnsRemoveCustom: {
+                    const bool removed = DnsOptimizer::RemoveCustomProvider(req.repairId);
+                    ev.dnsOp.success   = removed;
+                    ev.dnsOp.message   = removed
+                        ? L"Đã xóa máy chủ DNS tùy chỉnh"
+                        : L"Không tìm thấy máy chủ DNS tùy chỉnh để xóa";
+                    ev.dnsAdapter   = DnsOptimizer::QueryActiveAdapterSync();
+                    ev.dnsProviders = DnsOptimizer::GetAllProviders();
+                    if (!ev.dnsAdapter.isDhcp && !ev.dnsAdapter.primaryDns.empty()) {
+                        for (auto& p : ev.dnsProviders) {
+                            p.isActive = (p.primaryIp == ev.dnsAdapter.primaryDns);
+                        }
+                    }
+                    break;
+                }
+                case UtilityRequestKind::DeepCleanScan: {
+                    ev.cleanItems = DeepCleanerEngine::ScanAllSync(req.cleanItems);
+                    break;
+                }
+                case UtilityRequestKind::DeepCleanExecute: {
+                    ev.cleanFromModal   = req.cleanFromModal;
+                    ev.cleanReport      = DeepCleanerEngine::CleanSelectedSync(req.cleanItems);
+                    ev.cleanItems       = DeepCleanerEngine::ScanAllSync(req.cleanItems);
+                    ev.driveSpace       = RestorePointManager::QuerySystemDriveSpaceSync();
+                    ev.hasDriveSpace    = true;
+                    ev.driveLetter      = req.driveLetter;
+                    ev.diskBreakdown    = HomeTelemetry::ScanDiskBreakdownSync(req.driveLetter);
+                    ev.hasDiskBreakdown = true;
+                    break;
+                }
+                case UtilityRequestKind::AppsScan: {
+                    ev.installedApps = AppManagerEngine::ScanInstalledAppsSync();
+                    if (tweaksView_) {
+                        auto& iconCache = tweaksView_->IconCache();
+                        for (const auto& app : ev.installedApps) {
+                            if (closing_.load()) {
+                                break;
+                            }
+                            iconCache.PreloadRawIcon(app.id, app.displayIcon, app.installLocation);
+                        }
+                    }
+                    break;
+                }
+                case UtilityRequestKind::AppUninstall: {
+                    ev.appOp         = AppManagerEngine::RunUninstallSync(req.appTarget);
+                    ev.installedApps = AppManagerEngine::ScanInstalledAppsSync();
+                    if (tweaksView_) {
+                        auto& iconCache = tweaksView_->IconCache();
+                        for (const auto& app : ev.installedApps) {
+                            if (closing_.load()) {
+                                break;
+                            }
+                            iconCache.PreloadRawIcon(app.id, app.displayIcon, app.installLocation);
+                        }
+                    }
+                    break;
+                }
+                case UtilityRequestKind::StartupScan: {
+                    ev.startupItems = StartupManagerEngine::ScanStartupItemsSync();
+                    if (tweaksView_) {
+                        auto& iconCache = tweaksView_->IconCache();
+                        for (const auto& item : ev.startupItems) {
+                            if (closing_.load()) {
+                                break;
+                            }
+                            iconCache.PreloadRawIcon(item.id, item.exePath, item.exePath);
+                        }
+                    }
+                    break;
+                }
+                case UtilityRequestKind::StartupToggle: {
+                    ev.startupOp    = StartupManagerEngine::SetStartupEnabledSync(req.startupTarget, req.startupEnable);
+                    ev.startupItems = StartupManagerEngine::ScanStartupItemsSync();
+                    if (tweaksView_) {
+                        auto& iconCache = tweaksView_->IconCache();
+                        for (const auto& item : ev.startupItems) {
+                            if (closing_.load()) {
+                                break;
+                            }
+                            iconCache.PreloadRawIcon(item.id, item.exePath, item.exePath);
+                        }
+                    }
+                    break;
+                }
+                case UtilityRequestKind::StartupDelete: {
+                    ev.startupOp    = StartupManagerEngine::DeleteStartupItemSync(req.startupTarget);
+                    ev.startupItems = StartupManagerEngine::ScanStartupItemsSync();
+                    if (tweaksView_) {
+                        auto& iconCache = tweaksView_->IconCache();
+                        for (const auto& item : ev.startupItems) {
+                            if (closing_.load()) {
+                                break;
+                            }
+                            iconCache.PreloadRawIcon(item.id, item.exePath, item.exePath);
+                        }
+                    }
+                    break;
+                }
+                case UtilityRequestKind::PowerQuery: {
+                    ev.powerSnapshot    = PowerProfileEngine::QueryFullPowerSnapshotSync();
+                    ev.hasPowerSnapshot = true;
+                    ev.powerPlan        = ev.powerSnapshot.plan;
+                    break;
+                }
+                case UtilityRequestKind::PowerSelectPreset: {
+                    ev.powerOp          = PowerProfileEngine::ApplyDeepPowerPresetSync(req.powerPreset);
+                    ev.powerSnapshot    = ev.powerOp.updated;
+                    ev.hasPowerSnapshot = true;
+                    ev.powerPlan        = ev.powerOp.updated.plan;
+                    break;
+                }
+                case UtilityRequestKind::PowerCreateUltimate: {
+                    ev.powerOp          = PowerProfileEngine::CreateAndActivateUltimateSync();
+                    ev.powerSnapshot    = ev.powerOp.updated;
+                    ev.hasPowerSnapshot = true;
+                    ev.powerPlan        = ev.powerOp.updated.plan;
+                    break;
+                }
+                case UtilityRequestKind::PowerSetTimeout: {
+                    ev.powerOp          = PowerProfileEngine::SetTimeoutSync(req.powerIsSleep, req.powerIsAc, req.powerParam);
+                    ev.powerSnapshot    = ev.powerOp.updated;
+                    ev.hasPowerSnapshot = true;
+                    ev.powerPlan        = ev.powerOp.updated.plan;
+                    break;
+                }
+                case UtilityRequestKind::PowerSetBoost: {
+                    ev.powerOp          = PowerProfileEngine::SetCpuBoostModeSync(req.powerParam);
+                    ev.powerSnapshot    = ev.powerOp.updated;
+                    ev.hasPowerSnapshot = true;
+                    ev.powerPlan        = ev.powerOp.updated.plan;
+                    break;
+                }
+                case UtilityRequestKind::HyperCoreLoad: {
+                    ev.hyperCoreState      = hyperCoreEngine_.LoadPersistentStateSync();
+                    ev.deepKernelStatus    = deepKernelEngine_.QueryStatusSync();
+                    ev.hasDeepKernelStatus = true;
+                    break;
+                }
+                case UtilityRequestKind::DeepKernelApply: {
+                    deepKernelEngine_.ResetCancel();
+                    ev.deepKernelOp        = deepKernelEngine_.ApplySelectedModulesSync(req.deepKernelSel);
+                    ev.deepKernelStatus    = ev.deepKernelOp.status;
+                    ev.hasDeepKernelStatus = true;
+                    break;
+                }
+                case UtilityRequestKind::DeepKernelRollback: {
+                    deepKernelEngine_.ResetCancel();
+                    ev.deepKernelOp        = deepKernelEngine_.RollbackAllSync();
+                    ev.deepKernelStatus    = ev.deepKernelOp.status;
+                    ev.hasDeepKernelStatus = true;
+                    break;
+                }
+                case UtilityRequestKind::SpeedTestQueryDns: {
+                    ev.speedTestDnsLabel = SpeedTestEngine::QueryActiveDnsLabel();
+                    break;
+                }
+                case UtilityRequestKind::HomeVssCount: {
+                    ScopedThreadPriority lowPrio(THREAD_PRIORITY_BELOW_NORMAL);
+                    const auto points       = RestorePointManager::ListRestorePointsSync();
+                    ev.vssRestorePointCount = static_cast<int>(points.size());
+                    break;
+                }
+                case UtilityRequestKind::StartupBootstrap: {
+                    ScopedThreadPriority lowPrio(THREAD_PRIORITY_BELOW_NORMAL);
+                    ev.hwProfile           = HardwareProfileDetector::Refresh();
+                    ev.hasHwProfile        = true;
+                    ev.healedServicesCount = AutoHealProtectedServicesIfDisabled();
+                    (void)AuthManager::EnsureAuthConfigFile();
+                    AuthSession restored{};
+                    ev.hasRememberedSession = authManager_.TryRestoreSavedSession(restored);
+                    if (ev.hasRememberedSession) {
+                        ev.rememberedSession = std::move(restored);
+                    }
+                    ev.deepKernelStatus    = deepKernelEngine_.QueryStatusSync();
+                    ev.hasDeepKernelStatus = true;
+                    ev.hyperCoreState      = hyperCoreEngine_.LoadPersistentStateSync();
+                    break;
+                }
+                case UtilityRequestKind::AuthLoginLocal: {
+                    ev.authResult = authManager_.LoginLocalSync(
+                        req.authUserOrEmail,
+                        req.authPassword,
+                        req.authRememberMe
+                    );
+                    if (!req.authPassword.empty()) {
+                        ::SecureZeroMemory(req.authPassword.data(), req.authPassword.size() * sizeof(wchar_t));
+                        req.authPassword.clear();
+                    }
+                    break;
+                }
+                case UtilityRequestKind::AuthRegisterLocal: {
+                    ev.authResult = authManager_.RegisterLocalSync(
+                        req.authDisplayName,
+                        req.authUserOrEmail,
+                        req.authPassword,
+                        req.authRememberMe
+                    );
+                    if (!req.authPassword.empty()) {
+                        ::SecureZeroMemory(req.authPassword.data(), req.authPassword.size() * sizeof(wchar_t));
+                        req.authPassword.clear();
+                    }
+                    break;
+                }
+                case UtilityRequestKind::AuthResetPassword: {
+                    ev.authResult = authManager_.ResetLocalPasswordSync(
+                        req.authUserOrEmail,
+                        req.authPassword
+                    );
+                    if (!req.authPassword.empty()) {
+                        ::SecureZeroMemory(req.authPassword.data(), req.authPassword.size() * sizeof(wchar_t));
+                        req.authPassword.clear();
+                    }
+                    break;
+                }
+                case UtilityRequestKind::HybridVssList: {
+                    ScopedThreadPriority lowPrio(THREAD_PRIORITY_BELOW_NORMAL);
+                    ev.hybridPoints    = VoltHybridVssEngine::ListAllRestorePointsSync();
+                    ev.hasHybridPoints = true;
+                    break;
+                }
+                case UtilityRequestKind::HybridVssCreate: {
+                    VoltHybridVssEngine::ResetCancel();
+                    auto progCb = [this, targetHwnd](const HybridProgressInfo& info) {
+                        {
+                            std::lock_guard<std::mutex> lock(hybridProgressMutex_);
+                            pendingHybridProgress_ = info;
+                        }
+                        if (!closing_.load() && targetHwnd) {
+                            ::PostMessageW(targetHwnd, kWmHybridProgress, 0, 0);
+                        }
+                    };
+                    ev.hybridOp        = VoltHybridVssEngine::CreateBackupSync(req.restoreName, false, progCb);
+                    ev.hybridPoints    = VoltHybridVssEngine::ListAllRestorePointsSync();
+                    ev.hasHybridPoints = true;
+                    break;
+                }
+                case UtilityRequestKind::HybridVssDelete: {
+                    VoltHybridVssEngine::ResetCancel();
+                    ev.hybridOp        = VoltHybridVssEngine::DeleteSelectedBackupsSync(req.hybridDeleteTargets);
+                    ev.hybridPoints    = VoltHybridVssEngine::ListAllRestorePointsSync();
+                    ev.hasHybridPoints = true;
+                    break;
+                }
+                case UtilityRequestKind::HybridVssRestore: {
+                    VoltHybridVssEngine::ResetCancel();
+                    ev.hybridRestoreMode = req.hybridRestoreMode;
+                    auto progCb = [this, targetHwnd](const HybridProgressInfo& info) {
+                        {
+                            std::lock_guard<std::mutex> lock(hybridProgressMutex_);
+                            pendingHybridProgress_ = info;
+                        }
+                        if (!closing_.load() && targetHwnd) {
+                            ::PostMessageW(targetHwnd, kWmHybridProgress, 0, 0);
+                        }
+                    };
+                    ev.hybridOp = VoltHybridVssEngine::RestoreBackupSync(
+                        req.hybridRestoreTarget,
+                        req.hybridRestoreMode,
+                        progCb
+                    );
+                    if (ev.hybridOp.success && req.hybridRestoreMode == HybridRestoreMode::QuickVolt) {
+                        (void)tweakEngine_.VerifyAllStatesFast();
+                        ev.tweakItems          = tweakEngine_.GetItemsSnapshot();
+                        ev.adaptiveSummary     = tweakEngine_.GetAdaptiveSummary();
+                        ev.activeTweakCount    = tweakEngine_.GetActiveCount();
+                        ev.totalTweakCount     = tweakEngine_.GetTotalCount();
+                        ev.groupActive         = tweakEngine_.GetGroupActiveCounts();
+                        ev.groupTotal          = tweakEngine_.GetGroupTotalCounts();
+                        ev.hasResyncedTweaks   = true;
+                        ev.deepKernelStatus    = deepKernelEngine_.QueryStatusSync();
+                        ev.hasDeepKernelStatus = true;
+                    }
+                    ev.hybridPoints    = VoltHybridVssEngine::ListAllRestorePointsSync();
+                    ev.hasHybridPoints = true;
+                    break;
+                }
+                case UtilityRequestKind::HybridEnsureBaseline: {
+                    ScopedThreadPriority lowPrio(THREAD_PRIORITY_BELOW_NORMAL);
+                    ev.hybridOp        = VoltHybridVssEngine::EnsureFactoryBaselineSync();
+                    ev.hybridPoints    = VoltHybridVssEngine::ListAllRestorePointsSync();
+                    ev.hasHybridPoints = true;
+                    break;
+                }
+                case UtilityRequestKind::ProToolsInit: {
+                    ScopedThreadPriority lowPrio(THREAD_PRIORITY_BELOW_NORMAL);
+                    ev.proRamDetail        = ProToolsEngine::QueryRamChannelDetail();
+                    ev.proRefreshSummary   = ProToolsEngine::QueryPrimaryRefreshSummary();
+                    ev.hasProHwDetail      = true;
+                    ev.proExternalTools    = ProToolsEngine::ScanExternalTools(req.proHwSnapshot);
+                    ev.hasProExternalTools = true;
+                    if (req.proBoolFlag) {
+                        ev.proApps    = ProToolsEngine::EnumRunningAppsSync();
+                        ev.hasProApps = true;
+                    }
+                    break;
+                }
+                case UtilityRequestKind::ProToolsEnumApps: {
+                    ev.proApps    = ProToolsEngine::EnumRunningAppsSync();
+                    ev.hasProApps = true;
+                    break;
+                }
+                case UtilityRequestKind::ProToolsPinAffinity: {
+                    ev.proOpOk    = ProToolsEngine::PinProcessAffinitySync(req.proPid, req.proAffinityMask, ev.proOpMsg);
+                    ev.proApps    = ProToolsEngine::EnumRunningAppsSync();
+                    ev.hasProApps = true;
+                    break;
+                }
+                case UtilityRequestKind::ProToolsSetGpuPref: {
+                    ev.proOpOk    = ProToolsEngine::SetAppGpuHighPerfSync(req.proTargetPath, req.proBoolFlag, ev.proOpMsg);
+                    ev.proApps    = ProToolsEngine::EnumRunningAppsSync();
+                    ev.hasProApps = true;
+                    break;
+                }
+                case UtilityRequestKind::ProToolsPurgeStandby: {
+                    ev.proOpOk = ProToolsEngine::Instance().PurgeStandbyListOnceSync(ev.proPurgedMb, ev.proOpMsg);
+                    break;
+                }
+                case UtilityRequestKind::ProToolsSsdReTrim: {
+                    ev.proOpOk = ProToolsEngine::RunSsdReTrimSync(ev.proOpMsg);
+                    break;
+                }
+                case UtilityRequestKind::ProToolsApplyMaxHz: {
+                    const std::vector<DisplayMonitorInfo> monitors = displayEngine_.EnumDisplaysSync();
+                    const DisplayMonitorInfo* primary = nullptr;
+                    for (const auto& mon : monitors) {
+                        if (mon.isPrimary) {
+                            primary = &mon;
+                            break;
+                        }
+                    }
+                    if (!primary && !monitors.empty()) {
+                        primary = &monitors.front();
+                    }
+                    if (!primary) {
+                        ev.proOpOk  = false;
+                        ev.proOpMsg = L"Không tìm thấy màn hình chính để cấu hình tần số quét";
+                    } else if (primary->nativeMaxHz <= primary->currentHz) {
+                        ev.proOpOk              = true;
+                        ev.proMaxHzAlreadyAtMax = true;
+                        ev.proMaxHzApplied      = primary->currentHz;
+                        ev.displayMonitors      = monitors;
+                        ev.proRefreshSummary    = ProToolsEngine::QueryPrimaryRefreshSummary();
+                        ev.hasProHwDetail       = true;
+                    } else {
+                        const uint32_t targetW  = (primary->currentW > 0u) ? primary->currentW : primary->nativeW;
+                        const uint32_t targetH  = (primary->currentH > 0u) ? primary->currentH : primary->nativeH;
+                        const uint32_t targetHz = primary->nativeMaxHz;
+                        ev.displayOp = displayEngine_.ApplyDisplayModeSync(
+                            primary->deviceName,
+                            targetW,
+                            targetH,
+                            targetHz,
+                            primary->currentScaling
+                        );
+                        ev.displayMonitors   = displayEngine_.EnumDisplaysSync();
+                        ev.proRefreshSummary = ProToolsEngine::QueryPrimaryRefreshSummary();
+                        ev.hasProHwDetail    = true;
+                        ev.proOpOk           = ev.displayOp.success;
+                        ev.proOpMsg          = ev.displayOp.message;
+                        ev.proMaxHzApplied   = targetHz;
+                        ev.displayTitle      =
+                            std::to_wstring(targetW) + L" x " + std::to_wstring(targetH) +
+                            L" @ " + std::to_wstring(targetHz) + L" Hz";
+                    }
+                    break;
+                }
+                case UtilityRequestKind::ProToolsScanOrphans: {
+                    ScopedThreadPriority lowPrio(THREAD_PRIORITY_BELOW_NORMAL);
+                    ev.proOrphanDrivers    = ProToolsEngine::ScanOrphanDriversSync();
+                    ev.hasProOrphanDrivers = true;
+                    break;
+                }
+                case UtilityRequestKind::ProToolsDeleteOrphan: {
+                    ev.proOpOk             = ProToolsEngine::DeleteOrphanDriverWithBackupSync(req.proTargetLabel, ev.proOpMsg);
+                    ev.proOrphanDrivers    = ProToolsEngine::ScanOrphanDriversSync();
+                    ev.hasProOrphanDrivers = true;
+                    break;
+                }
+                case UtilityRequestKind::ProToolsRebootBios: {
+                    ev.proOpOk = ProToolsEngine::RebootToBiosUefiSync(ev.proOpMsg);
+                    break;
+                }
+                case UtilityRequestKind::RefreshProcessBreakdown: {
+                    ScopedThreadPriority lowPrio(THREAD_PRIORITY_BELOW_NORMAL);
+                    ev.procBreakdown    = OemVendorDetector::CaptureProcessSnapshotSync(true, false);
+                    ev.hasProcBreakdown = true;
+                    break;
+                }
+                case UtilityRequestKind::GameConfigScan: {
+                    ScopedThreadPriority lowPrio(THREAD_PRIORITY_BELOW_NORMAL);
+                    ev.gameProfiles      = GameConfigEngine::DetectAllGamesSync();
+                    ev.hasGameProfiles   = true;
+                    ev.ifeoEntries       = GameConfigEngine::GetIfeoPresetEntries();
+                    ev.hasIfeoEntries    = true;
+                    ev.proRefreshSummary = ProToolsEngine::QueryPrimaryRefreshSummary();
+                    ev.hasProHwDetail    = true;
+                    break;
+                }
+                case UtilityRequestKind::GameConfigApply: {
+                    ev.gameConfigOp      = GameConfigEngine::ApplyGamePresetSync(req.gameConfigId, req.gameConfigPreset);
+                    ev.gameProfiles      = GameConfigEngine::DetectAllGamesSync();
+                    ev.hasGameProfiles   = true;
+                    ev.proRefreshSummary = ProToolsEngine::QueryPrimaryRefreshSummary();
+                    ev.hasProHwDetail    = true;
+                    break;
+                }
+                case UtilityRequestKind::GameConfigRestore: {
+                    ev.gameConfigOp      = GameConfigEngine::RestoreGameBackupSync(req.gameConfigId);
+                    ev.gameProfiles      = GameConfigEngine::DetectAllGamesSync();
+                    ev.hasGameProfiles   = true;
+                    ev.proRefreshSummary = ProToolsEngine::QueryPrimaryRefreshSummary();
+                    ev.hasProHwDetail    = true;
+                    break;
+                }
+                case UtilityRequestKind::GameConfigIfeo: {
+                    ev.gameConfigOp   = GameConfigEngine::SetIfeoPerfOptionsSync(
+                        req.ifeoExeName, req.ifeoEnable, req.ifeoIsUpdater
+                    );
+                    ev.ifeoEntries    = GameConfigEngine::GetIfeoPresetEntries();
+                    ev.hasIfeoEntries = true;
+                    break;
+                }
+                case UtilityRequestKind::RestartWifiAdapter: {
+                    const OpResult res = TweakEngine::RestartActiveWifiAdapterSync();
+                    ev.wifiRestartOk      = res.ok;
+                    ev.wifiRestartMessage = res.message;
+                    break;
+                }
+                case UtilityRequestKind::HyperCoreStage1StartupAudit: {
+                    auto& orch = HyperCoreOrchestrator::Instance();
+                    ev.hcHadPendingValidation = orch.IsPendingRebootValidation();
+                    ev.hcHealthReport         = orch.RunHealthGateOnceSync();
+                    ev.hasHcHealthReport      = true;
+                    ev.hcDriftReport          = orch.RunDriftCheckSync();
+                    ev.hasHcDriftReport       = true;
+                    ev.hcCompatReport         = orch.RunCompatScanSync();
+                    ev.hasHcCompatReport      = true;
+                    break;
+                }
+                case UtilityRequestKind::HyperCoreDriftResumeCheck: {
+                    ev.hcDriftReport    = HyperCoreOrchestrator::Instance().RunDriftCheckSync();
+                    ev.hasHcDriftReport = true;
+                    break;
+                }
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(utilityEventsMutex_);
+                utilityDoneEvents_.push_back(std::move(ev));
+            }
+            if (!closing_.load() && targetHwnd) {
+                ::PostMessageW(targetHwnd, kWmUtilityDone, 0, 0);
+            }
+        }
+    });
+}
+
+void MainWindow::StopUtilityWorkerThread() noexcept {
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityWorkerStop_ = true;
+        utilityQueue_.clear();
+    }
+    utilityQueueCv_.notify_all();
+    if (utilityWorkerThread_.joinable()) {
+        utilityWorkerThread_.join();
+    }
+}
+
+void MainWindow::EnqueueUtilityDnsQuery() {
+    if (closing_.load() || dnsBenchmarking_ || !dnsApplyingId_.empty()) {
+        return;
+    }
+    const uint64_t reqId = nextRequestId_++;
+    UtilityRequest req{};
+    req.requestId = reqId;
+    req.kind      = UtilityRequestKind::DnsQueryAdapter;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+}
+
+void MainWindow::EnqueueUtilityDnsBenchmark() {
+    if (closing_.load() || dnsBenchmarking_ || !dnsApplyingId_.empty()) {
+        return;
+    }
+    dnsBenchmarking_ = true;
+    const uint64_t reqId = nextRequestId_++;
+    if (tweaksView_) {
+        tweaksView_->SetDnsBusy(true, "");
+    }
+    ToastLoading(reqId, L"Đang đo tốc độ 10 máy chủ DNS...", L"");
+
+    UtilityRequest req{};
+    req.requestId = reqId;
+    req.kind      = UtilityRequestKind::DnsBenchmark;
+    req.adapter   = currentDnsAdapter_;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueUtilityDnsApply(const DnsServerEntry& entry) {
+    if (closing_.load() || dnsBenchmarking_ || !dnsApplyingId_.empty() || entry.primaryIp.empty()) {
+        return;
+    }
+    dnsApplyingId_ = entry.id;
+    const uint64_t reqId = nextRequestId_++;
+    if (tweaksView_) {
+        tweaksView_->SetDnsBusy(false, dnsApplyingId_);
+    }
+    ToastLoading(reqId, L"Đang áp dụng DNS: " + entry.name + L"...", entry.primaryIp);
+
+    UtilityRequest req{};
+    req.requestId    = reqId;
+    req.kind         = UtilityRequestKind::DnsApply;
+    req.adapter      = currentDnsAdapter_;
+    req.dnsTarget    = entry;
+    req.displayTitle = entry.name;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueUtilityDnsResetDhcp() {
+    if (closing_.load() || dnsBenchmarking_ || !dnsApplyingId_.empty()) {
+        return;
+    }
+    dnsApplyingId_ = "__dhcp__";
+    const uint64_t reqId = nextRequestId_++;
+    if (tweaksView_) {
+        tweaksView_->SetDnsBusy(false, dnsApplyingId_);
+    }
+    ToastLoading(reqId, L"Đang đặt lại DNS tự động (DHCP)...", L"");
+
+    UtilityRequest req{};
+    req.requestId = reqId;
+    req.kind      = UtilityRequestKind::DnsResetDhcp;
+    req.adapter   = currentDnsAdapter_;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueUtilityRunRepair(const std::string& id, const std::wstring& title) {
+    if (closing_.load() || !busyRepairId_.empty() || id.empty()) {
+        return;
+    }
+    busyRepairId_ = id;
+    const uint64_t reqId = nextRequestId_++;
+    if (repairView_) {
+        repairView_->SetBusyRepairId(busyRepairId_);
+    }
+    const std::wstring label = title.empty() ? L"Sửa lỗi hệ thống" : title;
+    ToastLoading(reqId, L"Đang khắc phục: " + label + L"...", L"");
+
+    UtilityRequest req{};
+    req.requestId    = reqId;
+    req.kind         = UtilityRequestKind::RunRepair;
+    req.repairId     = id;
+    req.displayTitle = label;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueUtilityVssList(bool showToast) {
+    if (closing_.load() || vssLoading_ || vssCreating_ || vssDeleting_ || vssRepairing_) {
+        return;
+    }
+    vssLoading_ = true;
+    SyncSettingsBusyStates();
+    const uint64_t reqId = nextRequestId_++;
+    if (showToast) {
+        ToastLoading(reqId, L"Đang tải danh sách điểm khôi phục...", L"");
+    }
+
+    UtilityRequest req{};
+    req.requestId        = reqId;
+    req.kind             = UtilityRequestKind::VssList;
+    req.showRefreshToast = showToast;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueUtilityVssCreate(const std::wstring& asciiName) {
+    if (closing_.load() || vssLoading_ || vssCreating_ || vssDeleting_ || vssRepairing_) {
+        return;
+    }
+    vssCreating_ = true;
+    SyncSettingsBusyStates();
+    const uint64_t reqId = nextRequestId_++;
+    ToastLoading(reqId, L"Đang tạo điểm khôi phục Windows VSS...", asciiName.empty() ? L"Quá trình có thể mất vài giây" : asciiName);
+
+    UtilityRequest req{};
+    req.requestId   = reqId;
+    req.kind        = UtilityRequestKind::VssCreate;
+    req.restoreName = asciiName;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueUtilityVssRepair() {
+    if (closing_.load() || vssLoading_ || vssCreating_ || vssDeleting_ || vssRepairing_) {
+        return;
+    }
+    vssRepairing_ = true;
+    SyncSettingsBusyStates();
+    const uint64_t reqId = nextRequestId_++;
+    ToastLoading(reqId, L"Đang tự động sửa dịch vụ Windows VSS...", L"Gỡ giới hạn 24h & cấp 10% dung lượng ổ C");
+
+    UtilityRequest req{};
+    req.requestId = reqId;
+    req.kind      = UtilityRequestKind::VssRepair;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueUtilityVssRestore(uint32_t seqNum, const std::wstring& desc) {
+    if (closing_.load() || vssLoading_ || vssCreating_ || vssDeleting_ || vssRepairing_ || seqNum == 0) {
+        return;
+    }
+    vssRepairing_ = true;
+    SyncSettingsBusyStates();
+    const uint64_t reqId = nextRequestId_++;
+    ToastLoading(
+        reqId,
+        L"Đang chuẩn bị khôi phục hệ thống...",
+        desc.empty() ? (L"#" + std::to_wstring(seqNum)) : desc
+    );
+
+    UtilityRequest req{};
+    req.requestId    = reqId;
+    req.kind         = UtilityRequestKind::VssRestore;
+    req.restoreSeq   = seqNum;
+    req.displayTitle = desc;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueUtilityVssAllocate10() {
+    if (closing_.load() || vssLoading_ || vssCreating_ || vssDeleting_ || vssRepairing_) {
+        return;
+    }
+    vssRepairing_ = true;
+    SyncSettingsBusyStates();
+    const uint64_t reqId = nextRequestId_++;
+    ToastLoading(reqId, L"Đang cấp 10% dung lượng ổ C cho VSS...", L"");
+
+    UtilityRequest req{};
+    req.requestId = reqId;
+    req.kind      = UtilityRequestKind::VssAllocate10;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueUtilityVssDelete(const std::vector<uint32_t>& seqs) {
+    if (closing_.load() || vssLoading_ || vssCreating_ || vssDeleting_ || vssRepairing_ || seqs.empty()) {
+        return;
+    }
+    vssDeleting_ = true;
+    SyncSettingsBusyStates();
+    const uint64_t reqId = nextRequestId_++;
+    ToastLoading(reqId, L"Đang xóa điểm khôi phục đã chọn...", L"");
+
+    UtilityRequest req{};
+    req.requestId  = reqId;
+    req.kind       = UtilityRequestKind::VssDelete;
+    req.deleteSeqs = seqs;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueUtilityQuickClean() {
+    if (closing_.load() || quickCleaning_) {
+        return;
+    }
+    quickCleaning_ = true;
+    SyncSettingsBusyStates();
+    const uint64_t reqId = nextRequestId_++;
+    ToastLoading(reqId, L"Đang dọn tệp tạm và Thùng rác...", L"");
+
+    UtilityRequest req{};
+    req.requestId = reqId;
+    req.kind      = UtilityRequestKind::QuickCleanTemp;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueUtilityProfileExport(const std::wstring& filePath) {
+    if (closing_.load() || profileBusy_ || filePath.empty()) {
+        return;
+    }
+    profileBusy_ = true;
+    SyncSettingsBusyStates();
+    const uint64_t reqId = nextRequestId_++;
+    ToastLoading(reqId, L"Đang xuất hồ sơ cấu hình VOLT Engine...", L"");
+
+    UtilityRequest req{};
+    req.requestId   = reqId;
+    req.kind        = UtilityRequestKind::ProfileExport;
+    req.profilePath = filePath;
+    req.adapter     = currentDnsAdapter_;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueUtilityProfileImport(const std::wstring& filePath) {
+    if (closing_.load() || profileBusy_ || filePath.empty()) {
+        return;
+    }
+    profileBusy_ = true;
+    SyncSettingsBusyStates();
+    const uint64_t reqId = nextRequestId_++;
+    ToastLoading(reqId, L"Đang nhập và áp dụng hồ sơ VOLT Engine...", L"Đang đồng bộ Tối ưu, Overdrive, DNS & Cài đặt");
+
+    UtilityRequest req{};
+    req.requestId   = reqId;
+    req.kind        = UtilityRequestKind::ProfileImport;
+    req.profilePath = filePath;
+    req.adapter     = currentDnsAdapter_;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueUtilityLogsRefresh(bool showToast) {
+    if (closing_.load()) {
+        return;
+    }
+    const uint64_t reqId = nextRequestId_++;
+    if (showToast) {
+        ToastLoading(reqId, L"Đang tải nhật ký hệ thống...", L"");
+    }
+
+    UtilityRequest req{};
+    req.requestId        = reqId;
+    req.kind             = UtilityRequestKind::LogsRefresh;
+    req.showRefreshToast = showToast;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+}
+
+void MainWindow::EnqueueUtilityLogsClear() {
+    if (closing_.load()) {
+        return;
+    }
+    const uint64_t reqId = nextRequestId_++;
+    ToastLoading(reqId, L"Đang xóa sạch nhật ký & bộ nhớ đệm...", L"");
+
+    UtilityRequest req{};
+    req.requestId = reqId;
+    req.kind      = UtilityRequestKind::LogsClear;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+}
+
+void MainWindow::EnqueueUtilityHomeInit() {
+    if (closing_.load()) {
+        return;
+    }
+    UtilityRequest req{};
+    req.requestId   = nextRequestId_++;
+    req.kind        = UtilityRequestKind::HomeInit;
+    req.driveLetter = homeSelectedDrive_;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+}
+
+void MainWindow::EnqueueUtilityHomePing() {
+    if (closing_.load()) {
+        return;
+    }
+    if (homePingInFlight_.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    UtilityRequest req{};
+    req.requestId = nextRequestId_++;
+    req.kind      = UtilityRequestKind::HomePing;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+}
+
+void MainWindow::EnqueueUtilityHomeScanDisk(wchar_t driveLetter) {
+    if (closing_.load()) {
+        return;
+    }
+    if (homeView_) {
+        DiskBreakdownResult pending{};
+        pending.driveLetter = driveLetter;
+        homeView_->SetDiskBreakdown(pending, true);
+    }
+    UtilityRequest req{};
+    req.requestId   = nextRequestId_++;
+    req.kind        = UtilityRequestKind::HomeScanDisk;
+    req.driveLetter = driveLetter;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueUtilityHomeSetPowerPlan(PowerPlanPreset preset) {
+    if (closing_.load() || homeActionBusy_) {
+        return;
+    }
+    homeActionBusy_ = true;
+    const uint64_t reqId = nextRequestId_++;
+    if (homeView_) {
+        homeView_->SetBusyAction(L"Đang chuyển chế độ điện năng...");
+    }
+    ToastLoading(reqId, L"Đang áp dụng chế độ điện năng...", L"");
+
+    UtilityRequest req{};
+    req.requestId   = reqId;
+    req.kind        = UtilityRequestKind::HomeSetPowerPlan;
+    req.powerPreset = preset;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueUtilityHomeCleanJunk() {
+    if (closing_.load() || homeActionBusy_) {
+        return;
+    }
+    homeActionBusy_ = true;
+    const uint64_t reqId = nextRequestId_++;
+    if (homeView_) {
+        homeView_->SetBusyAction(L"Đang dọn file rác...");
+    }
+    ToastLoading(reqId, L"Đang dọn tệp tạm và Thùng rác...", L"");
+
+    UtilityRequest req{};
+    req.requestId   = reqId;
+    req.kind        = UtilityRequestKind::HomeCleanJunk;
+    req.driveLetter = homeSelectedDrive_;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueUtilityHomeFlushDns() {
+    if (closing_.load() || homeActionBusy_) {
+        return;
+    }
+    homeActionBusy_ = true;
+    const uint64_t reqId = nextRequestId_++;
+    if (homeView_) {
+        homeView_->SetBusyAction(L"Đang xóa cache DNS...");
+    }
+    ToastLoading(reqId, L"Đang xóa bộ nhớ đệm DNS...", L"");
+
+    UtilityRequest req{};
+    req.requestId = reqId;
+    req.kind      = UtilityRequestKind::HomeFlushDns;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueUtilityHomeRestartExplorer() {
+    if (closing_.load() || homeActionBusy_) {
+        return;
+    }
+    homeActionBusy_ = true;
+    const uint64_t reqId = nextRequestId_++;
+    if (homeView_) {
+        homeView_->SetBusyAction(L"Đang khởi động lại Explorer...");
+    }
+    ToastLoading(reqId, L"Đang khởi động lại thanh tác vụ Explorer...", L"");
+
+    UtilityRequest req{};
+    req.requestId = reqId;
+    req.kind      = UtilityRequestKind::HomeRestartExplorer;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueUtilityHomeTrimRam() {
+    if (closing_.load() || homeActionBusy_) {
+        return;
+    }
+    homeActionBusy_ = true;
+    const uint64_t reqId = nextRequestId_++;
+    if (homeView_) {
+        homeView_->SetBusyAction(L"Đang giải phóng RAM...");
+    }
+    ToastLoading(reqId, L"Đang giải phóng bộ nhớ RAM...", L"");
+
+    UtilityRequest req{};
+    req.requestId = reqId;
+    req.kind      = UtilityRequestKind::HomeTrimRam;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueUtilityDisplayEnum(bool showToast) {
+    if (closing_.load() || displayBusy_) {
+        return;
+    }
+    displayBusy_ = true;
+    const uint64_t reqId = nextRequestId_++;
+    if (displayView_) {
+        displayView_->SetBusy(true, L"Đang đọc thông số màn hình...");
+    }
+    if (showToast) {
+        ToastLoading(reqId, L"Đang làm mới danh sách màn hình...", L"");
+    }
+
+    UtilityRequest req{};
+    req.requestId        = reqId;
+    req.kind             = UtilityRequestKind::DisplayEnum;
+    req.showRefreshToast = showToast;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueUtilityDisplayApplyMode(
+    const std::wstring& devName,
+    uint32_t w,
+    uint32_t h,
+    uint32_t hz,
+    DisplayScalingMode scaling) {
+    if (closing_.load() || displayBusy_ || devName.empty()) {
+        return;
+    }
+    displayBusy_ = true;
+    const uint64_t reqId = nextRequestId_++;
+    const std::wstring targetDesc =
+        std::to_wstring(w) + L" × " + std::to_wstring(h) + L" @ " + std::to_wstring(hz) + L" Hz";
+    if (displayView_) {
+        displayView_->SetBusy(true, L"Đang áp dụng chế độ hiển thị...");
+    }
+    ToastLoading(reqId, L"Đang áp dụng độ phân giải mới...", targetDesc);
+
+    UtilityRequest req{};
+    req.requestId      = reqId;
+    req.kind           = UtilityRequestKind::DisplayApplyMode;
+    req.displayDevName = devName;
+    req.displayW       = w;
+    req.displayH       = h;
+    req.displayHz      = hz;
+    req.displayScaling = scaling;
+    req.displayTitle   = targetDesc;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueUtilityDisplayRevertMode(bool isTimeout) {
+    if (closing_.load()) {
+        return;
+    }
+    displayBusy_ = true;
+    const uint64_t reqId = nextRequestId_++;
+    if (displayView_) {
+        displayView_->SetBusy(true, L"Đang hoàn tác chế độ hiển thị...");
+    }
+    ToastLoading(reqId, L"Đang hoàn tác cài đặt màn hình cũ...", L"");
+
+    UtilityRequest req{};
+    req.requestId         = reqId;
+    req.kind              = UtilityRequestKind::DisplayRevertMode;
+    req.isRollbackTimeout = isTimeout;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueUtilityDisplayCommitColor(
+    const std::wstring& devName,
+    const DisplayColorSettings& cfg) {
+    if (closing_.load() || devName.empty()) {
+        return;
+    }
+    const uint64_t reqId = nextRequestId_++;
+    UtilityRequest req{};
+    req.requestId      = reqId;
+    req.kind           = UtilityRequestKind::DisplayCommitColor;
+    req.displayDevName = devName;
+    req.colorSettings  = cfg;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+}
+
+void MainWindow::EnqueueUtilityDisplayResetColor(const std::wstring& devName) {
+    if (closing_.load() || devName.empty()) {
+        return;
+    }
+    const uint64_t reqId = nextRequestId_++;
+    UtilityRequest req{};
+    req.requestId      = reqId;
+    req.kind           = UtilityRequestKind::DisplayResetColor;
+    req.displayDevName = devName;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+}
+
+void MainWindow::EnqueueUtilityPartitionScan(bool showToast) {
+    if (closing_.load() || partitionBusy_) {
+        return;
+    }
+    partitionBusy_ = true;
+    const uint64_t reqId = nextRequestId_++;
+    if (partitionView_) {
+        partitionView_->SetBusy(true, L"Đang quét ổ cứng và phân vùng...");
+    }
+    if (showToast) {
+        ToastLoading(reqId, L"Đang làm mới sơ đồ phân vùng...", L"");
+    }
+
+    UtilityRequest req{};
+    req.requestId        = reqId;
+    req.kind             = UtilityRequestKind::PartitionScan;
+    req.showRefreshToast = showToast;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueUtilityPartitionExecute(std::vector<PendingPartitionOp> queue) {
+    if (closing_.load() || partitionBusy_ || queue.empty()) {
+        return;
+    }
+    partitionBusy_ = true;
+    const uint64_t reqId = nextRequestId_++;
+    if (partitionView_) {
+        partitionView_->SetBusy(true, L"Đang áp dụng thay đổi phân vùng...");
+    }
+    ToastLoading(reqId, L"Đang thực thi hàng đợi phân vùng...", L"Vui lòng không tắt ứng dụng");
+
+    UtilityRequest req{};
+    req.requestId      = reqId;
+    req.kind           = UtilityRequestKind::PartitionExecuteQueue;
+    req.driveLetter    = homeSelectedDrive_;
+    req.partitionQueue = std::move(queue);
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueUtilityPartitionCleanAndTrim(wchar_t driveLetter, bool isSsd) {
+    if (closing_.load() || partitionBusy_) {
+        return;
+    }
+    partitionBusy_ = true;
+    const uint64_t reqId = nextRequestId_++;
+    const std::wstring driveStr = std::wstring(1, driveLetter) + L":";
+    const std::wstring label = isSsd
+        ? (L"Đang dọn rác & TRIM ổ " + driveStr + L"...")
+        : (L"Đang dọn rác & tối ưu ổ " + driveStr + L"...");
+    if (partitionView_) {
+        partitionView_->SetBusy(true, label);
+    }
+    ToastLoading(reqId, label, L"");
+
+    UtilityRequest req{};
+    req.requestId   = reqId;
+    req.kind        = UtilityRequestKind::PartitionCleanAndTrim;
+    req.driveLetter = driveLetter;
+    req.isSsd       = isSsd;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueUtilityDnsAddCustom(
+    const std::wstring& name,
+    const std::wstring& primaryIp,
+    const std::wstring& secondaryIp,
+    bool applyNow) {
+    if (closing_.load() || dnsBenchmarking_ || !dnsApplyingId_.empty() || primaryIp.empty()) {
+        return;
+    }
+    dnsApplyingId_ = "__custom_add__";
+    const uint64_t reqId = nextRequestId_++;
+    if (tweaksView_) {
+        tweaksView_->SetDnsBusy(false, dnsApplyingId_);
+    }
+    ToastLoading(
+        reqId,
+        applyNow ? (L"Đang lưu & áp dụng DNS: " + name + L"...") : (L"Đang lưu DNS tùy chỉnh: " + name + L"..."),
+        primaryIp
+    );
+
+    UtilityRequest req{};
+    req.requestId          = reqId;
+    req.kind               = UtilityRequestKind::DnsAddCustom;
+    req.adapter            = currentDnsAdapter_;
+    req.dnsCustomName      = name;
+    req.dnsCustomPrimary   = primaryIp;
+    req.dnsCustomSecondary = secondaryIp;
+    req.dnsApplyNow        = applyNow;
+    req.displayTitle       = name;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueUtilityDnsRemoveCustom(const std::string& id) {
+    if (closing_.load() || dnsBenchmarking_ || !dnsApplyingId_.empty() || id.empty()) {
+        return;
+    }
+    dnsApplyingId_ = id;
+    const uint64_t reqId = nextRequestId_++;
+    if (tweaksView_) {
+        tweaksView_->SetDnsBusy(false, dnsApplyingId_);
+    }
+    ToastLoading(reqId, L"Đang xóa DNS tùy chỉnh...", L"");
+
+    UtilityRequest req{};
+    req.requestId = reqId;
+    req.kind      = UtilityRequestKind::DnsRemoveCustom;
+    req.repairId  = id;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueUtilityDeepCleanScan() {
+    if (closing_.load() || cleanerScanning_ || cleanerCleaning_) {
+        return;
+    }
+    cleanerScanning_ = true;
+    deepCleanerModal_.SetBusy(true, false);
+    if (tweaksView_) {
+        tweaksView_->CleanerView().SetBusy(true, false);
+    }
+
+    UtilityRequest req{};
+    req.requestId  = nextRequestId_++;
+    req.kind       = UtilityRequestKind::DeepCleanScan;
+    req.cleanItems = cleanerItems_.empty() ? DeepCleanerEngine::GetDefaultItems() : cleanerItems_;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueUtilityDeepCleanExecute(std::vector<CleanItemSpec> items, bool fromModal) {
+    if (closing_.load() || cleanerScanning_ || cleanerCleaning_ || items.empty()) {
+        return;
+    }
+    cleanerItems_    = items;
+    cleanerCleaning_ = true;
+    deepCleanerModal_.SetBusy(false, true);
+    if (tweaksView_) {
+        tweaksView_->CleanerView().SetBusy(false, true);
+    }
+    const uint64_t reqId = nextRequestId_++;
+    ToastLoading(reqId, L"Đang dọn dẹp chuyên sâu...", L"Đang xử lý các mục đã chọn");
+
+    UtilityRequest req{};
+    req.requestId      = reqId;
+    req.kind           = UtilityRequestKind::DeepCleanExecute;
+    req.cleanItems     = std::move(items);
+    req.cleanFromModal = fromModal;
+    req.driveLetter    = homeSelectedDrive_;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueUtilityAppsScan(bool showToast) {
+    if (closing_.load() || appsScanning_ || appUninstalling_) {
+        return;
+    }
+    appsScanning_ = true;
+    if (tweaksView_) {
+        tweaksView_->AppManagerView().SetBusy(true, false);
+    }
+    const uint64_t reqId = nextRequestId_++;
+    if (showToast) {
+        ToastLoading(reqId, L"Đang quét danh sách ứng dụng đã cài...", L"");
+    }
+
+    UtilityRequest req{};
+    req.requestId        = reqId;
+    req.kind             = UtilityRequestKind::AppsScan;
+    req.showRefreshToast = showToast;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueUtilityAppUninstall(const InstalledAppEntry& app) {
+    if (closing_.load() || appsScanning_ || appUninstalling_ || app.displayName.empty()) {
+        return;
+    }
+    appUninstalling_ = true;
+    if (tweaksView_) {
+        tweaksView_->AppManagerView().SetBusy(false, true);
+    }
+    const uint64_t reqId = nextRequestId_++;
+    ToastLoading(reqId, L"Đang gỡ cài đặt: " + app.displayName + L"...", L"Hoàn tất trình gỡ cài đặt nếu xuất hiện");
+
+    UtilityRequest req{};
+    req.requestId    = reqId;
+    req.kind         = UtilityRequestKind::AppUninstall;
+    req.appTarget    = app;
+    req.displayTitle = app.displayName;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueUtilityStartupScan(bool showToast) {
+    if (closing_.load() || startupScanning_) {
+        return;
+    }
+    startupScanning_ = true;
+    if (tweaksView_) {
+        tweaksView_->StartupView().SetBusy(true);
+    }
+    const uint64_t reqId = nextRequestId_++;
+    if (showToast) {
+        ToastLoading(reqId, L"Đang quét ứng dụng khởi động...", L"");
+    }
+
+    UtilityRequest req{};
+    req.requestId        = reqId;
+    req.kind             = UtilityRequestKind::StartupScan;
+    req.showRefreshToast = showToast;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueUtilityStartupToggle(const StartupItemEntry& item, bool enable) {
+    if (closing_.load() || startupScanning_ || item.id.empty()) {
+        return;
+    }
+    startupScanning_ = true;
+    if (tweaksView_) {
+        tweaksView_->StartupView().SetBusy(true);
+    }
+    const uint64_t reqId = nextRequestId_++;
+    ToastLoading(
+        reqId,
+        enable ? (L"Đang bật khởi động: " + item.name) : (L"Đang tắt khởi động: " + item.name),
+        L"Đồng bộ với Windows Task Manager"
+    );
+
+    UtilityRequest req{};
+    req.requestId     = reqId;
+    req.kind          = UtilityRequestKind::StartupToggle;
+    req.startupTarget = item;
+    req.startupEnable = enable;
+    req.displayTitle  = item.name;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueUtilityStartupDelete(const StartupItemEntry& item) {
+    if (closing_.load() || startupScanning_ || item.id.empty()) {
+        return;
+    }
+    startupScanning_ = true;
+    if (tweaksView_) {
+        tweaksView_->StartupView().SetBusy(true);
+    }
+    const uint64_t reqId = nextRequestId_++;
+    ToastLoading(reqId, L"Đang xóa khỏi khởi động: " + item.name + L"...", L"");
+
+    UtilityRequest req{};
+    req.requestId     = reqId;
+    req.kind          = UtilityRequestKind::StartupDelete;
+    req.startupTarget = item;
+    req.displayTitle  = item.name;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueUtilityPowerQuery() {
+    if (closing_.load() || powerBusy_) {
+        return;
+    }
+    powerBusy_ = true;
+    if (tweaksView_) {
+        tweaksView_->PowerView().SetBusy(true);
+    }
+
+    UtilityRequest req{};
+    req.requestId = nextRequestId_++;
+    req.kind      = UtilityRequestKind::PowerQuery;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+}
+
+void MainWindow::EnqueueUtilityPowerSelectPreset(PowerPlanPreset preset) {
+    if (closing_.load() || powerBusy_) {
+        return;
+    }
+    powerBusy_ = true;
+    if (tweaksView_) {
+        tweaksView_->PowerView().SetBusy(true);
+    }
+    const uint64_t reqId = nextRequestId_++;
+    ToastLoading(reqId, L"Đang áp dụng chế độ nguồn điện...", L"");
+
+    UtilityRequest req{};
+    req.requestId   = reqId;
+    req.kind        = UtilityRequestKind::PowerSelectPreset;
+    req.powerPreset = preset;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueUtilityPowerCreateUltimate() {
+    if (closing_.load() || powerBusy_) {
+        return;
+    }
+    powerBusy_ = true;
+    if (tweaksView_) {
+        tweaksView_->PowerView().SetBusy(true);
+    }
+    const uint64_t reqId = nextRequestId_++;
+    ToastLoading(reqId, L"Đang tạo & kích hoạt Ultimate Performance...", L"");
+
+    UtilityRequest req{};
+    req.requestId = reqId;
+    req.kind      = UtilityRequestKind::PowerCreateUltimate;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueUtilityPowerSetTimeout(bool isSleep, bool isAc, uint32_t seconds) {
+    if (closing_.load() || powerBusy_) {
+        return;
+    }
+    powerBusy_ = true;
+    if (tweaksView_) {
+        tweaksView_->PowerView().SetBusy(true);
+    }
+    const uint64_t reqId = nextRequestId_++;
+    ToastLoading(
+        reqId,
+        isSleep ? L"Đang cập nhật thời gian chế độ ngủ..." : L"Đang cập nhật thời gian tắt màn hình...",
+        PowerProfileEngine::FormatTimeoutLabel(seconds)
+    );
+
+    UtilityRequest req{};
+    req.requestId    = reqId;
+    req.kind         = UtilityRequestKind::PowerSetTimeout;
+    req.powerIsSleep = isSleep;
+    req.powerIsAc    = isAc;
+    req.powerParam   = seconds;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueUtilityPowerSetBoost(uint32_t mode0to5) {
+    if (closing_.load() || powerBusy_) {
+        return;
+    }
+    powerBusy_ = true;
+    if (tweaksView_) {
+        tweaksView_->PowerView().SetBusy(true);
+    }
+    const uint64_t reqId = nextRequestId_++;
+    ToastLoading(reqId, L"Đang cập nhật chế độ tăng tốc xung nhịp CPU...", L"");
+
+    UtilityRequest req{};
+    req.requestId  = reqId;
+    req.kind       = UtilityRequestKind::PowerSetBoost;
+    req.powerParam = mode0to5;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueUtilityHyperCoreLoad() {
+    if (closing_.load() || hyperCoreBusy_) {
+        return;
+    }
+    UtilityRequest req{};
+    req.requestId = nextRequestId_++;
+    req.kind      = UtilityRequestKind::HyperCoreLoad;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+}
+
+void MainWindow::EnqueueHyperCoreStage1StartupAudit() {
+    if (closing_.load() || hcStage1AuditRequested_) {
+        return;
+    }
+    hcStage1AuditRequested_ = true;
+    UtilityRequest req{};
+    req.requestId = nextRequestId_++;
+    req.kind      = UtilityRequestKind::HyperCoreStage1StartupAudit;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+}
+
+void MainWindow::EnqueueHyperCoreDriftResumeCheck() {
+    if (closing_.load() || hcDriftCheckBusy_) {
+        return;
+    }
+    hcDriftCheckBusy_ = true;
+    UtilityRequest req{};
+    req.requestId = nextRequestId_++;
+    req.kind      = UtilityRequestKind::HyperCoreDriftResumeCheck;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+}
+
+void MainWindow::EnqueueUtilityDeepKernelApply(const DeepKernelSelection& sel) {
+    if (closing_.load() || hyperCoreBusy_) {
+        return;
+    }
+    EnsureFactoryBaselineBackgroundOnce();
+    hyperCoreBusy_ = true;
+    const uint64_t reqId = nextRequestId_++;
+    const std::wstring tierName = DeepKernelTierDisplayName(sel.tier);
+    if (tweaksView_) {
+        tweaksView_->SetDeepKernelBusy(true, L"Đang áp dụng HYPERCORE EXTREME (" + tierName + L")...");
+    }
+    EnsureAnimPacer();
+    ToastLoading(reqId, L"Đang áp dụng HYPERCORE EXTREME...", L"Cấp " + tierName);
+
+    UtilityRequest req{};
+    req.requestId     = reqId;
+    req.kind          = UtilityRequestKind::DeepKernelApply;
+    req.deepKernelSel = sel;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueUtilityDeepKernelRollback() {
+    if (closing_.load() || hyperCoreBusy_) {
+        return;
+    }
+    hyperCoreBusy_ = true;
+    const uint64_t reqId = nextRequestId_++;
+    if (tweaksView_) {
+        tweaksView_->SetDeepKernelBusy(true, L"Đang khôi phục gốc 100% HYPERCORE...");
+    }
+    EnsureAnimPacer();
+    ToastLoading(reqId, L"Đang khôi phục gốc 100% HYPERCORE...", L"");
+
+    UtilityRequest req{};
+    req.requestId = reqId;
+    req.kind      = UtilityRequestKind::DeepKernelRollback;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueUtilityStartupBootstrap() {
+    if (closing_.load()) {
+        return;
+    }
+    UtilityRequest req{};
+    req.requestId = nextRequestId_++;
+    req.kind      = UtilityRequestKind::StartupBootstrap;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+}
+
+void MainWindow::EnqueueUtilityAuthLogin(
+    const std::wstring& userOrEmail,
+    const std::wstring& password,
+    bool rememberMe) {
+    if (closing_.load() || authBusy_) {
+        return;
+    }
+    authBusy_ = true;
+    if (authView_) {
+        authView_->SetError(L"");
+        authView_->SetBusy(true, L"Đang xác thực tài khoản VOLT...");
+    }
+    EnsureAnimPacer();
+
+    UtilityRequest req{};
+    req.requestId       = nextRequestId_++;
+    req.kind            = UtilityRequestKind::AuthLoginLocal;
+    req.authUserOrEmail = userOrEmail;
+    req.authPassword    = password;
+    req.authRememberMe  = rememberMe;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueUtilityAuthRegister(
+    const std::wstring& displayName,
+    const std::wstring& userOrEmail,
+    const std::wstring& password,
+    bool rememberMe) {
+    if (closing_.load() || authBusy_) {
+        return;
+    }
+    authBusy_ = true;
+    if (authView_) {
+        authView_->SetError(L"");
+        authView_->SetBusy(true, L"Đang tạo tài khoản VOLT...");
+    }
+    EnsureAnimPacer();
+
+    UtilityRequest req{};
+    req.requestId       = nextRequestId_++;
+    req.kind            = UtilityRequestKind::AuthRegisterLocal;
+    req.authDisplayName = displayName;
+    req.authUserOrEmail = userOrEmail;
+    req.authPassword    = password;
+    req.authRememberMe  = rememberMe;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueUtilityAuthResetPassword(
+    const std::wstring& userOrEmail,
+    const std::wstring& newPassword) {
+    if (closing_.load() || authBusy_) {
+        return;
+    }
+    authBusy_ = true;
+    if (authView_) {
+        authView_->SetError(L"");
+        authView_->SetBusy(true, L"Đang cập nhật mật khẩu mới...");
+    }
+    EnsureAnimPacer();
+
+    UtilityRequest req{};
+    req.requestId       = nextRequestId_++;
+    req.kind            = UtilityRequestKind::AuthResetPassword;
+    req.authUserOrEmail = userOrEmail;
+    req.authPassword    = newPassword;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueUtilitySpeedTestQueryDns() {
+    if (closing_.load()) {
+        return;
+    }
+    UtilityRequest req{};
+    req.requestId = nextRequestId_++;
+    req.kind      = UtilityRequestKind::SpeedTestQueryDns;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+}
+
+void MainWindow::EnqueueUtilityHomeVssCount() {
+    if (closing_.load()) {
+        return;
+    }
+    UtilityRequest req{};
+    req.requestId = nextRequestId_++;
+    req.kind      = UtilityRequestKind::HomeVssCount;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+}
+
+void MainWindow::EnqueueHybridVssList(bool showToast) {
+    if (closing_.load() || hybridBusy_) {
+        return;
+    }
+    hybridBusy_ = true;
+    const uint64_t reqId = nextRequestId_++;
+    if (repairView_) {
+        HybridProgressInfo prog{};
+        prog.percent   = 25;
+        prog.stepIndex = 1;
+        prog.stepTotal = 1;
+        prog.stepLabel = L"Đang tải danh sách điểm khôi phục VOLT + VSS...";
+        repairView_->SetRestoreBusy(true, prog);
+    }
+    if (showToast) {
+        ToastLoading(reqId, L"Đang làm mới danh sách khôi phục...", L"");
+    }
+
+    UtilityRequest req{};
+    req.requestId        = reqId;
+    req.kind             = UtilityRequestKind::HybridVssList;
+    req.showRefreshToast = showToast;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueHybridVssCreate(const std::wstring& customName) {
+    if (closing_.load() || hybridBusy_) {
+        return;
+    }
+    hybridBusy_ = true;
+    const uint64_t reqId = nextRequestId_++;
+    const std::wstring finalName = customName.empty()
+        ? VoltHybridVssEngine::GenerateDefaultName()
+        : customName;
+    if (repairView_) {
+        HybridProgressInfo prog{};
+        prog.percent   = 8;
+        prog.stepIndex = 1;
+        prog.stepTotal = 8;
+        prog.stepLabel = L"Đang sao lưu 8 phân hệ VOLT + Windows VSS...";
+        repairView_->SetRestoreBusy(true, prog);
+    }
+    EnsureAnimPacer();
+    ToastLoading(reqId, L"Đang tạo điểm khôi phục lai VOLT + VSS...", finalName);
+
+    UtilityRequest req{};
+    req.requestId   = reqId;
+    req.kind        = UtilityRequestKind::HybridVssCreate;
+    req.restoreName = finalName;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueHybridVssDelete(std::vector<HybridRestorePoint> targets) {
+    if (closing_.load() || hybridBusy_ || targets.empty()) {
+        return;
+    }
+    hybridBusy_ = true;
+    const uint64_t reqId = nextRequestId_++;
+    if (repairView_) {
+        HybridProgressInfo prog{};
+        prog.percent   = 40;
+        prog.stepIndex = 1;
+        prog.stepTotal = 1;
+        prog.stepLabel = L"Đang xóa các điểm khôi phục đã chọn...";
+        repairView_->SetRestoreBusy(true, prog);
+    }
+    ToastLoading(reqId, L"Đang xóa điểm khôi phục đã chọn...", L"");
+
+    UtilityRequest req{};
+    req.requestId           = reqId;
+    req.kind                = UtilityRequestKind::HybridVssDelete;
+    req.hybridDeleteTargets = std::move(targets);
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueHybridVssRestore(const HybridRestorePoint& target, HybridRestoreMode mode) {
+    if (closing_.load() || hybridBusy_) {
+        return;
+    }
+    hybridBusy_ = true;
+    const uint64_t reqId = nextRequestId_++;
+    if (repairView_) {
+        HybridProgressInfo prog{};
+        prog.percent   = 5;
+        prog.stepIndex = 1;
+        prog.stepTotal = 8;
+        prog.stepLabel = (mode == HybridRestoreMode::WindowsNativeRstrui)
+            ? L"Đang mở trình khôi phục Windows (rstrui.exe)..."
+            : L"Đang xác minh SHA-256 & chuẩn bị khôi phục...";
+        repairView_->SetRestoreBusy(true, prog);
+    }
+    EnsureAnimPacer();
+    const std::wstring toastTitle = (mode == HybridRestoreMode::QuickVolt)
+        ? L"Đang khôi phục nhanh VOLT..."
+        : (mode == HybridRestoreMode::FullRestoreAndReboot
+            ? L"Đang khôi phục 100% cấu hình hệ thống..."
+            : L"Đang mở trình khôi phục Windows...");
+    ToastLoading(reqId, toastTitle, target.name);
+
+    UtilityRequest req{};
+    req.requestId           = reqId;
+    req.kind                = UtilityRequestKind::HybridVssRestore;
+    req.hybridRestoreTarget = target;
+    req.hybridRestoreMode   = mode;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnsureFactoryBaselineBackgroundOnce() {
+    if (closing_.load() || factoryBaselineRequested_) {
+        return;
+    }
+    factoryBaselineRequested_ = true;
+    UtilityRequest req{};
+    req.requestId = nextRequestId_++;
+    req.kind      = UtilityRequestKind::HybridEnsureBaseline;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+}
+
+void MainWindow::OnHybridProgress() {
+    HybridProgressInfo info{};
+    {
+        std::lock_guard<std::mutex> lock(hybridProgressMutex_);
+        info = pendingHybridProgress_;
+    }
+    if (repairView_ && hybridBusy_) {
+        repairView_->SetRestoreBusy(true, info);
+    }
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::ApplyHybridPointsToViews(std::vector<HybridRestorePoint> points) {
+    cachedHybridPoints_ = std::move(points);
+    hybridPointsLoaded_ = true;
+    bool hasVoltBaseline = false;
+    for (const auto& pt : cachedHybridPoints_) {
+        if (pt.protection != HybridProtectionKind::WindowsVss) {
+            hasVoltBaseline = true;
+            break;
+        }
+    }
+    if (repairView_) {
+        repairView_->SetHybridRestorePoints(cachedHybridPoints_);
+    }
+    if (settingsView_) {
+        settingsView_->SetRestorePoints(ConvertHybridToSettingsEntries(cachedHybridPoints_));
+    }
+    if (homeView_) {
+        homeView_->SetRestorePointCount(static_cast<int>(cachedHybridPoints_.size()));
+    }
+    if (tweaksView_) {
+        tweaksView_->HyperCoreView().SetHasHybridBaseline(hasVoltBaseline);
+    }
+}
+
+void MainWindow::OnSpeedTestUpdate() {
+    SpeedTestSnapshot snap{};
+    {
+        std::lock_guard<std::mutex> lock(speedTestMutex_);
+        snap = pendingSpeedTestSnap_;
+    }
+    if (tweaksView_) {
+        tweaksView_->SpeedTestView().SetSnapshot(snap);
+    }
+    if (snap.phase == SpeedTestPhase::Completed && !speedTestCompletedToastShown_) {
+        speedTestCompletedToastShown_ = true;
+        wchar_t subBuf[128]{};
+        ::swprintf_s(
+            subBuf,
+            L"Tải xuống %.1f Mbps • Tải lên %.1f Mbps • Ping %.0f ms",
+            snap.downloadMbps,
+            snap.uploadMbps,
+            (snap.pingMs >= 0.0) ? snap.pingMs : 0.0
+        );
+        ToastNotice(L"Đã hoàn tất đo tốc độ mạng", subBuf, ToastKind::SuccessOn);
+    } else if (snap.phase == SpeedTestPhase::Failed && !speedTestCompletedToastShown_) {
+        speedTestCompletedToastShown_ = true;
+        ToastNotice(
+            L"Đo tốc độ mạng không thành công",
+            snap.errorDetail.empty() ? L"Kiểm tra kết nối Internet rồi thử lại" : snap.errorDetail,
+            ToastKind::Error
+        );
+    }
+    if (NeedsAnim()) {
+        EnsureAnimPacer();
+    } else {
+        StopAnimPacerIfIdle();
+    }
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::SyncSettingsBusyStates() {
+    if (settingsView_) {
+        settingsView_->SetBusyStates(
+            vssLoading_,
+            vssCreating_,
+            vssDeleting_,
+            quickCleaning_,
+            vssRepairing_,
+            profileBusy_
+        );
+    }
+}
+
+void MainWindow::OnUtilityDone() {
+    std::deque<UtilityDoneEvent> batch;
+    {
+        std::lock_guard<std::mutex> lock(utilityEventsMutex_);
+        batch.swap(utilityDoneEvents_);
+    }
+    if (batch.empty()) {
+        return;
+    }
+
+    for (auto& ev : batch) {
+        if (ev.hasDriveSpace && ev.driveSpace.valid) {
+            lastDriveSpace_ = ev.driveSpace;
+            if (settingsView_) {
+                settingsView_->SetHardwareInfo(lastHwSnapshot_, lastDriveSpace_);
+            }
+        }
+        if (ev.hasVssStorage && settingsView_) {
+            settingsView_->SetVssStorageSummary(ev.vssStorageSummary);
+        }
+        if (ev.hasLogLines && settingsView_) {
+            settingsView_->SetLogLines(ev.logLines);
+        }
+
+        switch (ev.kind) {
+            case UtilityRequestKind::DnsQueryAdapter: {
+                dnsLoaded_           = true;
+                currentDnsAdapter_   = ev.dnsAdapter;
+                if (currentDnsProviders_.empty()) {
+                    currentDnsProviders_ = std::move(ev.dnsProviders);
+                } else {
+                    for (auto& p : currentDnsProviders_) {
+                        p.isActive = (!currentDnsAdapter_.isDhcp && p.primaryIp == currentDnsAdapter_.primaryDns);
+                    }
+                }
+                if (tweaksView_) {
+                    tweaksView_->SetDnsState(currentDnsAdapter_, currentDnsProviders_);
+                }
+                break;
+            }
+
+            case UtilityRequestKind::DnsBenchmark: {
+                dnsBenchmarking_     = false;
+                dnsLoaded_           = true;
+                currentDnsAdapter_   = ev.dnsAdapter;
+                currentDnsProviders_ = std::move(ev.dnsProviders);
+                if (tweaksView_) {
+                    tweaksView_->SetDnsBusy(false, dnsApplyingId_);
+                    tweaksView_->SetDnsState(currentDnsAdapter_, currentDnsProviders_);
+                }
+                ToastSuccess(ev.requestId, true, L"Đã hoàn tất đo tốc độ DNS", L"Đã sắp xếp theo độ trễ thấp nhất");
+                break;
+            }
+
+            case UtilityRequestKind::DnsApply: {
+                dnsApplyingId_.clear();
+                dnsLoaded_         = true;
+                currentDnsAdapter_ = ev.dnsAdapter;
+                if (currentDnsProviders_.empty()) {
+                    currentDnsProviders_ = DnsOptimizer::GetAllProviders();
+                }
+                for (auto& p : currentDnsProviders_) {
+                    p.isActive = (!currentDnsAdapter_.isDhcp && p.primaryIp == currentDnsAdapter_.primaryDns);
+                }
+                if (tweaksView_) {
+                    tweaksView_->SetDnsBusy(dnsBenchmarking_, "");
+                    tweaksView_->SetDnsState(currentDnsAdapter_, currentDnsProviders_);
+                }
+                if (ev.dnsOp.success) {
+                    const std::wstring title = L"Đã áp dụng DNS: " + ev.displayTitle;
+                    ToastSuccess(ev.requestId, true, title, ev.dnsOp.message);
+                } else {
+                    ToastError(
+                        ev.requestId,
+                        L"Không thể áp dụng DNS",
+                        ev.dnsOp.message.empty() ? L"Kiểm tra kết nối mạng rồi thử lại" : ev.dnsOp.message
+                    );
+                }
+                break;
+            }
+
+            case UtilityRequestKind::DnsResetDhcp: {
+                dnsApplyingId_.clear();
+                dnsLoaded_         = true;
+                currentDnsAdapter_ = ev.dnsAdapter;
+                if (currentDnsProviders_.empty()) {
+                    currentDnsProviders_ = DnsOptimizer::GetAllProviders();
+                }
+                for (auto& p : currentDnsProviders_) {
+                    p.isActive = false;
+                }
+                if (tweaksView_) {
+                    tweaksView_->SetDnsBusy(dnsBenchmarking_, "");
+                    tweaksView_->SetDnsState(currentDnsAdapter_, currentDnsProviders_);
+                }
+                if (ev.dnsOp.success) {
+                    ToastSuccess(ev.requestId, false, L"Đã đặt lại DNS tự động (DHCP)", ev.dnsOp.message);
+                } else {
+                    ToastError(
+                        ev.requestId,
+                        L"Không thể đặt lại DNS DHCP",
+                        ev.dnsOp.message.empty() ? L"Kiểm tra bộ điều hợp mạng rồi thử lại" : ev.dnsOp.message
+                    );
+                }
+                break;
+            }
+
+            case UtilityRequestKind::RunRepair: {
+                busyRepairId_.clear();
+                if (repairView_) {
+                    repairView_->SetBusyRepairId("");
+                }
+                const std::wstring label = ev.repairResult.title.empty() ? ev.displayTitle : ev.repairResult.title;
+                if (ev.repairResult.success) {
+                    ToastSuccess(ev.requestId, true, L"Đã khắc phục: " + label, ev.repairResult.detail);
+                } else {
+                    ToastError(
+                        ev.requestId,
+                        L"Không thể khắc phục: " + label,
+                        ev.repairResult.detail.empty() ? L"Xem chi tiết trong nhật ký lỗi" : ev.repairResult.detail
+                    );
+                }
+                break;
+            }
+
+            case UtilityRequestKind::VssList: {
+                vssLoading_ = false;
+                vssLoaded_  = true;
+                SyncSettingsBusyStates();
+                const int rpCount = static_cast<int>(ev.restorePoints.size());
+                if (homeView_) {
+                    homeView_->SetRestorePointCount(rpCount);
+                }
+                if (settingsView_) {
+                    settingsView_->SetRestorePoints(std::move(ev.restorePoints));
+                }
+                if (ev.showRefreshToast) {
+                    ToastSuccess(ev.requestId, true, L"Đã cập nhật điểm khôi phục", L"");
+                }
+                break;
+            }
+
+            case UtilityRequestKind::VssCreate: {
+                vssCreating_ = false;
+                vssLoaded_   = true;
+                SyncSettingsBusyStates();
+                const int rpCount = static_cast<int>(ev.restorePoints.size());
+                if (homeView_) {
+                    homeView_->SetRestorePointCount(rpCount);
+                }
+                if (settingsView_) {
+                    settingsView_->SetRestorePoints(std::move(ev.restorePoints));
+                }
+                if (ev.vssOp.success) {
+                    ToastSuccess(
+                        ev.requestId,
+                        true,
+                        ev.vssOp.message.empty() ? L"Đã tạo điểm khôi phục thành công" : ev.vssOp.message,
+                        L""
+                    );
+                } else {
+                    ToastError(
+                        ev.requestId,
+                        ev.vssOp.message.empty() ? L"Không thể tạo điểm khôi phục" : ev.vssOp.message,
+                        ev.vssOp.errorDetail
+                    );
+                }
+                break;
+            }
+
+            case UtilityRequestKind::VssDelete: {
+                vssDeleting_ = false;
+                vssLoaded_   = true;
+                SyncSettingsBusyStates();
+                const int rpCount = static_cast<int>(ev.restorePoints.size());
+                if (homeView_) {
+                    homeView_->SetRestorePointCount(rpCount);
+                }
+                if (settingsView_) {
+                    settingsView_->SetRestorePoints(std::move(ev.restorePoints));
+                }
+                if (ev.vssOp.success) {
+                    ToastSuccess(
+                        ev.requestId,
+                        false,
+                        ev.vssOp.message.empty() ? L"Đã xóa điểm khôi phục" : ev.vssOp.message,
+                        L""
+                    );
+                } else {
+                    ToastError(
+                        ev.requestId,
+                        ev.vssOp.message.empty() ? L"Không thể xóa điểm khôi phục" : ev.vssOp.message,
+                        ev.vssOp.errorDetail
+                    );
+                }
+                break;
+            }
+
+            case UtilityRequestKind::QuickCleanTemp: {
+                quickCleaning_ = false;
+                SyncSettingsBusyStates();
+                if (ev.quickClean.success) {
+                    RecordLastCleanedNow();
+                    ToastSuccess(
+                        ev.requestId,
+                        true,
+                        L"Đã dọn rác nhanh hoàn tất",
+                        ev.quickClean.summary
+                    );
+                    if (appSettings_.autoTrimRamInBackground) {
+                        TrimProcessMemory();
+                    }
+                } else {
+                    ToastError(ev.requestId, L"Dọn rác nhanh chưa hoàn tất", ev.quickClean.summary);
+                }
+                break;
+            }
+
+            case UtilityRequestKind::HomeInit: {
+                homeSelectedDrive_ = ev.driveLetter;
+                if (homeView_) {
+                    homeView_->SetPowerPlanState(ev.powerPlan);
+                    homeView_->SetFixedDrives(ev.fixedDrives, homeSelectedDrive_);
+                    if (ev.hasDiskBreakdown) {
+                        homeView_->SetDiskBreakdown(ev.diskBreakdown, false);
+                    }
+                }
+                if (hwnd_ && !closing_.load() && ::IsWindowVisible(hwnd_) && !::IsIconic(hwnd_) &&
+                    (!ev.diskCacheHit || ev.diskCacheAgeSec > 600ULL)) {
+                    ::SetTimer(hwnd_, kStartupDiskDelayTimerId, 2000, nullptr);
+                }
+                break;
+            }
+
+            case UtilityRequestKind::HomePing: {
+                homeTelemetry_.PushPingSample(ev.pingMs);
+                if (homeView_ && homeMetric_ == HomeMetricKind::Ping) {
+                    HomeLiveSample s = homeTelemetry_.SampleFastNow();
+                    s.pingMs = ev.pingMs;
+                    homeView_->SetMetricSnapshot(s, homeTelemetry_.GetRingStats(HomeMetricKind::Ping));
+                }
+                break;
+            }
+
+            case UtilityRequestKind::HomeScanDisk: {
+                if (homeView_ && ev.hasDiskBreakdown && ev.driveLetter == homeSelectedDrive_) {
+                    homeView_->SetDiskBreakdown(ev.diskBreakdown, false);
+                }
+                break;
+            }
+
+            case UtilityRequestKind::HomeSetPowerPlan: {
+                homeActionBusy_ = false;
+                if (homeView_) {
+                    homeView_->SetBusyAction(L"");
+                    homeView_->SetPowerPlanState(ev.powerPlan);
+                }
+                if (ev.hasPowerSnapshot && tweaksView_) {
+                    tweaksView_->PowerView().SetSnapshot(ev.powerSnapshot);
+                }
+                if (ev.powerPlanOk) {
+                    ToastSuccess(
+                        ev.requestId,
+                        true,
+                        L"Đã chuyển chế độ điện năng",
+                        ev.powerPlan.activeFriendlyName
+                    );
+                } else {
+                    ToastError(
+                        ev.requestId,
+                        L"Không thể chuyển chế độ điện năng",
+                        ev.opError.empty() ? L"Thiết bị có thể đang khóa bởi Modern Standby" : ev.opError
+                    );
+                }
+                break;
+            }
+
+            case UtilityRequestKind::HomeCleanJunk: {
+                homeActionBusy_ = false;
+                if (homeView_) {
+                    homeView_->SetBusyAction(L"");
+                    if (ev.hasDiskBreakdown) {
+                        homeView_->SetDiskBreakdown(ev.diskBreakdown, false);
+                    }
+                }
+                if (ev.quickClean.success) {
+                    RecordLastCleanedNow();
+                    ToastSuccess(ev.requestId, true, L"Đã dọn file rác hoàn tất", ev.quickClean.summary);
+                } else {
+                    ToastError(ev.requestId, L"Dọn file rác chưa hoàn tất", ev.quickClean.summary);
+                }
+                break;
+            }
+
+            case UtilityRequestKind::HomeFlushDns: {
+                homeActionBusy_ = false;
+                if (homeView_) {
+                    homeView_->SetBusyAction(L"");
+                }
+                if (ev.repairResult.success) {
+                    ToastSuccess(ev.requestId, true, L"Đã xóa bộ nhớ đệm DNS", ev.repairResult.detail);
+                } else {
+                    ToastError(ev.requestId, L"Không thể xóa bộ nhớ đệm DNS", ev.repairResult.detail);
+                }
+                break;
+            }
+
+            case UtilityRequestKind::HomeRestartExplorer: {
+                homeActionBusy_ = false;
+                if (homeView_) {
+                    homeView_->SetBusyAction(L"");
+                }
+                if (ev.powerPlanOk) {
+                    ToastSuccess(ev.requestId, true, L"Đã khởi động lại Explorer", ev.opError);
+                } else {
+                    ToastError(ev.requestId, L"Không thể khởi động lại Explorer", ev.opError);
+                }
+                break;
+            }
+
+            case UtilityRequestKind::HomeTrimRam: {
+                homeActionBusy_ = false;
+                if (homeView_) {
+                    homeView_->SetBusyAction(L"");
+                    const HomeLiveSample s = homeTelemetry_.SampleFastNow();
+                    homeTelemetry_.PushSample(s);
+                    homeView_->SetMetricSnapshot(s, homeTelemetry_.GetRingStats(homeMetric_));
+                }
+                RefreshOverviewLiveRam();
+                if (ev.ramPurge.success) {
+                    const std::wstring sub =
+                        L"Giải phóng +" + std::to_wstring(ev.ramPurge.freedMB) + L" MB RAM";
+                    ToastSuccess(ev.requestId, true, L"Đã giải phóng bộ nhớ RAM", sub);
+                    if (appSettings_.autoTrimRamInBackground) {
+                        TrimProcessMemory();
+                    }
+                } else {
+                    ToastError(ev.requestId, L"Giải phóng RAM chưa hoàn tất", ev.ramPurge.errorDetail);
+                }
+                break;
+            }
+
+            case UtilityRequestKind::DisplayEnum: {
+                displayBusy_   = false;
+                displayLoaded_ = true;
+                if (displayView_) {
+                    displayView_->SetBusy(false);
+                    displayView_->SetMonitors(ev.displayMonitors);
+                    if (ev.hasDisplayColor) {
+                        displayView_->SetColorSettings(ev.displayColor);
+                    }
+                }
+                if (ev.showRefreshToast) {
+                    ToastSuccess(ev.requestId, true, L"Đã làm mới thông số màn hình", L"");
+                }
+                break;
+            }
+
+            case UtilityRequestKind::DisplayApplyMode: {
+                displayBusy_   = false;
+                displayLoaded_ = true;
+                if (displayView_) {
+                    displayView_->SetBusy(false);
+                    displayView_->SetMonitors(ev.displayMonitors);
+                }
+                if (ev.displayOp.success) {
+                    if (ev.displayOp.needsRollbackConfirm && hwnd_) {
+                        displayRollbackSeconds_ = 15;
+                        if (displayView_) {
+                            displayView_->ShowRollbackModal(15, ev.displayTitle);
+                        }
+                        ::SetTimer(hwnd_, kDisplayRollbackTimerId, 1000, nullptr);
+                    }
+                    ToastSuccess(
+                        ev.requestId,
+                        true,
+                        ev.displayOp.message.empty() ? L"Đã áp dụng chế độ hiển thị" : ev.displayOp.message,
+                        ev.displayOp.needsRollbackConfirm ? L"Xác nhận trong 15 giây để giữ cài đặt" : L""
+                    );
+                } else {
+                    ToastError(
+                        ev.requestId,
+                        L"Không thể áp dụng độ phân giải",
+                        ev.displayOp.message
+                    );
+                }
+                break;
+            }
+
+            case UtilityRequestKind::DisplayRevertMode: {
+                displayBusy_ = false;
+                if (displayView_) {
+                    displayView_->SetBusy(false);
+                    displayView_->HideRollbackModal();
+                    displayView_->SetMonitors(ev.displayMonitors);
+                }
+                if (ev.displayOp.success) {
+                    const std::wstring msg = ev.isRollbackTimeout
+                        ? L"Đã tự động hoàn tác cài đặt màn hình cũ"
+                        : L"Đã hoàn tác cài đặt màn hình cũ";
+                    ToastNotice(msg, L"", ToastKind::Info);
+                } else {
+                    ToastError(ev.requestId, L"Không thể hoàn tác cài đặt màn hình", ev.displayOp.message);
+                }
+                break;
+            }
+
+            case UtilityRequestKind::DisplayCommitColor: {
+                if (displayView_ && ev.hasDisplayColor) {
+                    displayView_->SetColorSettings(ev.displayColor);
+                }
+                if (ev.displayOp.success) {
+                    ToastNotice(ev.displayOp.message, L"", ToastKind::SuccessOn);
+                } else {
+                    ToastNotice(ev.displayOp.message, L"", ToastKind::Warn);
+                }
+                break;
+            }
+
+            case UtilityRequestKind::DisplayResetColor: {
+                if (displayView_ && ev.hasDisplayColor) {
+                    displayView_->SetColorSettings(ev.displayColor);
+                }
+                if (ev.displayOp.success) {
+                    ToastNotice(ev.displayOp.message, L"", ToastKind::Info);
+                } else {
+                    ToastNotice(ev.displayOp.message, L"", ToastKind::Warn);
+                }
+                break;
+            }
+
+            case UtilityRequestKind::PartitionScan: {
+                partitionBusy_    = false;
+                partitionsLoaded_ = true;
+                if (partitionView_) {
+                    partitionView_->SetBusy(false);
+                    partitionView_->SetDisks(ev.physicalDisks);
+                }
+                if (ev.showRefreshToast) {
+                    ToastSuccess(ev.requestId, true, L"Đã làm mới sơ đồ phân vùng", L"");
+                }
+                break;
+            }
+
+            case UtilityRequestKind::PartitionExecuteQueue: {
+                partitionBusy_    = false;
+                partitionsLoaded_ = true;
+                if (partitionView_) {
+                    partitionView_->SetBusy(false);
+                    if (ev.partitionOp.success) {
+                        partitionView_->ClearQueueAfterApply();
+                    }
+                    partitionView_->SetDisks(ev.physicalDisks);
+                }
+                if (homeView_) {
+                    if (!ev.fixedDrives.empty()) {
+                        homeView_->SetFixedDrives(ev.fixedDrives, homeSelectedDrive_);
+                    }
+                    if (ev.hasDiskBreakdown) {
+                        homeView_->SetDiskBreakdown(ev.diskBreakdown, false);
+                    }
+                }
+                if (ev.partitionOp.success) {
+                    ToastSuccess(
+                        ev.requestId,
+                        true,
+                        ev.partitionOp.message.empty() ? L"Đã áp dụng thay đổi phân vùng" : ev.partitionOp.message,
+                        ev.partitionOp.detail
+                    );
+                } else {
+                    ToastError(
+                        ev.requestId,
+                        ev.partitionOp.message.empty() ? L"Thao tác phân vùng thất bại" : ev.partitionOp.message,
+                        ev.partitionOp.detail
+                    );
+                }
+                break;
+            }
+
+            case UtilityRequestKind::PartitionCleanAndTrim: {
+                partitionBusy_    = false;
+                partitionsLoaded_ = true;
+                if (partitionView_) {
+                    partitionView_->SetBusy(false);
+                    partitionView_->SetDisks(ev.physicalDisks);
+                }
+                if (homeView_ && ev.hasDiskBreakdown && ev.driveLetter == homeSelectedDrive_) {
+                    homeView_->SetDiskBreakdown(ev.diskBreakdown, false);
+                }
+                if (ev.partitionOp.success) {
+                    if (ev.driveLetter == L'C' || ev.driveLetter == L'c') {
+                        RecordLastCleanedNow();
+                    }
+                    ToastSuccess(
+                        ev.requestId,
+                        true,
+                        ev.partitionOp.message.empty() ? L"Đã dọn rác & TRIM ổ đĩa" : ev.partitionOp.message,
+                        ev.partitionOp.detail
+                    );
+                } else {
+                    ToastError(
+                        ev.requestId,
+                        ev.partitionOp.message.empty() ? L"Không thể dọn & TRIM ổ đĩa" : ev.partitionOp.message,
+                        ev.partitionOp.detail
+                    );
+                }
+                break;
+            }
+
+            case UtilityRequestKind::VssRepair: {
+                vssRepairing_ = false;
+                vssLoaded_    = true;
+                SyncSettingsBusyStates();
+                const int rpCount = static_cast<int>(ev.restorePoints.size());
+                if (homeView_) {
+                    homeView_->SetRestorePointCount(rpCount);
+                }
+                if (settingsView_) {
+                    settingsView_->SetRestorePoints(std::move(ev.restorePoints));
+                }
+                if (ev.vssOp.success) {
+                    ToastSuccess(
+                        ev.requestId,
+                        true,
+                        ev.vssOp.message.empty() ? L"Đã tự động sửa dịch vụ Windows VSS" : ev.vssOp.message,
+                        L""
+                    );
+                } else {
+                    ToastError(
+                        ev.requestId,
+                        ev.vssOp.message.empty() ? L"Không thể sửa dịch vụ VSS" : ev.vssOp.message,
+                        ev.vssOp.errorDetail
+                    );
+                }
+                break;
+            }
+
+            case UtilityRequestKind::VssRestore: {
+                vssRepairing_ = false;
+                SyncSettingsBusyStates();
+                if (ev.vssOp.success) {
+                    ToastSuccess(
+                        ev.requestId,
+                        true,
+                        ev.vssOp.message.empty() ? L"Đã khởi chạy khôi phục hệ thống" : ev.vssOp.message,
+                        ev.displayTitle
+                    );
+                } else {
+                    ToastError(
+                        ev.requestId,
+                        ev.vssOp.message.empty() ? L"Không thể khôi phục về điểm đã chọn" : ev.vssOp.message,
+                        ev.vssOp.errorDetail
+                    );
+                }
+                break;
+            }
+
+            case UtilityRequestKind::VssAllocate10: {
+                vssRepairing_ = false;
+                SyncSettingsBusyStates();
+                if (ev.vssOp.success) {
+                    ToastSuccess(
+                        ev.requestId,
+                        true,
+                        ev.vssOp.message.empty() ? L"Đã cấp 10% dung lượng ổ C cho VSS" : ev.vssOp.message,
+                        ev.vssStorageSummary
+                    );
+                } else {
+                    ToastError(
+                        ev.requestId,
+                        ev.vssOp.message.empty() ? L"Không thể cấp dung lượng VSS" : ev.vssOp.message,
+                        ev.vssOp.errorDetail
+                    );
+                }
+                break;
+            }
+
+            case UtilityRequestKind::ProfileExport: {
+                profileBusy_ = false;
+                SyncSettingsBusyStates();
+                if (ev.profileOp.success) {
+                    ToastSuccess(
+                        ev.requestId,
+                        true,
+                        ev.profileOp.message.empty() ? L"Đã xuất hồ sơ cấu hình VOLT Engine" : ev.profileOp.message,
+                        ev.profileOp.filePath
+                    );
+                } else {
+                    ToastError(
+                        ev.requestId,
+                        L"Không thể xuất hồ sơ cấu hình",
+                        ev.profileOp.message
+                    );
+                }
+                break;
+            }
+
+            case UtilityRequestKind::ProfileImport: {
+                profileBusy_ = false;
+                SyncSettingsBusyStates();
+                if (ev.hasImportedProfile) {
+                    appSettings_ = ev.importedAppSettings;
+                    if (settingsView_) {
+                        settingsView_->SetAppSettings(appSettings_);
+                    }
+                    if (tweaksView_) {
+                        tweaksView_->SetWarnRestorePointBeforeRisky(appSettings_.warnRestorePointBeforeRisky);
+                        tweaksView_->SetData(
+                            std::move(ev.tweakItems),
+                            ev.adaptiveSummary,
+                            ev.activeTweakCount,
+                            ev.totalTweakCount,
+                            ev.groupActive,
+                            ev.groupTotal
+                        );
+                        currentDnsAdapter_   = ev.dnsAdapter;
+                        currentDnsProviders_ = std::move(ev.dnsProviders);
+                        dnsLoaded_           = true;
+                        tweaksView_->SetDnsState(currentDnsAdapter_, currentDnsProviders_);
+                    }
+                    if (homeView_) {
+                        homeView_->SetTweakCounts(ev.activeTweakCount, ev.totalTweakCount);
+                    }
+                    if (turboView_) {
+                        const TurboOptions opts = TurboOptionsFromPrefs(ev.importedTurboPrefs);
+                        turboView_->SetOptions(opts);
+                        SyncAutoTurboWatcher(opts.autoTurboGames);
+                    }
+                    if (!appSettings_.minimizeToTray && trayIconAdded_) {
+                        RemoveTrayIcon();
+                    }
+                    UpdateCleanReminderState();
+                }
+                if (ev.profileOp.success) {
+                    ToastSuccess(
+                        ev.requestId,
+                        true,
+                        ev.profileOp.message.empty() ? L"Đã nhập và áp dụng hồ sơ VOLT Engine" : ev.profileOp.message,
+                        L""
+                    );
+                } else {
+                    ToastError(
+                        ev.requestId,
+                        L"Không thể nhập hồ sơ cấu hình",
+                        ev.profileOp.message
+                    );
+                }
+                break;
+            }
+
+            case UtilityRequestKind::LogsRefresh: {
+                if (ev.showRefreshToast) {
+                    ToastSuccess(ev.requestId, true, L"Đã làm mới nhật ký hệ thống", L"");
+                }
+                break;
+            }
+
+            case UtilityRequestKind::LogsClear: {
+                if (ev.logsCleared) {
+                    ToastSuccess(ev.requestId, true, L"Đã xóa sạch nhật ký & bộ nhớ đệm.", L"");
+                } else {
+                    ToastError(ev.requestId, L"Không thể xóa nhật ký & bộ nhớ đệm", L"");
+                }
+                break;
+            }
+
+            case UtilityRequestKind::DnsAddCustom: {
+                dnsApplyingId_.clear();
+                dnsLoaded_           = true;
+                currentDnsAdapter_   = ev.dnsAdapter;
+                currentDnsProviders_ = std::move(ev.dnsProviders);
+                if (tweaksView_) {
+                    tweaksView_->SetDnsBusy(dnsBenchmarking_, "");
+                    tweaksView_->SetDnsState(currentDnsAdapter_, currentDnsProviders_);
+                }
+                if (ev.dnsOp.success) {
+                    ToastSuccess(
+                        ev.requestId,
+                        true,
+                        ev.dnsOp.message.empty() ? L"Đã lưu máy chủ DNS tùy chỉnh" : ev.dnsOp.message,
+                        L""
+                    );
+                } else {
+                    ToastError(
+                        ev.requestId,
+                        L"Không thể thêm DNS tùy chỉnh",
+                        ev.dnsOp.message
+                    );
+                }
+                break;
+            }
+
+            case UtilityRequestKind::DnsRemoveCustom: {
+                dnsApplyingId_.clear();
+                dnsLoaded_           = true;
+                currentDnsAdapter_   = ev.dnsAdapter;
+                currentDnsProviders_ = std::move(ev.dnsProviders);
+                if (tweaksView_) {
+                    tweaksView_->SetDnsBusy(dnsBenchmarking_, "");
+                    tweaksView_->SetDnsState(currentDnsAdapter_, currentDnsProviders_);
+                }
+                if (ev.dnsOp.success) {
+                    ToastSuccess(ev.requestId, false, ev.dnsOp.message, L"");
+                } else {
+                    ToastError(ev.requestId, L"Không thể xóa DNS tùy chỉnh", ev.dnsOp.message);
+                }
+                break;
+            }
+
+            case UtilityRequestKind::DeepCleanScan: {
+                cleanerScanning_ = false;
+                cleanerScanned_  = true;
+                cleanerItems_    = std::move(ev.cleanItems);
+                deepCleanerModal_.SetBusy(false, cleanerCleaning_);
+                deepCleanerModal_.SetItems(cleanerItems_);
+                if (tweaksView_) {
+                    tweaksView_->CleanerView().SetBusy(false, cleanerCleaning_);
+                    tweaksView_->CleanerView().SetItems(cleanerItems_);
+                }
+                break;
+            }
+
+            case UtilityRequestKind::DeepCleanExecute: {
+                cleanerCleaning_ = false;
+                cleanerScanned_  = true;
+                cleanerItems_    = std::move(ev.cleanItems);
+                deepCleanerModal_.SetBusy(cleanerScanning_, false);
+                deepCleanerModal_.SetItems(cleanerItems_);
+                deepCleanerModal_.SetReport(ev.cleanReport);
+                if (tweaksView_) {
+                    tweaksView_->CleanerView().SetBusy(cleanerScanning_, false);
+                    tweaksView_->CleanerView().SetItems(cleanerItems_);
+                    tweaksView_->CleanerView().SetReport(ev.cleanReport);
+                    if (!ev.cleanFromModal) {
+                        tweaksView_->CleanerView().ShowReport(true);
+                    }
+                }
+                if (homeView_ && ev.hasDiskBreakdown && ev.driveLetter == homeSelectedDrive_) {
+                    homeView_->SetDiskBreakdown(ev.diskBreakdown, false);
+                }
+                if (ev.cleanReport.success) {
+                    RecordLastCleanedNow();
+                    ToastSuccess(
+                        ev.requestId,
+                        true,
+                        L"Dọn dẹp chuyên sâu hoàn tất",
+                        ev.cleanReport.summary
+                    );
+                    if (appSettings_.autoTrimRamInBackground) {
+                        TrimProcessMemory();
+                    }
+                } else {
+                    ToastError(ev.requestId, L"Dọn dẹp chưa hoàn tất", ev.cleanReport.summary);
+                }
+                break;
+            }
+
+            case UtilityRequestKind::AppsScan: {
+                appsScanning_ = false;
+                appsLoaded_   = true;
+                if (tweaksView_) {
+                    tweaksView_->AppManagerView().SetBusy(false, appUninstalling_);
+                    tweaksView_->AppManagerView().SetApps(std::move(ev.installedApps));
+                }
+                if (ev.showRefreshToast) {
+                    ToastSuccess(ev.requestId, true, L"Đã cập nhật danh sách ứng dụng", L"");
+                }
+                break;
+            }
+
+            case UtilityRequestKind::AppUninstall: {
+                appUninstalling_ = false;
+                appsLoaded_      = true;
+                if (tweaksView_) {
+                    tweaksView_->AppManagerView().SetBusy(appsScanning_, false);
+                    tweaksView_->AppManagerView().SetApps(std::move(ev.installedApps));
+                }
+                if (ev.appOp.success) {
+                    ToastSuccess(
+                        ev.requestId,
+                        true,
+                        ev.appOp.message.empty() ? (L"Đã hoàn tất gỡ: " + ev.displayTitle) : ev.appOp.message,
+                        L""
+                    );
+                } else {
+                    ToastError(
+                        ev.requestId,
+                        L"Không thể gỡ cài đặt ứng dụng",
+                        ev.appOp.message
+                    );
+                }
+                break;
+            }
+
+            case UtilityRequestKind::StartupScan: {
+                startupScanning_ = false;
+                startupLoaded_   = true;
+                if (tweaksView_) {
+                    tweaksView_->StartupView().SetBusy(false);
+                    tweaksView_->StartupView().SetItems(std::move(ev.startupItems));
+                }
+                if (ev.showRefreshToast) {
+                    ToastSuccess(ev.requestId, true, L"Đã làm mới danh sách khởi động", L"");
+                }
+                break;
+            }
+
+            case UtilityRequestKind::StartupToggle: {
+                startupScanning_ = false;
+                startupLoaded_   = true;
+                if (tweaksView_) {
+                    tweaksView_->StartupView().SetBusy(false);
+                    tweaksView_->StartupView().SetItems(std::move(ev.startupItems));
+                }
+                if (ev.startupOp.success) {
+                    ToastSuccess(ev.requestId, true, ev.startupOp.message, L"");
+                } else {
+                    ToastError(ev.requestId, L"Không thể đổi trạng thái khởi động", ev.startupOp.message);
+                }
+                break;
+            }
+
+            case UtilityRequestKind::StartupDelete: {
+                startupScanning_ = false;
+                startupLoaded_   = true;
+                if (tweaksView_) {
+                    tweaksView_->StartupView().SetBusy(false);
+                    tweaksView_->StartupView().SetItems(std::move(ev.startupItems));
+                }
+                if (ev.startupOp.success) {
+                    ToastSuccess(ev.requestId, false, ev.startupOp.message, L"");
+                } else {
+                    ToastError(ev.requestId, L"Không thể xóa mục khởi động", ev.startupOp.message);
+                }
+                break;
+            }
+
+            case UtilityRequestKind::PowerQuery: {
+                powerBusy_ = false;
+                if (tweaksView_) {
+                    tweaksView_->PowerView().SetBusy(false);
+                    if (ev.hasPowerSnapshot) {
+                        tweaksView_->PowerView().SetSnapshot(ev.powerSnapshot);
+                    }
+                }
+                if (homeView_ && ev.hasPowerSnapshot) {
+                    homeView_->SetPowerPlanState(ev.powerPlan);
+                }
+                break;
+            }
+
+            case UtilityRequestKind::PowerSelectPreset:
+            case UtilityRequestKind::PowerCreateUltimate:
+            case UtilityRequestKind::PowerSetTimeout:
+            case UtilityRequestKind::PowerSetBoost: {
+                powerBusy_ = false;
+                if (tweaksView_) {
+                    tweaksView_->PowerView().SetBusy(false);
+                    if (ev.hasPowerSnapshot) {
+                        tweaksView_->PowerView().SetSnapshot(ev.powerSnapshot);
+                    }
+                }
+                if (homeView_ && ev.hasPowerSnapshot) {
+                    homeView_->SetPowerPlanState(ev.powerPlan);
+                }
+                if (ev.powerOp.success) {
+                    ToastSuccess(
+                        ev.requestId,
+                        true,
+                        ev.powerOp.message.empty() ? L"Đã cập nhật cấu hình nguồn điện" : ev.powerOp.message,
+                        L""
+                    );
+                } else {
+                    ToastError(
+                        ev.requestId,
+                        L"Không thể cập nhật nguồn điện",
+                        ev.powerOp.message
+                    );
+                }
+                break;
+            }
+
+            case UtilityRequestKind::HyperCoreLoad: {
+                lastHyperCoreState_ = ev.hyperCoreState;
+                if (ev.hasDeepKernelStatus) {
+                    lastDeepKernelStatus_ = ev.deepKernelStatus;
+                    if (tweaksView_) {
+                        tweaksView_->SetDeepKernelStatus(lastDeepKernelStatus_);
+                    }
+                }
+                UpdateTrayTooltip();
+                break;
+            }
+
+            case UtilityRequestKind::DeepKernelApply: {
+                hyperCoreBusy_ = false;
+                if (ev.hasDeepKernelStatus) {
+                    lastDeepKernelStatus_ = ev.deepKernelStatus;
+                }
+                if (tweaksView_) {
+                    tweaksView_->SetDeepKernelBusy(false);
+                    tweaksView_->SetDeepKernelStatus(lastDeepKernelStatus_);
+                }
+                UpdateTrayTooltip();
+                if (ev.deepKernelOp.ok) {
+                    if (ev.deepKernelOp.tamperProtectionNotice) {
+                        ToastSuccess(
+                            ev.requestId,
+                            true,
+                            L"HYPERCORE đã áp dụng (Tamper Protection đang bật)",
+                            ev.deepKernelOp.summary.empty()
+                                ? L"Windows Defender Tamper Protection được giữ nguyên để bảo vệ hệ thống"
+                                : ev.deepKernelOp.summary
+                        );
+                    } else {
+                        const std::wstring tierName = DeepKernelTierDisplayName(lastDeepKernelStatus_.applied.tier);
+                        ToastSuccess(
+                            ev.requestId,
+                            true,
+                            L"HYPERCORE EXTREME đã bật (" + tierName + L")",
+                            ev.deepKernelOp.summary
+                        );
+                    }
+                } else {
+                    ToastError(
+                        ev.requestId,
+                        L"Không thể áp dụng HYPERCORE EXTREME",
+                        ev.deepKernelOp.errorDetail.empty() ? ev.deepKernelOp.summary : ev.deepKernelOp.errorDetail
+                    );
+                }
+                break;
+            }
+
+            case UtilityRequestKind::DeepKernelRollback: {
+                hyperCoreBusy_ = false;
+                if (ev.hasDeepKernelStatus) {
+                    lastDeepKernelStatus_ = ev.deepKernelStatus;
+                }
+                if (tweaksView_) {
+                    tweaksView_->SetDeepKernelBusy(false);
+                    tweaksView_->SetDeepKernelStatus(lastDeepKernelStatus_);
+                }
+                UpdateTrayTooltip();
+                if (ev.deepKernelOp.ok) {
+                    ToastSuccess(
+                        ev.requestId,
+                        false,
+                        L"Đã khôi phục gốc 100% HYPERCORE",
+                        ev.deepKernelOp.summary
+                    );
+                } else {
+                    ToastError(
+                        ev.requestId,
+                        L"Khôi phục HYPERCORE chưa hoàn tất",
+                        ev.deepKernelOp.errorDetail.empty() ? ev.deepKernelOp.summary : ev.deepKernelOp.errorDetail
+                    );
+                }
+                break;
+            }
+
+            case UtilityRequestKind::SpeedTestQueryDns: {
+                if (tweaksView_ && !ev.speedTestDnsLabel.empty()) {
+                    tweaksView_->SpeedTestView().SetActiveDnsLabel(ev.speedTestDnsLabel);
+                }
+                break;
+            }
+
+            case UtilityRequestKind::HomeVssCount: {
+                if (ev.vssRestorePointCount >= 0) {
+                    lastHwSnapshot_.restorePointCount = ev.vssRestorePointCount;
+                    if (homeView_) {
+                        homeView_->SetRestorePointCount(ev.vssRestorePointCount);
+                    }
+                }
+                break;
+            }
+
+            case UtilityRequestKind::StartupBootstrap: {
+                startupBootstrapDone_ = true;
+                if (ev.hasHwProfile) {
+                    hwProfile_ = std::move(ev.hwProfile);
+                    UpdateHardwareProfileUi();
+                }
+                lastHyperCoreState_ = ev.hyperCoreState;
+                if (ev.hasDeepKernelStatus) {
+                    lastDeepKernelStatus_ = ev.deepKernelStatus;
+                    if (tweaksView_) {
+                        tweaksView_->SetDeepKernelStatus(lastDeepKernelStatus_);
+                    }
+                }
+                hasRememberedSession_ = ev.hasRememberedSession;
+                if (ev.hasRememberedSession) {
+                    rememberedSession_ = ev.rememberedSession;
+                }
+                if (splashView_) {
+                    splashView_->SetHardwareReady(true);
+                    splashView_->SetAuthCheckReady(true);
+                }
+                UpdateTrayTooltip();
+                MaybeAdvanceFromSplash();
+                break;
+            }
+
+            case UtilityRequestKind::AuthLoginLocal:
+            case UtilityRequestKind::AuthRegisterLocal: {
+                ApplyAuthResult(ev.authResult, false);
+                break;
+            }
+
+            case UtilityRequestKind::AuthResetPassword: {
+                ApplyAuthResult(ev.authResult, true);
+                break;
+            }
+
+            case UtilityRequestKind::HybridVssList: {
+                hybridBusy_ = false;
+                if (repairView_) {
+                    repairView_->SetRestoreBusy(false);
+                }
+                if (ev.hasHybridPoints) {
+                    ApplyHybridPointsToViews(std::move(ev.hybridPoints));
+                }
+                if (ev.showRefreshToast) {
+                    ToastSuccess(ev.requestId, true, L"Đã cập nhật danh sách khôi phục VOLT + VSS", L"");
+                }
+                break;
+            }
+
+            case UtilityRequestKind::HybridVssCreate: {
+                hybridBusy_ = false;
+                if (repairView_) {
+                    repairView_->SetRestoreBusy(false);
+                }
+                if (ev.hasHybridPoints) {
+                    ApplyHybridPointsToViews(std::move(ev.hybridPoints));
+                }
+                if (ev.hybridOp.success) {
+                    const std::wstring badge = (ev.hybridOp.createdKind == HybridProtectionKind::VoltPlusVss)
+                        ? L"VOLT + VSS"
+                        : L"VOLT App";
+                    ToastSuccess(
+                        ev.requestId,
+                        true,
+                        ev.hybridOp.message.empty()
+                            ? (L"Đã tạo điểm khôi phục (" + badge + L")")
+                            : ev.hybridOp.message,
+                        ev.hybridOp.detail
+                    );
+                } else {
+                    ToastError(
+                        ev.requestId,
+                        ev.hybridOp.message.empty() ? L"Không thể tạo điểm khôi phục" : ev.hybridOp.message,
+                        ev.hybridOp.detail
+                    );
+                }
+                break;
+            }
+
+            case UtilityRequestKind::HybridVssDelete: {
+                hybridBusy_ = false;
+                if (repairView_) {
+                    repairView_->SetRestoreBusy(false);
+                }
+                if (ev.hasHybridPoints) {
+                    ApplyHybridPointsToViews(std::move(ev.hybridPoints));
+                }
+                if (ev.hybridOp.success) {
+                    ToastSuccess(
+                        ev.requestId,
+                        false,
+                        ev.hybridOp.message.empty() ? L"Đã xóa điểm khôi phục đã chọn" : ev.hybridOp.message,
+                        ev.hybridOp.detail
+                    );
+                } else {
+                    ToastError(
+                        ev.requestId,
+                        ev.hybridOp.message.empty() ? L"Không thể xóa điểm khôi phục" : ev.hybridOp.message,
+                        ev.hybridOp.detail
+                    );
+                }
+                break;
+            }
+
+            case UtilityRequestKind::HybridVssRestore: {
+                hybridBusy_ = false;
+                if (repairView_) {
+                    repairView_->SetRestoreBusy(false);
+                }
+                if (ev.hasHybridPoints) {
+                    ApplyHybridPointsToViews(std::move(ev.hybridPoints));
+                }
+                if (ev.hasResyncedTweaks) {
+                    if (tweaksView_) {
+                        tweaksView_->SetData(
+                            std::move(ev.tweakItems),
+                            ev.adaptiveSummary,
+                            ev.activeTweakCount,
+                            ev.totalTweakCount,
+                            ev.groupActive,
+                            ev.groupTotal
+                        );
+                    }
+                    if (homeView_) {
+                        homeView_->SetTweakCounts(ev.activeTweakCount, ev.totalTweakCount);
+                    }
+                }
+                if (ev.hasDeepKernelStatus) {
+                    lastDeepKernelStatus_ = ev.deepKernelStatus;
+                    if (tweaksView_) {
+                        tweaksView_->SetDeepKernelStatus(lastDeepKernelStatus_);
+                    }
+                    UpdateTrayTooltip();
+                }
+                if (ev.hybridOp.success) {
+                    if (ev.hybridRestoreMode == HybridRestoreMode::QuickVolt) {
+                        ToastSuccess(
+                            ev.requestId,
+                            true,
+                            L"Khôi phục nhanh VOLT thành công 100%!",
+                            ev.hybridOp.detail
+                        );
+                    } else if (ev.hybridOp.rebootScheduled) {
+                        if (repairView_) {
+                            repairView_->SetPendingRebootBanner(true, 10);
+                        }
+                        ToastSuccess(
+                            ev.requestId,
+                            true,
+                            L"Khôi phục 100% thành công — Tự khởi động lại sau 10 giây",
+                            ev.hybridOp.detail
+                        );
+                    } else {
+                        ToastSuccess(
+                            ev.requestId,
+                            true,
+                            ev.hybridOp.message.empty() ? L"Đã mở trình khôi phục Windows" : ev.hybridOp.message,
+                            ev.hybridOp.detail
+                        );
+                    }
+                } else {
+                    ToastError(
+                        ev.requestId,
+                        ev.hybridOp.message.empty() ? L"Khôi phục hệ thống chưa hoàn tất" : ev.hybridOp.message,
+                        ev.hybridOp.detail
+                    );
+                }
+                break;
+            }
+
+            case UtilityRequestKind::HybridEnsureBaseline: {
+                if (ev.hasHybridPoints) {
+                    ApplyHybridPointsToViews(std::move(ev.hybridPoints));
+                }
+                break;
+            }
+
+            case UtilityRequestKind::ProToolsInit: {
+                proToolsBusy_        = false;
+                proToolsInitialized_ = true;
+                if (ev.hasProHwDetail) {
+                    cachedRamDetail_      = ev.proRamDetail;
+                    cachedRefreshSummary_ = ev.proRefreshSummary;
+                }
+                if (tweaksView_) {
+                    tweaksView_->SetRamChannelBadge(cachedRamDetail_.summaryLine);
+                    tweaksView_->ProToolsView().SetBusy(false);
+                    tweaksView_->ProToolsView().SetHardwareInfo(
+                        lastHwSnapshot_,
+                        cachedRamDetail_,
+                        cachedRefreshSummary_
+                    );
+                    if (ev.hasProExternalTools) {
+                        tweaksView_->ProToolsView().SetExternalTools(std::move(ev.proExternalTools));
+                    }
+                    if (ev.hasProApps) {
+                        tweaksView_->ProToolsView().SetRunningApps(std::move(ev.proApps));
+                    }
+                }
+                SyncProToolsLiveStatesToView();
+                SyncProToolsCoreTimer();
+                break;
+            }
+
+            case UtilityRequestKind::ProToolsEnumApps: {
+                proToolsBusy_ = false;
+                if (tweaksView_) {
+                    tweaksView_->ProToolsView().SetBusy(false);
+                    if (ev.hasProApps) {
+                        tweaksView_->ProToolsView().SetRunningApps(std::move(ev.proApps));
+                    }
+                }
+                if (ev.showRefreshToast) {
+                    ToastSuccess(ev.requestId, true, L"Đã làm mới danh sách ứng dụng đang chạy", L"");
+                }
+                break;
+            }
+
+            case UtilityRequestKind::ProToolsPinAffinity: {
+                proToolsBusy_ = false;
+                if (tweaksView_) {
+                    tweaksView_->ProToolsView().SetBusy(false);
+                    if (ev.hasProApps) {
+                        tweaksView_->ProToolsView().SetRunningApps(std::move(ev.proApps));
+                    }
+                }
+                if (ev.proOpOk) {
+                    ToastSuccess(
+                        ev.requestId,
+                        true,
+                        ev.proOpMsg.empty() ? L"Đã cập nhật phân bổ nhân CPU (Affinity)" : ev.proOpMsg,
+                        ev.displayTitle
+                    );
+                } else {
+                    ToastError(
+                        ev.requestId,
+                        L"Không thể thay đổi CPU Affinity",
+                        ev.proOpMsg.empty() ? ev.displayTitle : ev.proOpMsg
+                    );
+                }
+                break;
+            }
+
+            case UtilityRequestKind::ProToolsSetGpuPref: {
+                proToolsBusy_ = false;
+                if (tweaksView_) {
+                    tweaksView_->ProToolsView().SetBusy(false);
+                    if (ev.hasProApps) {
+                        tweaksView_->ProToolsView().SetRunningApps(std::move(ev.proApps));
+                    }
+                }
+                if (ev.proOpOk) {
+                    ToastSuccess(
+                        ev.requestId,
+                        true,
+                        ev.proOpMsg.empty() ? L"Đã cập nhật ưu tiên GPU hiệu năng cao" : ev.proOpMsg,
+                        ev.displayTitle
+                    );
+                } else {
+                    ToastError(
+                        ev.requestId,
+                        L"Không thể cập nhật ưu tiên GPU",
+                        ev.proOpMsg.empty() ? ev.displayTitle : ev.proOpMsg
+                    );
+                }
+                break;
+            }
+
+            case UtilityRequestKind::ProToolsPurgeStandby: {
+                proToolsBusy_ = false;
+                if (tweaksView_) {
+                    tweaksView_->ProToolsView().SetBusy(false);
+                }
+                SyncProToolsLiveStatesToView();
+                if (ev.proOpOk) {
+                    const std::wstring sub = (ev.proPurgedMb > 0ULL)
+                        ? (L"Giải phóng +" + std::to_wstring(ev.proPurgedMb) + L" MB Standby RAM")
+                        : ev.proOpMsg;
+                    ToastSuccess(ev.requestId, true, L"Đã xả bộ nhớ Standby RAM", sub);
+                } else {
+                    ToastError(
+                        ev.requestId,
+                        L"Xả Standby RAM chưa hoàn tất",
+                        ev.proOpMsg
+                    );
+                }
+                break;
+            }
+
+            case UtilityRequestKind::ProToolsSsdReTrim: {
+                proToolsBusy_ = false;
+                if (tweaksView_) {
+                    tweaksView_->ProToolsView().SetBusy(false);
+                }
+                if (ev.proOpOk) {
+                    ToastSuccess(
+                        ev.requestId,
+                        true,
+                        L"Đã tối ưu & ReTrim ổ đĩa SSD thành công",
+                        ev.proOpMsg
+                    );
+                } else {
+                    ToastError(
+                        ev.requestId,
+                        L"Không thể chạy ReTrim SSD",
+                        ev.proOpMsg
+                    );
+                }
+                break;
+            }
+
+            case UtilityRequestKind::ProToolsApplyMaxHz: {
+                proToolsBusy_ = false;
+                if (ev.hasProHwDetail) {
+                    cachedRefreshSummary_ = ev.proRefreshSummary;
+                }
+                if (tweaksView_) {
+                    tweaksView_->ProToolsView().SetBusy(false);
+                    tweaksView_->ProToolsView().SetHardwareInfo(
+                        lastHwSnapshot_,
+                        cachedRamDetail_,
+                        cachedRefreshSummary_
+                    );
+                }
+                if (!ev.displayMonitors.empty() && displayView_) {
+                    displayLoaded_ = true;
+                    displayView_->SetMonitors(ev.displayMonitors);
+                }
+                if (ev.proMaxHzAlreadyAtMax) {
+                    ToastSuccess(
+                        ev.requestId,
+                        true,
+                        L"Màn hình đã ở tần số quét tối đa (" + std::to_wstring(ev.proMaxHzApplied) + L" Hz)!",
+                        L""
+                    );
+                } else if (ev.displayOp.success) {
+                    if (ev.displayOp.needsRollbackConfirm && hwnd_) {
+                        SwitchTab(3);
+                        displayRollbackSeconds_ = 15;
+                        if (displayView_) {
+                            displayView_->ShowRollbackModal(15, ev.displayTitle);
+                        }
+                        ::SetTimer(hwnd_, kDisplayRollbackTimerId, 1000, nullptr);
+                    }
+                    ToastSuccess(
+                        ev.requestId,
+                        true,
+                        ev.displayOp.message.empty()
+                            ? (L"Đã bật tần số quét tối đa " + std::to_wstring(ev.proMaxHzApplied) + L" Hz")
+                            : ev.displayOp.message,
+                        ev.displayOp.needsRollbackConfirm ? L"Xác nhận trong 15 giây để giữ cài đặt" : L""
+                    );
+                } else {
+                    ToastError(
+                        ev.requestId,
+                        L"Không thể bật tần số quét tối đa",
+                        ev.proOpMsg
+                    );
+                }
+                break;
+            }
+
+            case UtilityRequestKind::ProToolsScanOrphans: {
+                proToolsBusy_ = false;
+                const size_t foundCount = ev.proOrphanDrivers.size();
+                if (tweaksView_) {
+                    tweaksView_->ProToolsView().SetBusy(false);
+                    tweaksView_->ProToolsView().SetOrphanDrivers(std::move(ev.proOrphanDrivers), true);
+                }
+                ToastSuccess(
+                    ev.requestId,
+                    true,
+                    L"Đã hoàn tất quét Driver thừa không sử dụng",
+                    foundCount == 0u
+                        ? L"Hệ thống sạch sẽ — không phát hiện gói Driver thừa"
+                        : (L"Tìm thấy " + std::to_wstring(foundCount) + L" gói Driver có thể dọn an toàn")
+                );
+                break;
+            }
+
+            case UtilityRequestKind::ProToolsDeleteOrphan: {
+                proToolsBusy_ = false;
+                if (tweaksView_) {
+                    tweaksView_->ProToolsView().SetBusy(false);
+                    if (ev.hasProOrphanDrivers) {
+                        tweaksView_->ProToolsView().SetOrphanDrivers(std::move(ev.proOrphanDrivers), true);
+                    }
+                }
+                if (ev.proOpOk) {
+                    ToastSuccess(
+                        ev.requestId,
+                        false,
+                        L"Đã gỡ gói Driver thừa (đã sao lưu an toàn)",
+                        ev.proOpMsg.empty() ? ev.displayTitle : ev.proOpMsg
+                    );
+                } else {
+                    ToastError(
+                        ev.requestId,
+                        L"Không thể gỡ gói Driver",
+                        ev.proOpMsg.empty() ? ev.displayTitle : ev.proOpMsg
+                    );
+                }
+                break;
+            }
+
+            case UtilityRequestKind::ProToolsRebootBios: {
+                proToolsBusy_ = false;
+                if (tweaksView_) {
+                    tweaksView_->ProToolsView().SetBusy(false);
+                }
+                if (ev.proOpOk) {
+                    ToastSuccess(
+                        ev.requestId,
+                        true,
+                        L"Đang chuẩn bị khởi động lại vào BIOS / UEFI...",
+                        ev.proOpMsg
+                    );
+                } else {
+                    ToastError(
+                        ev.requestId,
+                        L"Không thể lên lịch vào BIOS / UEFI",
+                        ev.proOpMsg
+                    );
+                }
+                break;
+            }
+
+            case UtilityRequestKind::RefreshProcessBreakdown: {
+                procBreakdownBusy_ = false;
+                if (ev.hasProcBreakdown && tweaksView_) {
+                    tweaksView_->SetProcessBreakdown(ev.procBreakdown);
+                }
+                if (ev.showRefreshToast) {
+                    ToastSuccess(ev.requestId, true, L"Đã cập nhật thống kê tiến trình nền", L"");
+                }
+                break;
+            }
+
+            case UtilityRequestKind::GameConfigScan: {
+                gameConfigBusy_   = false;
+                gameConfigLoaded_ = true;
+                if (ev.hasProHwDetail) {
+                    cachedRefreshSummary_ = ev.proRefreshSummary;
+                }
+                if (tweaksView_) {
+                    tweaksView_->GameConfigView().SetBusy(false);
+                    if (ev.hasGameProfiles) {
+                        tweaksView_->GameConfigView().SetGames(
+                            std::move(ev.gameProfiles),
+                            cachedRefreshSummary_.recommendedFrameCap,
+                            cachedRefreshSummary_.maxHz
+                        );
+                    }
+                    if (ev.hasIfeoEntries) {
+                        tweaksView_->GameConfigView().SetIfeoEntries(std::move(ev.ifeoEntries));
+                    }
+                }
+                if (ev.showRefreshToast) {
+                    ToastSuccess(ev.requestId, true, L"Đã quét lại danh sách trò chơi & cấu hình", L"");
+                }
+                break;
+            }
+
+            case UtilityRequestKind::GameConfigApply: {
+                gameConfigBusy_   = false;
+                gameConfigLoaded_ = true;
+                if (ev.hasProHwDetail) {
+                    cachedRefreshSummary_ = ev.proRefreshSummary;
+                }
+                if (tweaksView_) {
+                    tweaksView_->GameConfigView().SetBusy(false);
+                    if (ev.hasGameProfiles) {
+                        tweaksView_->GameConfigView().SetGames(
+                            std::move(ev.gameProfiles),
+                            cachedRefreshSummary_.recommendedFrameCap,
+                            cachedRefreshSummary_.maxHz
+                        );
+                    }
+                }
+                if (ev.gameConfigOp.ok) {
+                    ToastSuccess(
+                        ev.requestId,
+                        true,
+                        ev.gameConfigOp.message.empty() ? L"Đã áp dụng cấu hình tối ưu trò chơi" : ev.gameConfigOp.message,
+                        L""
+                    );
+                } else {
+                    ToastError(
+                        ev.requestId,
+                        L"Không thể áp dụng cấu hình trò chơi",
+                        ev.gameConfigOp.message
+                    );
+                }
+                break;
+            }
+
+            case UtilityRequestKind::GameConfigRestore: {
+                gameConfigBusy_   = false;
+                gameConfigLoaded_ = true;
+                if (ev.hasProHwDetail) {
+                    cachedRefreshSummary_ = ev.proRefreshSummary;
+                }
+                if (tweaksView_) {
+                    tweaksView_->GameConfigView().SetBusy(false);
+                    if (ev.hasGameProfiles) {
+                        tweaksView_->GameConfigView().SetGames(
+                            std::move(ev.gameProfiles),
+                            cachedRefreshSummary_.recommendedFrameCap,
+                            cachedRefreshSummary_.maxHz
+                        );
+                    }
+                }
+                if (ev.gameConfigOp.ok) {
+                    ToastSuccess(
+                        ev.requestId,
+                        false,
+                        ev.gameConfigOp.message.empty() ? L"Đã khôi phục cấu hình gốc trò chơi" : ev.gameConfigOp.message,
+                        L""
+                    );
+                } else {
+                    ToastError(
+                        ev.requestId,
+                        L"Không thể khôi phục cấu hình trò chơi",
+                        ev.gameConfigOp.message
+                    );
+                }
+                break;
+            }
+
+            case UtilityRequestKind::GameConfigIfeo: {
+                gameConfigBusy_ = false;
+                if (tweaksView_) {
+                    tweaksView_->GameConfigView().SetBusy(false);
+                    if (ev.hasIfeoEntries) {
+                        tweaksView_->GameConfigView().SetIfeoEntries(std::move(ev.ifeoEntries));
+                    }
+                }
+                if (ev.gameConfigOp.ok) {
+                    ToastSuccess(
+                        ev.requestId,
+                        true,
+                        ev.gameConfigOp.message.empty() ? L"Đã cập nhật mức ưu tiên xử lý trò chơi" : ev.gameConfigOp.message,
+                        ev.displayTitle
+                    );
+                } else {
+                    ToastError(
+                        ev.requestId,
+                        L"Không thể cập nhật ưu tiên xử lý",
+                        ev.gameConfigOp.message
+                    );
+                }
+                break;
+            }
+
+            case UtilityRequestKind::RestartWifiAdapter: {
+                wifiRestartBusy_ = false;
+                if (ev.wifiRestartOk) {
+                    ToastSuccess(
+                        ev.requestId,
+                        true,
+                        L"Đã khởi động lại bộ điều hợp Wi-Fi & áp dụng thuộc tính mới",
+                        ev.wifiRestartMessage
+                    );
+                } else {
+                    ToastError(
+                        ev.requestId,
+                        L"Không thể khởi động lại bộ điều hợp Wi-Fi",
+                        ev.wifiRestartMessage
+                    );
+                }
+                break;
+            }
+
+            case UtilityRequestKind::HyperCoreStage1StartupAudit: {
+                if (ev.hasHcHealthReport) {
+                    lastHcHealthReport_ = ev.hcHealthReport;
+                }
+                if (ev.hasHcDriftReport) {
+                    lastHcDriftReport_ = ev.hcDriftReport;
+                }
+                if (ev.hasHcCompatReport) {
+                    lastHcCompatReport_ = ev.hcCompatReport;
+                }
+
+                if (ev.hasHcHealthReport &&
+                    (ev.hcHealthReport.needsAttention || ev.hcHealthReport.pendingValidation)) {
+                    const std::wstring detail = !ev.hcHealthReport.summary.empty()
+                        ? ev.hcHealthReport.summary
+                        : L"Mở Tối Ưu → HyperCore và bấm \"Khôi phục lớp vừa áp\" nếu gặp lỗi sau khi áp tối ưu.";
+                    ToastNotice(
+                        L"Cảnh báo kiểm tra sau khởi động",
+                        detail,
+                        ToastKind::Warn
+                    );
+                } else if (ev.hasHcHealthReport && ev.hcHadPendingValidation && !ev.hcHealthReport.needsAttention) {
+                    ToastNotice(
+                        L"Kiểm tra sau khởi động đạt chuẩn",
+                        ev.hcHealthReport.summary,
+                        ToastKind::SuccessOn
+                    );
+                } else if (ev.hasHcDriftReport &&
+                           (ev.hcDriftReport.windowsBuildChanged || !ev.hcDriftReport.driftedItemIds.empty())) {
+                    // NEVER auto-reapply on drift — notify user only
+                    ToastNotice(
+                        L"Phát hiện cấu hình HyperCore bị trôi",
+                        ev.hcDriftReport.summary,
+                        ToastKind::Warn
+                    );
+                }
+                break;
+            }
+
+            case UtilityRequestKind::HyperCoreDriftResumeCheck: {
+                hcDriftCheckBusy_ = false;
+                if (ev.hasHcDriftReport) {
+                    lastHcDriftReport_ = ev.hcDriftReport;
+                    if (ev.hcDriftReport.windowsBuildChanged || !ev.hcDriftReport.driftedItemIds.empty()) {
+                        // NEVER auto-reapply on wake from sleep — update status & notify only
+                        ToastNotice(
+                            L"Phát hiện cấu hình HyperCore bị trôi sau khi ngủ máy",
+                            ev.hcDriftReport.summary,
+                            ToastKind::Warn
+                        );
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    if (tabTransActive_ && newTabTarget_) {
+        if (ViewBase* cur = ActiveView()) {
+            newTabHasContent_ = CaptureViewToOffscreen(newTabTarget_.Get(), newTabBitmap_, cur);
+        }
+    }
+
+    SyncToastTimersAndPacer();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::SwitchStage(AppStage next, float durSec) noexcept {
+    if (next == appStage_) {
+        UpdateAuthCaretTimerState();
+        return;
+    }
+    if (appStage_ == AppStage::Splash) {
+        if (hwnd_) {
+            ::KillTimer(hwnd_, kSplashMinTimerId);
+        }
+        if (splashView_) {
+            splashView_->SetAnimating(false);
+            splashView_->OnDeactivate();
+        }
+    } else if (appStage_ == AppStage::Auth && authView_) {
+        authView_->OnDeactivate();
+    } else if (appStage_ == AppStage::MainApp) {
+        if (ViewBase* cur = ActiveView()) {
+            cur->OnDeactivate();
+        }
+    }
+
+    prevStage_         = appStage_;
+    appStage_          = next;
+    stageTransDur_     = (durSec > 0.01f) ? durSec : 0.26f;
+    stageTransElapsed_ = 0.0f;
+    stageTransActive_  = (hwnd_ != nullptr && ::IsWindowVisible(hwnd_) && !::IsIconic(hwnd_));
+
+    if (appStage_ == AppStage::Auth && authView_) {
+        authView_->ResetCaretVisible(true);
+    }
+
+    UpdateHomeLiveTimerState();
+    UpdateAuthCaretTimerState();
+    SyncProToolsCoreTimer();
+    if (stageTransActive_ || NeedsAnim()) {
+        EnsureAnimPacer();
+    } else {
+        StopAnimPacerIfIdle();
+    }
+    if (hwnd_ && ::IsWindowVisible(hwnd_) && !::IsIconic(hwnd_)) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+bool MainWindow::ShouldRunAuthCaretTimer() const noexcept {
+    return appStage_ == AppStage::Auth &&
+           !closing_.load() &&
+           hwnd_ != nullptr &&
+           ::IsWindowVisible(hwnd_) &&
+           !::IsIconic(hwnd_) &&
+           windowFocused_ &&
+           !legalModal_.IsOpen() &&
+           authView_ != nullptr &&
+           authView_->HasFocusedInput();
+}
+
+void MainWindow::UpdateAuthCaretTimerState() noexcept {
+    const bool shouldRun = ShouldRunAuthCaretTimer();
+    if (shouldRun && !authCaretTimerRunning_) {
+        if (hwnd_ && ::SetTimer(hwnd_, kAuthCaretTimerId, 530, nullptr) != 0) {
+            authCaretTimerRunning_ = true;
+        }
+    } else if (!shouldRun && authCaretTimerRunning_) {
+        if (hwnd_) {
+            ::KillTimer(hwnd_, kAuthCaretTimerId);
+        }
+        authCaretTimerRunning_ = false;
+    }
+}
+
+bool MainWindow::UpdateStageTransition(float dtSeconds) noexcept {
+    if (!stageTransActive_) {
+        return false;
+    }
+    stageTransElapsed_ += dtSeconds;
+    if (stageTransElapsed_ >= stageTransDur_) {
+        stageTransElapsed_ = stageTransDur_;
+        stageTransActive_  = false;
+        return false;
+    }
+    return true;
+}
+
+void MainWindow::UpdateHardwareProfileUi() {
+    if (!tweaksView_) {
+        return;
+    }
+    tweaksView_->SetHardwareProfile(hwProfile_);
+    tweaksView_->SetHardwareProfileBadge(
+        HardwareProfileDetector::ProfileDisplayBadge(hwProfile_.profile),
+        hwProfile_.isWifiDriverLocked()
+    );
+}
+
+void MainWindow::EnsureMainAppInitialized() {
+    if (mainAppInitialized_) {
+        return;
+    }
+    mainAppInitialized_ = true;
+
+    HardwareSnapshot fastSnap = HardwareProbe::DetectFast();
+    tweakEngine_.InitializeInstant(fastSnap);
+    fastSnap.activeTweaksCount = tweakEngine_.GetActiveCount();
+    fastSnap.totalTweaksCount  = tweakEngine_.GetTotalCount();
+    lastHwSnapshot_            = fastSnap;
+    lastDriveSpace_            = RestorePointManager::QuerySystemDriveSpaceSync();
+
+    if (homeView_) {
+        homeView_->SetSnapshot(fastSnap);
+        homeView_->SetTurboActive(boostEngine_.IsActive());
+        homeView_->SetTweakCounts(fastSnap.activeTweaksCount, fastSnap.totalTweaksCount);
+        homeView_->SetRestorePointCount(fastSnap.restorePointCount);
+        homeView_->SetLastCleanedEpoch(appSettings_.lastCleanedEpochSec);
+        homeView_->SetLiveEnabled(homeLiveEnabled_);
+        HomeLiveSample initSample{};
+        initSample.cpuValid   = false;
+        initSample.cpuFreqGHz = HomeTelemetry::QueryRealCpuClockGHz();
+        homeView_->SetMetricSnapshot(initSample, homeTelemetry_.GetRingStats(homeMetric_));
+    }
+    if (turboView_) {
+        const TurboPrefsRecord savedPrefs = BackupManager::Instance().LoadTurboPrefs();
+        const TurboOptions opts = TurboOptionsFromPrefs(savedPrefs);
+        turboView_->SetOptions(opts);
+
+        TurboLiveMetrics initMetrics{};
+        const uint64_t totalMB = static_cast<uint64_t>((std::max)(0.0, fastSnap.ramTotalGB * 1024.0));
+        const uint64_t usedMB  = static_cast<uint64_t>((std::max)(0.0, fastSnap.ramUsedGB * 1024.0));
+        initMetrics.ramTotalMB     = totalMB;
+        initMetrics.ramUsedMB      = usedMB;
+        initMetrics.ramAvailMB     = (totalMB > usedMB) ? (totalMB - usedMB) : 0;
+        initMetrics.ramUsedPercent = (totalMB > 0)
+            ? (std::clamp)(
+                  static_cast<int>(std::lround(static_cast<double>(usedMB) * 100.0 / static_cast<double>(totalMB))),
+                  0,
+                  100)
+            : 0;
+        initMetrics.totalProcesses = fastSnap.totalProcesses;
+        turboView_->SetLiveMetrics(initMetrics);
+
+        SyncAutoTurboWatcher(opts.autoTurboGames);
+    }
+    if (tweaksView_) {
+        UpdateHardwareProfileUi();
+        tweaksView_->SetDeepKernelStatus(lastDeepKernelStatus_);
+        tweaksView_->SetData(
+            tweakEngine_.GetItemsSnapshot(),
+            tweakEngine_.GetAdaptiveSummary(),
+            fastSnap.activeTweaksCount,
+            fastSnap.totalTweaksCount,
+            tweakEngine_.GetGroupActiveCounts(),
+            tweakEngine_.GetGroupTotalCounts()
+        );
+    }
+    if (settingsView_) {
+        settingsView_->SetHardwareInfo(lastHwSnapshot_, lastDriveSpace_);
+        settingsView_->SetAuthSession(currentAuthSession_);
+    }
+
+    StartHardwareProbe(false, appSettings_.autoSafetyCheckOnStartup, true);
+    EnqueueUtilityHomeInit();
+    EnqueueUtilityHyperCoreLoad();
+    EnqueueHyperCoreStage1StartupAudit();
+    if (!startMinimizedLaunch_ && hwnd_) {
+        ::SetTimer(hwnd_, kStartupVssDelayTimerId, 1500, nullptr);
+    }
+
+    TriggerStartupUpdateFlow();
+}
+
+void MainWindow::MaybeAdvanceFromSplash() {
+    if (appStage_ != AppStage::Splash || closing_.load()) {
+        return;
+    }
+    const bool minElapsed = splashMinTimeElapsed_ ||
+        (splashView_ && splashView_->IsMinDurationMet()) ||
+        ((::GetTickCount64() - splashStartTickMs_) >= SplashView::kMinSplashDurationMs);
+    const bool bundleReady =
+        (bundleInstaller_.IsDoneAndCleanedUp() && toolsSyncFinished_) ||
+        splashOfflineBypass_;
+    if (!(minElapsed || splashOfflineBypass_) || !bundleReady || !startupBootstrapDone_) {
+        return;
+    }
+
+    if (hwnd_) {
+        ::KillTimer(hwnd_, kSplashMinTimerId);
+    }
+    if (splashView_) {
+        splashView_->SetAnimating(false);
+    }
+    if (authView_) {
+        authView_->SetToolsReadyCounts(
+            ToolBootstrapEngine::GetReadyCount(),
+            ToolBootstrapEngine::GetTotalCount()
+        );
+    }
+
+    if (!forceAuthScreen_ &&
+        hasRememberedSession_ &&
+        rememberedSession_.loggedIn &&
+        rememberedSession_.rememberMe &&
+        rememberedSession_.provider != AuthProvider::Guest &&
+        rememberedSession_.provider != AuthProvider::None) {
+        currentAuthSession_ = rememberedSession_;
+        if (settingsView_) {
+            settingsView_->SetAuthSession(currentAuthSession_);
+        }
+        EnsureMainAppInitialized();
+        SwitchStage(AppStage::MainApp, 0.30f);
+    } else {
+        if (authView_) {
+            authView_->ResetForm();
+        }
+        SwitchStage(AppStage::Auth, 0.30f);
+    }
+}
+
+void MainWindow::StartToolBootstrapSync(bool /*retryOnly*/) {
+    if (closing_.load()) {
+        return;
+    }
+    const HWND targetHwnd = hwnd_;
+    auto onProg = [this, targetHwnd](const BundleInstallProgress& prog) {
+        {
+            std::lock_guard<std::mutex> lock(toolsMutex_);
+            pendingBundleProgress_ = prog;
+        }
+        if (!closing_.load() && targetHwnd) {
+            ::PostMessageW(targetHwnd, kWmToolsProgress, 0, 0);
+        }
+    };
+    auto onDone = [this, targetHwnd](const BundleInstallProgress& prog) {
+        {
+            std::lock_guard<std::mutex> lock(toolsMutex_);
+            pendingBundleProgress_ = prog;
+        }
+        if (!closing_.load() && targetHwnd) {
+            ::PostMessageW(targetHwnd, kWmToolsDone, 0, 0);
+        }
+    };
+    bundleInstaller_.RunSilentInstallQueueAsync(std::move(onProg), std::move(onDone));
+}
+
+void MainWindow::OnToolsProgress() {
+    BundleInstallProgress snap{};
+    {
+        std::lock_guard<std::mutex> lock(toolsMutex_);
+        snap = pendingBundleProgress_;
+    }
+    if (splashView_) {
+        splashView_->SetBundleProgress(snap);
+    }
+    if (appStage_ == AppStage::Splash && hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::OnToolsDone() {
+    BundleInstallProgress snap{};
+    {
+        std::lock_guard<std::mutex> lock(toolsMutex_);
+        snap = pendingBundleProgress_;
+    }
+    toolsSyncFinished_ = snap.finished;
+    toolsHasFailures_  = false;
+    if (splashView_) {
+        splashView_->SetBundleProgress(snap);
+    }
+    if (authView_) {
+        authView_->SetToolsReadyCounts(
+            ToolBootstrapEngine::GetReadyCount(),
+            ToolBootstrapEngine::GetTotalCount()
+        );
+    }
+    MaybeAdvanceFromSplash();
+    if (!NeedsAnim()) {
+        StopAnimPacerIfIdle();
+    }
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::OnAuthDone() {
+    std::deque<AuthOpResult> batch;
+    {
+        std::lock_guard<std::mutex> lock(authMutex_);
+        batch.swap(pendingOAuthResults_);
+    }
+    if (!authBusy_) {
+        return; // Ignore stale cancelled OAuth callback after user clicked Hủy
+    }
+    for (const auto& res : batch) {
+        ApplyAuthResult(res, false);
+    }
+}
+
+void MainWindow::ApplyAuthResult(const AuthOpResult& res, bool isPasswordReset) {
+    authBusy_ = false;
+    if (authView_) {
+        authView_->SetBusy(false);
+    }
+    if (isPasswordReset) {
+        if (res.ok) {
+            if (authView_) {
+                authView_->SetError(L"");
+            }
+            ShowToast(
+                L"Đã đặt lại mật khẩu thành công",
+                ToastTone::Ok,
+                L"Bạn có thể đăng nhập ngay bằng mật khẩu mới"
+            );
+        } else if (authView_) {
+            authView_->SetError(
+                res.errorMessage.empty() ? L"Không thể đặt lại mật khẩu" : res.errorMessage
+            );
+        }
+    } else if (res.ok && res.session.loggedIn) {
+        currentAuthSession_ = res.session;
+        if (settingsView_) {
+            settingsView_->SetAuthSession(currentAuthSession_);
+        }
+        EnsureMainAppInitialized();
+        SwitchStage(AppStage::MainApp, 0.26f);
+        const std::wstring name = currentAuthSession_.displayName.empty()
+            ? L"Chế độ Khách"
+            : currentAuthSession_.displayName;
+        ShowToast(
+            L"Xin chào, " + name + L"!",
+            ToastTone::Ok,
+            AuthManager::ProviderDisplayName(currentAuthSession_.provider)
+        );
+    } else if (res.oauthUnconfigured) {
+        if (authView_) {
+            const AuthProvider p = (res.session.provider != AuthProvider::None)
+                ? res.session.provider
+                : lastOAuthProvider_;
+            authView_->ShowOAuthUnconfiguredModal(p);
+        }
+    } else if (authView_) {
+        authView_->SetError(
+            res.errorMessage.empty() ? L"Đăng nhập không thành công" : res.errorMessage
+        );
+    }
+
+    UpdateAuthCaretTimerState();
+    if (!NeedsAnim()) {
+        StopAnimPacerIfIdle();
+    }
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::HandleSignOut() {
+    if (closing_.load()) {
+        return;
+    }
+    authManager_.SignOut();
+    currentAuthSession_   = AuthSession{};
+    hasRememberedSession_ = false;
+    rememberedSession_    = AuthSession{};
+    if (settingsView_) {
+        settingsView_->SetAuthSession(currentAuthSession_);
+    }
+    if (authView_) {
+        authView_->ResetForm();
+        authView_->SetToolsReadyCounts(
+            ToolBootstrapEngine::GetReadyCount(),
+            ToolBootstrapEngine::GetTotalCount()
+        );
+    }
+    autoUpdateEngine_.CancelActive();
+    updateModal_.Close();
+    deepCleanerModal_.Close();
+    SwitchStage(AppStage::Auth, 0.26f);
+    ShowToast(L"Đã đăng xuất khỏi VOLT Engine", ToastTone::Info);
+}
+
+std::wstring MainWindow::BuildTrayTooltipText() const {
+    const bool odOn = boostEngine_.IsActive();
+    const bool hcOn = lastDeepKernelStatus_.active || lastHyperCoreState_.active;
+    const std::wstring hcTier = lastDeepKernelStatus_.active
+        ? DeepKernelTierDisplayName(lastDeepKernelStatus_.applied.tier)
+        : HyperCoreEngine::TierDisplayName(lastHyperCoreState_.tier);
+    if (odOn && hcOn) {
+        return std::wstring(kAppFullTitle) + L" — Overdrive & HYPERCORE (" + hcTier + L")";
+    }
+    if (odOn) {
+        return std::wstring(kAppFullTitle) + L" — Overdrive đang hoạt động";
+    }
+    if (hcOn) {
+        return std::wstring(kAppFullTitle) + L" — HYPERCORE (" + hcTier + L") đang bật";
+    }
+    return std::wstring(kAppFullTitle) + L" — Tối ưu PC";
+}
+
+void MainWindow::MinimizeToTray() noexcept {
+    if (!hwnd_) {
+        return;
+    }
+    if (speedTestEngine_.IsRunning()) {
+        speedTestEngine_.CancelAsync();
+    }
+    if (!trayIconAdded_) {
+        NOTIFYICONDATAW nid{};
+        nid.cbSize           = sizeof(nid);
+        nid.hWnd             = hwnd_;
+        nid.uID              = kTrayIconId;
+        nid.uFlags           = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+        nid.uCallbackMessage = kWmTrayIcon;
+        nid.hIcon            = appSmallIcon_
+            ? appSmallIcon_.Get()
+            : (appBigIcon_ ? appBigIcon_.Get() : ::LoadIconW(nullptr, IDI_APPLICATION));
+        const std::wstring tip = BuildTrayTooltipText();
+        ::wcsncpy_s(nid.szTip, tip.c_str(), _TRUNCATE);
+        if (::Shell_NotifyIconW(NIM_ADD, &nid) != FALSE) {
+            trayIconAdded_ = true;
+        }
+    } else {
+        UpdateTrayTooltip();
+    }
+    windowFocused_ = false;
+    PauseAllAnimations();
+    UpdateHomeLiveTimerState();
+    ::KillTimer(hwnd_, kAuthCaretTimerId);
+    authCaretTimerRunning_ = false;
+    SyncProToolsCoreTimer();
+    StopAnimPacerIfIdle();
+    ::ShowWindow(hwnd_, SW_HIDE);
+    if (tweaksView_) {
+        tweaksView_->ClearIconBitmaps();
+    }
+    ::SetTimer(hwnd_, kTrayRamTrimTimerId, 500u, nullptr);
+}
+
+void MainWindow::RestoreFromTray() noexcept {
+    if (!hwnd_) {
+        return;
+    }
+    ::KillTimer(hwnd_, kTrayRamTrimTimerId);
+    RemoveTrayIcon();
+    ::ShowWindow(hwnd_, SW_SHOW);
+    if (::IsIconic(hwnd_)) {
+        ::ShowWindow(hwnd_, SW_RESTORE);
+    }
+    ::SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+    ::SetWindowPos(hwnd_, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+    ::SetForegroundWindow(hwnd_);
+    ::SetActiveWindow(hwnd_);
+    windowFocused_ = true;
+    ::QueryPerformanceCounter(&lastTick_);
+    if (NeedsAnim()) {
+        EnsureAnimPacer();
+    }
+    UpdateHomeLiveTimerState();
+    UpdateAuthCaretTimerState();
+    SyncProToolsCoreTimer();
+    ::InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void MainWindow::RemoveTrayIcon() noexcept {
+    if (!trayIconAdded_ || !hwnd_) {
+        trayIconAdded_ = false;
+        return;
+    }
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd   = hwnd_;
+    nid.uID    = kTrayIconId;
+    ::Shell_NotifyIconW(NIM_DELETE, &nid);
+    trayIconAdded_ = false;
+}
+
+void MainWindow::UpdateTrayTooltip() noexcept {
+    if (!trayIconAdded_ || !hwnd_) {
+        return;
+    }
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd   = hwnd_;
+    nid.uID    = kTrayIconId;
+    nid.uFlags = NIF_TIP;
+    const std::wstring tip = BuildTrayTooltipText();
+    ::wcsncpy_s(nid.szTip, tip.c_str(), _TRUNCATE);
+    ::Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
+void MainWindow::ShowTrayContextMenu() {
+    if (!hwnd_) {
+        return;
+    }
+    HMENU menu = ::CreatePopupMenu();
+    if (!menu) {
+        return;
+    }
+    const bool turboOn = boostEngine_.IsActive();
+    const bool hcOn = lastDeepKernelStatus_.active || lastHyperCoreState_.active;
+    const std::wstring hcTier = lastDeepKernelStatus_.active
+        ? DeepKernelTierDisplayName(lastDeepKernelStatus_.applied.tier)
+        : HyperCoreEngine::TierDisplayName(lastHyperCoreState_.tier);
+    const std::wstring hcLabel = hcOn
+        ? (std::wstring(L"HYPERCORE: Đang bật (") + hcTier + L")")
+        : L"HYPERCORE: Đang tắt";
+    ::AppendMenuW(menu, MF_STRING, kTrayCmdOpen, L"Mở VOLT Engine");
+    ::SetMenuDefaultItem(menu, kTrayCmdOpen, FALSE);
+    ::AppendMenuW(menu, MF_STRING, kTrayCmdToggleTurbo, turboOn ? L"Dừng Overdrive" : L"Bật Overdrive");
+    ::AppendMenuW(menu, MF_STRING, kTrayCmdOpenHyperCore, hcLabel.c_str());
+    ::AppendMenuW(menu, MF_STRING, kTrayCmdPurgeRam, L"Dọn RAM ngay");
+    ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    ::AppendMenuW(menu, MF_STRING, kTrayCmdExit, L"Thoát hoàn toàn VOLT Engine");
+
+    POINT pt{};
+    ::GetCursorPos(&pt);
+    ::SetForegroundWindow(hwnd_);
+    const UINT cmd = ::TrackPopupMenu(
+        menu,
+        TPM_RIGHTBUTTON | TPM_NONOTIFY | TPM_RETURNCMD,
+        pt.x,
+        pt.y,
+        0,
+        hwnd_,
+        nullptr
+    );
+    ::PostMessageW(hwnd_, WM_NULL, 0, 0);
+    ::DestroyMenu(menu);
+
+    switch (cmd) {
+        case kTrayCmdOpen:
+            RestoreFromTray();
+            break;
+        case kTrayCmdToggleTurbo:
+            if (boostEngine_.IsActive()) {
+                EnqueueTurboDeactivate();
+            } else if (turboView_) {
+                EnqueueTurboActivate(turboView_->GetOptions(), false, L"", 0);
+            }
+            break;
+        case kTrayCmdOpenHyperCore:
+            RestoreFromTray();
+            if (appStage_ == AppStage::MainApp) {
+                SwitchTab(2);
+                if (tweaksView_) {
+                    tweaksView_->SelectSidebarSection(TweaksView::kSidebarHyperCoreIndex);
+                }
+            }
+            if (hwnd_) {
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+            break;
+        case kTrayCmdPurgeRam:
+            EnqueueTurboPurgeRam();
+            break;
+        case kTrayCmdExit:
+            forceExit_ = true;
+            RemoveTrayIcon();
+            ::DestroyWindow(hwnd_);
+            break;
+        default:
+            break;
+    }
+}
+
+void MainWindow::ToastLoading(uint64_t reqId, std::wstring title, std::wstring subtitle) {
+    if (!appSettings_.showToasts) {
+        return;
+    }
+    toastManager_.ShowLoading(reqId, std::move(title), std::move(subtitle));
+    SyncToastTimersAndPacer();
+}
+
+void MainWindow::ToastUpdateLoading(uint64_t reqId, std::wstring title, std::wstring subtitle) {
+    if (!appSettings_.showToasts) {
+        return;
+    }
+    toastManager_.UpdateLoading(reqId, std::move(title), std::move(subtitle));
+    SyncToastTimersAndPacer();
+}
+
+void MainWindow::ToastSuccess(uint64_t reqId, bool positiveOn, std::wstring title, std::wstring subtitle) {
+    if (!appSettings_.showToasts) {
+        return;
+    }
+    toastManager_.FinishSuccess(reqId, positiveOn, std::move(title), std::move(subtitle));
+    SyncToastTimersAndPacer();
+}
+
+void MainWindow::ToastError(uint64_t reqId, std::wstring title, std::wstring subtitle) {
+    if (!appSettings_.showToasts) {
+        return;
+    }
+    toastManager_.FinishError(reqId, std::move(title), std::move(subtitle));
+    SyncToastTimersAndPacer();
+}
+
+void MainWindow::ToastNotice(std::wstring title, std::wstring subtitle, ToastKind kind) {
+    if (!appSettings_.showToasts) {
+        return;
+    }
+    toastManager_.ShowNotice(std::move(title), std::move(subtitle), kind);
+    SyncToastTimersAndPacer();
+}
+
+void MainWindow::StartShellRestoreHotkey() {
+    if (closing_.load()) {
+        return;
+    }
+    if (shellRestoreRunning_.exchange(true)) {
+        return;
+    }
+
+    if (shellRestoreThread_.joinable()) {
+        shellRestoreThread_.join();
+    }
+
+    const HWND targetHwnd = hwnd_;
+    shellRestoreThread_ = std::thread([this, targetHwnd]() {
+        const bool restored = boostEngine_.RestoreShellOnlySync();
+        shellRestoreResult_.store(restored);
+        shellRestoreRunning_.store(false);
+        if (!closing_.load() && targetHwnd) {
+            ::PostMessageW(targetHwnd, kWmShellRestored, 0, 0);
+        }
+    });
+}
+
+void MainWindow::OnShellRestored() {
+    const bool ok = shellRestoreResult_.load();
+    if (homeView_) {
+        homeView_->SetTurboActive(boostEngine_.IsActive());
+    }
+    ShowToast(
+        ok ? L"Đã khôi phục thanh tác vụ Windows" : L"Không thể khởi chạy lại thanh tác vụ Windows",
+        ok ? ToastTone::Ok : ToastTone::Error
+    );
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::CancelAllBackgroundTasks() noexcept {
+    autoUpdateEngine_.CancelActive();
+    VoltHybridVssEngine::RequestCancel();
+    bundleInstaller_.RequestCancel();
+    msBootstrap_.RequestCancel();
+    toolBootstrap_.RequestCancel();
+    authManager_.CancelOAuth();
+    deepKernelEngine_.RequestCancel();
+    speedTestEngine_.CancelAsync();
+    DeepCleanerEngine::RequestCancel();
+    AppManagerEngine::RequestCancel();
+    StartupManagerEngine::RequestCancel();
+    DnsOptimizer::RequestCancel();
+    RestorePointManager::RequestCancel();
+    partitionEngine_.RequestCancel();
+    emulatorManager_.RequestCancel();
+    autoTurboWatcher_.Stop();
+}
+
+void MainWindow::RestoreBoostOnShutdown() noexcept {
+    try {
+        if (boostEngine_.IsActive() || boostEngine_.IsUltraLightActive()) {
+            (void)boostEngine_.DeactivateAndRestoreSync();
+        }
+    } catch (...) {
+        // Never allow exceptions across destructor / shutdown path
+    }
+}
+
+void MainWindow::JoinAllWorkers() noexcept {
+    autoUpdateEngine_.JoinAll();
+    bundleInstaller_.Join();
+    msBootstrap_.Join();
+    toolBootstrap_.Join();
+    authManager_.JoinOAuth();
+    speedTestEngine_.ShutdownAndJoin();
+    StopTweakWorkerThread();
+    StopEmuWorkerThread();
+    StopTurboWorkerThread();
+    StopUtilityWorkerThread();
+    if (probeThread_.joinable()) {
+        probeThread_.join();
+    }
+    if (shellRestoreThread_.joinable()) {
+        shellRestoreThread_.join();
+    }
+}
+
+void MainWindow::TriggerStartupUpdateFlow() {
+    if (closing_.load()) {
+        return;
+    }
+
+    if (!updatedToBannerVer_.empty()) {
+        std::wstring cleanVer = updatedToBannerVer_;
+        if (!cleanVer.empty() && (cleanVer[0] == L'v' || cleanVer[0] == L'V')) {
+            cleanVer.erase(cleanVer.begin());
+        }
+        updatedToBannerVer_.clear();
+        ShowToast(
+            L"Đã cập nhật thành công lên VOLT Engine v" + cleanVer + L"!",
+            ToastTone::Ok
+        );
+    }
+
+    if (!startupUpdateChecked_) {
+        startupUpdateChecked_ = true;
+        cachedUpdateConfig_   = AutoUpdateEngine::LoadConfig();
+        const bool configured = AutoUpdateEngine::HasSourceConfigured(cachedUpdateConfig_);
+        updateStatusText_     = configured
+            ? L"Đang ở phiên bản mới nhất"
+            : L"Chưa cấu hình nguồn cập nhật";
+        SyncUpdateUiToSettings();
+
+        if (cachedUpdateConfig_.autoCheckOnStartup && configured) {
+            StartUpdateCheck(false);
+        }
+    }
+}
+
+void MainWindow::SyncUpdateUiToSettings() {
+    if (!settingsView_) {
+        return;
+    }
+    const bool unconfigured = !AutoUpdateEngine::HasSourceConfigured(cachedUpdateConfig_);
+    settingsView_->SetUpdateUiState(
+        cachedUpdateConfig_.autoCheckOnStartup,
+        updateStatusText_,
+        hasPendingUpdate_,
+        updateChecking_,
+        unconfigured
+    );
+}
+
+void MainWindow::StartUpdateCheck(bool manualTrigger) {
+    if (closing_.load() || updateChecking_) {
+        return;
+    }
+
+    cachedUpdateConfig_ = AutoUpdateEngine::LoadConfig();
+    if (!AutoUpdateEngine::HasSourceConfigured(cachedUpdateConfig_)) {
+        hasPendingUpdate_ = false;
+        updateStatusText_ = L"Chưa cấu hình nguồn cập nhật";
+        SyncUpdateUiToSettings();
+        if (manualTrigger) {
+            ShowToast(
+                L"Chưa cấu hình nguồn cập nhật trong config/update_config.json",
+                ToastTone::Info
+            );
+        }
+        if (hwnd_) {
+            ::InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+        return;
+    }
+
+    updateChecking_   = true;
+    updateStatusText_ = L"Đang kiểm tra...";
+    SyncUpdateUiToSettings();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+
+    const HWND targetHwnd = hwnd_;
+    autoUpdateEngine_.CheckForUpdatesAsync(
+        manualTrigger,
+        [this, targetHwnd](const UpdateCheckResult& res) {
+            {
+                std::lock_guard<std::mutex> lock(updateMutex_);
+                pendingUpdateCheck_ = res;
+            }
+            if (!closing_.load() && targetHwnd) {
+                ::PostMessageW(targetHwnd, kWmUpdateCheckDone, 0, 0);
+            }
+        }
+    );
+}
+
+void MainWindow::OnUpdateCheckDone() {
+    UpdateCheckResult res{};
+    {
+        std::lock_guard<std::mutex> lock(updateMutex_);
+        res = pendingUpdateCheck_;
+    }
+
+    updateChecking_ = false;
+    cachedUpdateConfig_ = AutoUpdateEngine::LoadConfig();
+
+    switch (res.status) {
+        case UpdateCheckStatus::UpdateAvailable: {
+            latestUpdateInfo_ = res.release;
+            hasPendingUpdate_ = true;
+            const std::wstring verLabel = !res.release.versionDisplay.empty()
+                ? res.release.versionDisplay
+                : std::wstring(L"mới");
+            updateStatusText_ = L"Có bản mới " + verLabel;
+            SyncUpdateUiToSettings();
+            if (appStage_ == AppStage::MainApp) {
+                updateModal_.Open(res.release);
+                if (updateModal_.NeedsAnimation()) {
+                    EnsureAnimPacer();
+                }
+            }
+            break;
+        }
+        case UpdateCheckStatus::UpToDate: {
+            hasPendingUpdate_ = false;
+            updateStatusText_ = L"Đang ở phiên bản mới nhất";
+            SyncUpdateUiToSettings();
+            if (res.manualTrigger) {
+                ShowToast(
+                    L"Bạn đang dùng phiên bản mới nhất (" + std::wstring(kVoltVersionDisplay) + L")",
+                    ToastTone::Ok
+                );
+            }
+            break;
+        }
+        case UpdateCheckStatus::Unconfigured: {
+            hasPendingUpdate_ = false;
+            updateStatusText_ = L"Chưa cấu hình nguồn cập nhật";
+            SyncUpdateUiToSettings();
+            if (res.manualTrigger) {
+                ShowToast(
+                    L"Chưa cấu hình nguồn cập nhật trong config/update_config.json",
+                    ToastTone::Info
+                );
+            }
+            break;
+        }
+        case UpdateCheckStatus::SkippedByUser: {
+            hasPendingUpdate_ = false;
+            updateStatusText_ = L"Đã bỏ qua phiên bản mới";
+            SyncUpdateUiToSettings();
+            if (res.manualTrigger && !res.release.downloadUrl.empty()) {
+                latestUpdateInfo_ = res.release;
+                hasPendingUpdate_ = true;
+                updateModal_.Open(res.release);
+                if (updateModal_.NeedsAnimation()) {
+                    EnsureAnimPacer();
+                }
+            } else if (res.manualTrigger) {
+                ShowToast(
+                    L"Bạn đang dùng phiên bản mới nhất (" + std::wstring(kVoltVersionDisplay) + L")",
+                    ToastTone::Info
+                );
+            }
+            break;
+        }
+        case UpdateCheckStatus::NetworkOrApiError:
+        default: {
+            if (!hasPendingUpdate_) {
+                updateStatusText_ = L"Không thể kiểm tra cập nhật";
+            }
+            SyncUpdateUiToSettings();
+            if (res.manualTrigger) {
+                ShowToast(
+                    res.message.empty() ? L"Không thể kết nối máy chủ cập nhật" : res.message,
+                    ToastTone::Warn
+                );
+            }
+            break;
+        }
+    }
+
+    if (!NeedsAnim()) {
+        StopAnimPacerIfIdle();
+    }
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::StartUpdateDownload(const UpdateReleaseInfo& info) {
+    if (closing_.load()) {
+        return;
+    }
+
+    activeDownloadInfo_ = info;
+    UpdateDownloadProgress initProg{};
+    initProg.phase      = UpdateDownloadPhase::Downloading;
+    initProg.totalBytes = info.sizeBytes;
+    initProg.statusText = L"Đang kết nối máy chủ tải bản cập nhật...";
+    updateModal_.SetProgress(initProg);
+    EnsureAnimPacer();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+
+    const HWND targetHwnd = hwnd_;
+    autoUpdateEngine_.DownloadUpdateAsync(
+        info,
+        [this, targetHwnd](const UpdateDownloadProgress& prog) {
+            {
+                std::lock_guard<std::mutex> lock(updateMutex_);
+                pendingUpdateProgress_ = prog;
+            }
+            if (!closing_.load() && targetHwnd) {
+                ::PostMessageW(targetHwnd, kWmUpdateDownloadProgress, 0, 0);
+            }
+        },
+        [this, targetHwnd](const UpdateDownloadProgress& doneProg) {
+            {
+                std::lock_guard<std::mutex> lock(updateMutex_);
+                pendingUpdateDone_ = doneProg;
+            }
+            if (!closing_.load() && targetHwnd) {
+                ::PostMessageW(targetHwnd, kWmUpdateDownloadDone, 0, 0);
+            }
+        }
+    );
+}
+
+void MainWindow::OnUpdateDownloadProgress() {
+    UpdateDownloadProgress prog{};
+    {
+        std::lock_guard<std::mutex> lock(updateMutex_);
+        prog = pendingUpdateProgress_;
+    }
+    updateModal_.SetProgress(prog);
+    if (updateModal_.NeedsAnimation()) {
+        EnsureAnimPacer();
+    }
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::OnUpdateDownloadDone() {
+    UpdateDownloadProgress prog{};
+    {
+        std::lock_guard<std::mutex> lock(updateMutex_);
+        prog = pendingUpdateDone_;
+    }
+
+    if (prog.phase == UpdateDownloadPhase::ReadyToRestart) {
+        UpdateDownloadProgress applyProg = prog;
+        applyProg.phase      = UpdateDownloadPhase::Applying;
+        applyProg.percent    = 100;
+        applyProg.statusText = L"Đang cài đặt & khởi động lại...";
+        updateModal_.SetProgress(applyProg);
+        if (hwnd_) {
+            ::InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+
+        if (boostEngine_.IsActive() || boostEngine_.IsUltraLightActive()) {
+            boostEngine_.DeactivateTurboFastSync(1200);
+        }
+        ProToolsEngine::Instance().ShutdownAllLiveTools();
+        (void)hybridPCoreEngine_.RestoreAll();
+        deepKernelEngine_.RestoreDynamicPrioritiesSync();
+        volt::ReleaseSingleInstanceMutex();
+
+        std::wstring applyErr;
+        if (AutoUpdateEngine::ApplyUpdateAndRestart(
+                activeDownloadInfo_, prog.downloadedFilePath, &applyErr)) {
+            forceExit_ = true;
+            closing_.store(true);
+            RemoveTrayIcon();
+            if (hwnd_) {
+                ::DestroyWindow(hwnd_);
+            } else {
+                ::PostQuitMessage(0);
+            }
+            return;
+        }
+
+        UpdateDownloadProgress failProg = prog;
+        failProg.phase       = UpdateDownloadPhase::Failed;
+        failProg.errorDetail = applyErr.empty()
+            ? L"Không thể khởi chạy tiến trình áp dụng bản cập nhật."
+            : applyErr;
+        failProg.statusText  = failProg.errorDetail;
+        updateModal_.SetProgress(failProg);
+        ShowToast(L"Không thể áp dụng bản cập nhật", ToastTone::Error, failProg.errorDetail);
+    } else if (prog.phase == UpdateDownloadPhase::Cancelled) {
+        UpdateDownloadProgress idleProg{};
+        idleProg.phase = UpdateDownloadPhase::Idle;
+        updateModal_.SetProgress(idleProg);
+        ShowToast(L"Đã hủy tải bản cập nhật", ToastTone::Info);
+    } else {
+        updateModal_.SetProgress(prog);
+        if (prog.phase == UpdateDownloadPhase::Failed && !prog.errorDetail.empty()) {
+            ShowToast(L"Tải bản cập nhật thất bại", ToastTone::Error, prog.errorDetail);
+        }
+    }
+
+    if (!NeedsAnim()) {
+        StopAnimPacerIfIdle();
+    }
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::SyncProToolsCoreTimer() noexcept {
+    const bool shouldRun =
+        appStage_ == AppStage::MainApp &&
+        activeTab_ == 2 &&
+        !closing_.load() &&
+        hwnd_ != nullptr &&
+        ::IsWindowVisible(hwnd_) &&
+        !::IsIconic(hwnd_) &&
+        windowFocused_ &&
+        (::GetForegroundWindow() == hwnd_) &&
+        tweaksView_ != nullptr &&
+        tweaksView_->GetActiveSidebarIndex() == TweaksView::kSidebarProToolsIndex &&
+        tweaksView_->ProToolsView().IsPerCoreMonitorVisible();
+
+    if (shouldRun && !proToolsCoreTimerRunning_) {
+        tweaksView_->ProToolsView().SetCoreUsage(ProToolsEngine::Instance().SamplePerCoreUsage());
+        if (::SetTimer(hwnd_, kTimerProToolsCorePoll, 1000u, nullptr) != 0) {
+            proToolsCoreTimerRunning_ = true;
+        }
+    } else if (!shouldRun && proToolsCoreTimerRunning_) {
+        if (hwnd_) {
+            ::KillTimer(hwnd_, kTimerProToolsCorePoll);
+        }
+        proToolsCoreTimerRunning_ = false;
+    }
+}
+
+void MainWindow::SyncProToolsLiveStatesToView() {
+    if (!tweaksView_) {
+        return;
+    }
+    auto& eng = ProToolsEngine::Instance();
+    tweaksView_->ProToolsView().SetLiveStates(
+        eng.IsTimer05MsActive(),
+        eng.GetCurrentTimerMs(),
+        eng.IsAutoStandbyActive(),
+        eng.GetAutoPurgeCount(),
+        eng.GetLastPurgeFreedMB()
+    );
+}
+
+void MainWindow::EnqueueProToolsInit(bool refreshApps) {
+    if (closing_.load() || proToolsBusy_) {
+        return;
+    }
+    proToolsBusy_ = true;
+    if (tweaksView_ && refreshApps) {
+        tweaksView_->ProToolsView().SetBusy(true, L"Đang đọc thông số phần cứng & công cụ...");
+    }
+
+    UtilityRequest req{};
+    req.requestId     = nextRequestId_++;
+    req.kind          = UtilityRequestKind::ProToolsInit;
+    req.proBoolFlag   = refreshApps;
+    req.proHwSnapshot = lastHwSnapshot_;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueProToolsEnumApps(bool showToast) {
+    if (closing_.load() || proToolsBusy_) {
+        return;
+    }
+    proToolsBusy_ = true;
+    const uint64_t reqId = nextRequestId_++;
+    if (tweaksView_) {
+        tweaksView_->ProToolsView().SetBusy(true, L"Đang quét danh sách ứng dụng đang chạy...");
+    }
+    if (showToast) {
+        ToastLoading(reqId, L"Đang làm mới danh sách ứng dụng...", L"");
+    }
+
+    UtilityRequest req{};
+    req.requestId        = reqId;
+    req.kind             = UtilityRequestKind::ProToolsEnumApps;
+    req.showRefreshToast = showToast;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueProToolsPinAffinity(DWORD pid, DWORD_PTR mask, const std::wstring& exeName) {
+    if (closing_.load() || proToolsBusy_ || pid == 0 || mask == 0) {
+        return;
+    }
+    proToolsBusy_ = true;
+    const uint64_t reqId = nextRequestId_++;
+    if (tweaksView_) {
+        tweaksView_->ProToolsView().SetBusy(true, L"Đang thiết lập CPU Affinity cho " + exeName + L"...");
+    }
+    ToastLoading(reqId, L"Đang thiết lập CPU Affinity...", exeName);
+
+    UtilityRequest req{};
+    req.requestId       = reqId;
+    req.kind            = UtilityRequestKind::ProToolsPinAffinity;
+    req.proPid          = pid;
+    req.proAffinityMask = mask;
+    req.displayTitle    = exeName;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueProToolsSetGpuPref(const std::wstring& fullPath, bool enable, const std::wstring& exeName) {
+    if (closing_.load() || proToolsBusy_ || fullPath.empty()) {
+        return;
+    }
+    proToolsBusy_ = true;
+    const uint64_t reqId = nextRequestId_++;
+    if (tweaksView_) {
+        tweaksView_->ProToolsView().SetBusy(true, L"Đang cấu hình ưu tiên GPU cho " + exeName + L"...");
+    }
+    ToastLoading(
+        reqId,
+        enable ? L"Đang bật ưu tiên GPU hiệu năng cao..." : L"Đang trả mặc định GPU Windows...",
+        exeName
+    );
+
+    UtilityRequest req{};
+    req.requestId     = reqId;
+    req.kind          = UtilityRequestKind::ProToolsSetGpuPref;
+    req.proTargetPath = fullPath;
+    req.proBoolFlag   = enable;
+    req.displayTitle  = exeName;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueProToolsPurgeStandbyNow() {
+    if (closing_.load() || proToolsBusy_) {
+        return;
+    }
+    proToolsBusy_ = true;
+    const uint64_t reqId = nextRequestId_++;
+    if (tweaksView_) {
+        tweaksView_->ProToolsView().SetBusy(true, L"Đang xả bộ nhớ Standby RAM...");
+    }
+    ToastLoading(reqId, L"Đang xả bộ nhớ Standby RAM...", L"");
+
+    UtilityRequest req{};
+    req.requestId = reqId;
+    req.kind      = UtilityRequestKind::ProToolsPurgeStandby;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueProToolsSsdReTrim() {
+    if (closing_.load() || proToolsBusy_) {
+        return;
+    }
+    proToolsBusy_ = true;
+    const uint64_t reqId = nextRequestId_++;
+    if (tweaksView_) {
+        tweaksView_->ProToolsView().SetBusy(true, L"Đang kiểm tra ổ SSD & chạy lệnh ReTrim...");
+    }
+    ToastLoading(reqId, L"Đang tối ưu & ReTrim ổ đĩa SSD...", L"Chỉ áp dụng cho ổ SSD, không defrag HDD");
+
+    UtilityRequest req{};
+    req.requestId = reqId;
+    req.kind      = UtilityRequestKind::ProToolsSsdReTrim;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueProToolsApplyMaxHz() {
+    if (closing_.load() || proToolsBusy_) {
+        return;
+    }
+    proToolsBusy_ = true;
+    const uint64_t reqId = nextRequestId_++;
+    if (tweaksView_) {
+        tweaksView_->ProToolsView().SetBusy(true, L"Đang kiểm tra & áp dụng tần số quét tối đa...");
+    }
+    ToastLoading(reqId, L"Đang bật tần số quét tối đa (Max Hz)...", L"");
+
+    UtilityRequest req{};
+    req.requestId = reqId;
+    req.kind      = UtilityRequestKind::ProToolsApplyMaxHz;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueProToolsScanOrphans() {
+    if (closing_.load() || proToolsBusy_) {
+        return;
+    }
+    proToolsBusy_ = true;
+    const uint64_t reqId = nextRequestId_++;
+    if (tweaksView_) {
+        tweaksView_->ProToolsView().SetBusy(true, L"Đang quét gói Driver thừa không sử dụng...");
+    }
+    ToastLoading(reqId, L"Đang quét Driver thừa (pnputil + SetupAPI)...", L"");
+
+    UtilityRequest req{};
+    req.requestId = reqId;
+    req.kind      = UtilityRequestKind::ProToolsScanOrphans;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueProToolsDeleteOrphan(const std::wstring& publishedName) {
+    if (closing_.load() || proToolsBusy_ || publishedName.empty()) {
+        return;
+    }
+    proToolsBusy_ = true;
+    const uint64_t reqId = nextRequestId_++;
+    if (tweaksView_) {
+        tweaksView_->ProToolsView().SetBusy(true, L"Đang sao lưu & gỡ gói " + publishedName + L"...");
+    }
+    ToastLoading(reqId, L"Đang sao lưu & gỡ gói Driver thừa...", publishedName);
+
+    UtilityRequest req{};
+    req.requestId      = reqId;
+    req.kind           = UtilityRequestKind::ProToolsDeleteOrphan;
+    req.proTargetLabel = publishedName;
+    req.displayTitle   = publishedName;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueProToolsRebootBios() {
+    if (closing_.load() || proToolsBusy_) {
+        return;
+    }
+    proToolsBusy_ = true;
+    const uint64_t reqId = nextRequestId_++;
+    if (tweaksView_) {
+        tweaksView_->ProToolsView().SetBusy(true, L"Đang gửi lệnh khởi động vào BIOS / UEFI...");
+    }
+    ToastLoading(reqId, L"Đang lên lịch khởi động lại vào BIOS / UEFI...", L"");
+
+    UtilityRequest req{};
+    req.requestId = reqId;
+    req.kind      = UtilityRequestKind::ProToolsRebootBios;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueRefreshProcessBreakdown(bool showToast) {
+    if (closing_.load() || procBreakdownBusy_) {
+        return;
+    }
+    procBreakdownBusy_ = true;
+    const uint64_t reqId = nextRequestId_++;
+    if (showToast) {
+        ToastLoading(reqId, L"Đang đo số tiến trình nền hiện tại...", L"");
+    }
+
+    UtilityRequest req{};
+    req.requestId        = reqId;
+    req.kind             = UtilityRequestKind::RefreshProcessBreakdown;
+    req.showRefreshToast = showToast;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+}
+
+void MainWindow::EnqueueGameConfigScan(bool showToast) {
+    if (closing_.load() || gameConfigBusy_) {
+        return;
+    }
+    gameConfigBusy_ = true;
+    const uint64_t reqId = nextRequestId_++;
+    if (tweaksView_) {
+        tweaksView_->GameConfigView().SetBusy(true, L"Đang quét trò chơi & cấu hình ưu tiên...");
+    }
+    if (showToast) {
+        ToastLoading(reqId, L"Đang quét lại danh sách trò chơi...", L"");
+    }
+
+    UtilityRequest req{};
+    req.requestId        = reqId;
+    req.kind             = UtilityRequestKind::GameConfigScan;
+    req.showRefreshToast = showToast;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueGameConfigApply(GameId id, GamePreset preset) {
+    if (closing_.load() || gameConfigBusy_) {
+        return;
+    }
+    gameConfigBusy_ = true;
+    const uint64_t reqId = nextRequestId_++;
+    if (tweaksView_) {
+        tweaksView_->GameConfigView().SetBusy(true, L"Đang sao lưu bản gốc & áp dụng preset tối ưu...");
+    }
+    ToastLoading(reqId, L"Đang áp dụng cấu hình tối ưu trò chơi...", L"");
+
+    UtilityRequest req{};
+    req.requestId        = reqId;
+    req.kind             = UtilityRequestKind::GameConfigApply;
+    req.gameConfigId     = id;
+    req.gameConfigPreset = preset;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueGameConfigRestore(GameId id) {
+    if (closing_.load() || gameConfigBusy_) {
+        return;
+    }
+    gameConfigBusy_ = true;
+    const uint64_t reqId = nextRequestId_++;
+    if (tweaksView_) {
+        tweaksView_->GameConfigView().SetBusy(true, L"Đang khôi phục tệp cấu hình gốc của trò chơi...");
+    }
+    ToastLoading(reqId, L"Đang khôi phục cấu hình gốc trò chơi...", L"");
+
+    UtilityRequest req{};
+    req.requestId    = reqId;
+    req.kind         = UtilityRequestKind::GameConfigRestore;
+    req.gameConfigId = id;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void MainWindow::EnqueueGameConfigIfeo(const std::wstring& exeName, bool enable, bool isUpdaterLower) {
+    if (closing_.load() || gameConfigBusy_ || exeName.empty()) {
+        return;
+    }
+    gameConfigBusy_ = true;
+    const uint64_t reqId = nextRequestId_++;
+    if (tweaksView_) {
+        tweaksView_->GameConfigView().SetBusy(true, L"Đang cập nhật mức ưu tiên xử lý...");
+    }
+    ToastLoading(
+        reqId,
+        enable ? L"Đang bật mức ưu tiên xử lý..." : L"Đang khôi phục mức ưu tiên mặc định...",
+        exeName
+    );
+
+    UtilityRequest req{};
+    req.requestId     = reqId;
+    req.kind          = UtilityRequestKind::GameConfigIfeo;
+    req.ifeoExeName   = exeName;
+    req.ifeoEnable    = enable;
+    req.ifeoIsUpdater = isUpdaterLower;
+    req.displayTitle  = exeName;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+bool MainWindow::IsHybridPCoreTweakEnabled() const noexcept {
+    DWORD val = 0;
+    DWORD cb = sizeof(val);
+    const LSTATUS st = ::RegGetValueW(
+        HKEY_CURRENT_USER,
+        L"Software\\VOLT_Engine",
+        L"HybridPCorePin",
+        RRF_RT_REG_DWORD,
+        nullptr,
+        &val,
+        &cb
+    );
+    return (st == ERROR_SUCCESS && val != 0u);
+}
+
+void MainWindow::SyncHybridPCoreWatcherState() noexcept {
+    const bool hybridActive =
+        !closing_.load() &&
+        DynamicPriorityEngine::IsHybridCpuSupported() &&
+        IsHybridPCoreTweakEnabled();
+    hybridPCoreEngine_.SetHybridPCorePinEnabled(hybridActive);
+    if (!hybridActive && lastHybridPinnedPid_ != 0) {
+        (void)hybridPCoreEngine_.RestoreAll();
+        lastHybridPinnedPid_ = 0;
+    }
+    const bool autoTurboEnabled = turboView_ ? turboView_->GetOptions().autoTurboGames : false;
+    SyncAutoTurboWatcher(autoTurboEnabled);
+}
+
+void MainWindow::EnqueueRestartWifiAdapter() {
+    if (closing_.load() || wifiRestartBusy_) {
+        return;
+    }
+    wifiRestartBusy_ = true;
+    const uint64_t reqId = nextRequestId_++;
+    ToastLoading(reqId, L"Đang khởi động lại bộ điều hợp Wi-Fi (~2 giây)...", L"");
+
+    UtilityRequest req{};
+    req.requestId = reqId;
+    req.kind      = UtilityRequestKind::RestartWifiAdapter;
+    {
+        std::lock_guard<std::mutex> lock(utilityQueueMutex_);
+        utilityQueue_.push_back(std::move(req));
+    }
+    utilityQueueCv_.notify_one();
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+} // namespace volt

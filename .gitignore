@@ -1,0 +1,34 @@
+# Build outputs and release artifacts (publish binaries via GitHub Releases, not git)
+build/
+out/
+release/
+.vs/
+CMakeFiles/
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.exe
+*.zip
+*.7z
+*.cab
+*.msi
+
+# dist: keep only the publishing docs/scripts
+dist/*
+!dist/HUONG_DAN_PHAT_HANH.txt
+!dist/TAO_BAN_CAP_NHAT.ps1
+
+# Per-user / runtime data and secrets: NEVER commit
+config/
+**/config/auth_config.json
+**/config/auth_session.json
+**/config/local_accounts.json
+**/setup_deps/
+*.user
+*.log
+*.tmp
+Thumbs.db
+.env
+*.secrets.json
+src/engine/AuthDefaults.local.h
