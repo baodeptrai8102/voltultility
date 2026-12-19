@@ -2,6 +2,12 @@
 
 Công cụ tối ưu Windows viết bằng C++20 thuần Win32 + Direct2D / DirectWrite (liên kết tĩnh `/MT`, yêu cầu quyền Administrator).
 
+## Tải xuống (GitHub Releases)
+
+- **Bản phát hành mới nhất (khuyên dùng):** [Tải VOLT Engine từ GitHub Releases](https://github.com/baodeptrai8102/voltultility/releases/latest)
+- **Tải trực tiếp `VOLT.exe` (v3.1.0):** [VOLT.exe (6.01 MB)](https://github.com/baodeptrai8102/voltultility/releases/download/v3.1.0/VOLT.exe)
+- **Tự động cập nhật:** Khi mở `VOLT.exe`, ứng dụng tự kiểm tra bản mới nhất từ GitHub Releases (kèm xác minh `SHA-256`) và hiển thị thông báo cập nhật 1-click.
+
 ## Build
 
 Yêu cầu: Visual Studio 2022 (Desktop development with C++), CMake và Ninja đi kèm VS.

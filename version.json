@@ -1,7 +1,7 @@
 {
   "version": "3.1.0",
   "releaseDate": "2026-12-19",
-  "downloadUrl": "https://raw.githubusercontent.com/baodeptrai8102/voltultility/bin-v3.1.0/VOLT.exe",
+  "downloadUrl": "https://github.com/baodeptrai8102/voltultility/releases/download/v3.1.0/VOLT.exe",
   "sha256": "81a60fac36e3aa19fc681c146106dd714ca0ad9b911f812aacc01cc6de13df0e",
   "assetName": "VOLT.exe",
   "sizeBytes": 6302720,
@@ -11,6 +11,6 @@
     "Nâng cấp HYPERCORE với kiểm tra sức khỏe hệ thống, chống trôi tinh chỉnh (DriftGuard) và đo hiệu năng thực tế.",
     "Hỗ trợ đăng nhập Google & Discord OAuth 2.0 + PKCE trực tiếp trong ứng dụng.",
     "Sửa lỗi cuộn và rung chữ ở danh sách mô-đun Overdrive cho thao tác mượt mà hơn.",
-    "Kích hoạt tự động kiểm tra và cập nhật phiên bản mới với xác minh SHA-256."
+    "Kích hoạt hệ thống tự động kiểm tra và cập nhật phiên bản mới với xác minh SHA-256."
   ]
 }
