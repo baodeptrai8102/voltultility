@@ -16,6 +16,7 @@
 
 #include "engine/HyperCoreBenchmark.h"
 
+#include "core/AppBrand.h"
 #include "core/AtomicFile.h"
 #include "core/BackupManager.h"
 #include "core/OemVendorDetector.h"
@@ -1274,13 +1275,14 @@ HyperCoreReportResult HyperCoreBenchmark::ExportReportSync(const HyperCoreReport
     // ------------------------------------------------------------------------
     // 1. Build Plain UTF-8 TXT Report (Clean Customer Proof, Zero Raw CLI)
     // ------------------------------------------------------------------------
+    const std::string brandUtf8 = WideToUtf8(kAppFullTitle);
     std::string txt;
     txt.reserve(8192);
     txt += "====================================================================\n";
-    txt += "VOLT Engine v3.0 — BAO CAO TOI UU HYPERCORE (DU LIEU DO THAT)\n";
+    txt += brandUtf8 + " — BAO CAO TOI UU HYPERCORE (DU LIEU DO THAT)\n";
     txt += "====================================================================\n";
     txt += "Thoi gian xuat : " + WideToUtf8(stampPretty) + "\n";
-    txt += "Phien ban      : VOLT Engine v3.0\n";
+    txt += "Phien ban      : " + brandUtf8 + "\n";
     txt += "Ke hoach ap    : " + WideToUtf8(planStr) + "\n\n";
 
     txt += "[1] THONG TIN PHAN CUNG & HE THONG\n";
@@ -1381,7 +1383,7 @@ HyperCoreReportResult HyperCoreBenchmark::ExportReportSync(const HyperCoreReport
     html.reserve(16384);
     html += "<!DOCTYPE html><html lang=\"vi\"><head><meta charset=\"UTF-8\">";
     html += "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">";
-    html += "<title>VOLT Engine v3.0 — Báo cáo tối ưu HYPERCORE</title>";
+    html += "<title>" + EscapeHtmlUtf8(brandUtf8) + " — Báo cáo tối ưu HYPERCORE</title>";
     html += "<style>";
     html += "body{margin:0;padding:32px;background:#F3F6FA;color:#1E293B;font-family:'Segoe UI',system-ui,sans-serif;line-height:1.5;}";
     html += ".wrap{max-width:960px;margin:0 auto;}";
@@ -1406,7 +1408,7 @@ HyperCoreReportResult HyperCoreBenchmark::ExportReportSync(const HyperCoreReport
 
     html += "<div class=\"hdr\"><div><div class=\"brand\">VOLT <span>HYPERCORE</span> — Báo cáo tối ưu</div>";
     html += "<div style=\"font-size:13px;color:#475569;margin-top:4px;\">Kế hoạch: <b>" + EscapeHtmlW(planStr) + "</b></div></div>";
-    html += "<div class=\"meta\"><div><b>VOLT Engine v3.0</b></div><div>Thời gian: " + EscapeHtmlW(stampPretty) + "</div></div></div>";
+    html += "<div class=\"meta\"><div><b>" + EscapeHtmlUtf8(brandUtf8) + "</b></div><div>Thời gian: " + EscapeHtmlW(stampPretty) + "</div></div></div>";
 
     html += "<div class=\"card\"><h2>Thông tin máy thật</h2><div class=\"grid\">";
     html += "<div class=\"kv\"><b>Thiết bị:</b> " + EscapeHtmlW(modelStr) + " (" + EscapeHtmlW(profileBadge) + ")</div>";
@@ -1487,7 +1489,7 @@ HyperCoreReportResult HyperCoreBenchmark::ExportReportSync(const HyperCoreReport
     }
     html += "</tbody></table></div>";
 
-    html += "<div class=\"foot\">Báo cáo được tạo tự động từ số liệu đo thật của VOLT Engine v3.0 • Không sử dụng số liệu mô phỏng.</div>";
+    html += "<div class=\"foot\">Báo cáo được tạo tự động từ số liệu đo thật của " + EscapeHtmlUtf8(brandUtf8) + " • Không sử dụng số liệu mô phỏng.</div>";
     html += "</div></body></html>\n";
 
     // ------------------------------------------------------------------------

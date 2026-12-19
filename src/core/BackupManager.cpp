@@ -782,6 +782,14 @@ std::wstring BackupManager::GetWave53AuditLogPath() const {
     return GetConfigDir() + L"\\wave53_audit.log";
 }
 
+std::wstring BackupManager::GetWaveOverdriveUiAuditLogPath() const {
+    return GetConfigDir() + L"\\wave_overdrive_ui_audit.log";
+}
+
+std::wstring BackupManager::GetWaveHyperCoreUiAuditLogPath() const {
+    return GetConfigDir() + L"\\wave_hypercore_ui_audit.log";
+}
+
 std::wstring BackupManager::GetHyperCoreAuditLogPath() const {
     return GetConfigDir() + L"\\hypercore_audit.log";
 }
@@ -1923,6 +1931,67 @@ TurboPrefsRecord BackupManager::LoadTurboPrefs() const {
                     if (!cur.ParseBool(prefs.deepBloatProcessCut)) break;
                 } else if (field == "dynamicGamePriority") {
                     if (!cur.ParseBool(prefs.dynamicGamePriority)) break;
+                } else if (field == "cpuCoreIsolation") {
+                    if (!cur.ParseBool(prefs.cpuCoreIsolation)) break;
+                } else if (field == "freezeBgApps") {
+                    if (!cur.ParseBool(prefs.freezeBgApps)) break;
+                } else if (field == "quietNotifications") {
+                    if (!cur.ParseBool(prefs.quietNotifications)) break;
+                } else if (field == "eventLowMemPurge") {
+                    if (!cur.ParseBool(prefs.eventLowMemPurge)) break;
+                } else if (field == "thermalGuard") {
+                    if (!cur.ParseBool(prefs.thermalGuard)) break;
+                } else if (field == "gameQosDscp") {
+                    if (!cur.ParseBool(prefs.gameQosDscp)) break;
+                } else if (field == "etwFpsMonitor") {
+                    if (!cur.ParseBool(prefs.etwFpsMonitor)) break;
+                } else if (field == "batteryUnplugGuard") {
+                    if (!cur.ParseBool(prefs.batteryUnplugGuard)) break;
+                } else if (field == "profile") {
+                    DWORD v = 0;
+                    if (!cur.ParseUInt32(v)) break;
+                    prefs.profile = (v <= 4U) ? static_cast<int>(v) : 0;
+                } else if (field == "intensities") {
+                    if (!cur.Consume('[')) break;
+                    bool arrOk = true;
+                    size_t idx = 0;
+                    if (!cur.Consume(']')) {
+                        for (;;) {
+                            DWORD v = 1;
+                            if (!cur.ParseUInt32(v)) {
+                                arrOk = false;
+                                break;
+                            }
+                            if (idx < prefs.intensities.size()) {
+                                prefs.intensities[idx] = (v <= 2U) ? static_cast<int>(v) : 1;
+                            }
+                            ++idx;
+                            if (cur.Consume(',')) continue;
+                            if (!cur.Consume(']')) arrOk = false;
+                            break;
+                        }
+                    }
+                    if (!arrOk) break;
+                } else if (field == "freezeTargetExes") {
+                    if (!cur.Consume('[')) break;
+                    bool arrOk = true;
+                    prefs.freezeTargetExes.clear();
+                    if (!cur.Consume(']')) {
+                        for (;;) {
+                            std::string ex;
+                            if (!cur.ParseString(ex)) {
+                                arrOk = false;
+                                break;
+                            }
+                            if (!ex.empty()) {
+                                prefs.freezeTargetExes.push_back(Utf8ToWide(ex));
+                            }
+                            if (cur.Consume(',')) continue;
+                            if (!cur.Consume(']')) arrOk = false;
+                            break;
+                        }
+                    }
+                    if (!arrOk) break;
                 } else {
                     if (!cur.SkipValue()) break;
                 }
@@ -1952,8 +2021,8 @@ TurboPrefsRecord BackupManager::LoadTurboPrefs() const {
 
 bool BackupManager::SaveTurboPrefsAtomic(const TurboPrefsRecord& prefs) const {
     std::string json;
-    json.reserve(384);
-    json.append("{\n  \"version\": 1,\n  \"cleanStandbyRam\": ");
+    json.reserve(1024);
+    json.append("{\n  \"version\": 2,\n  \"cleanStandbyRam\": ");
     json.append(prefs.cleanStandbyRam ? "true" : "false");
     json.append(",\n  \"pauseBgServices\": ");
     json.append(prefs.pauseBgServices ? "true" : "false");
@@ -1977,7 +2046,39 @@ bool BackupManager::SaveTurboPrefsAtomic(const TurboPrefsRecord& prefs) const {
     json.append(prefs.deepBloatProcessCut ? "true" : "false");
     json.append(",\n  \"dynamicGamePriority\": ");
     json.append(prefs.dynamicGamePriority ? "true" : "false");
-    json.append("\n}\n");
+    json.append(",\n  \"cpuCoreIsolation\": ");
+    json.append(prefs.cpuCoreIsolation ? "true" : "false");
+    json.append(",\n  \"freezeBgApps\": ");
+    json.append(prefs.freezeBgApps ? "true" : "false");
+    json.append(",\n  \"quietNotifications\": ");
+    json.append(prefs.quietNotifications ? "true" : "false");
+    json.append(",\n  \"eventLowMemPurge\": ");
+    json.append(prefs.eventLowMemPurge ? "true" : "false");
+    json.append(",\n  \"thermalGuard\": ");
+    json.append(prefs.thermalGuard ? "true" : "false");
+    json.append(",\n  \"gameQosDscp\": ");
+    json.append(prefs.gameQosDscp ? "true" : "false");
+    json.append(",\n  \"etwFpsMonitor\": ");
+    json.append(prefs.etwFpsMonitor ? "true" : "false");
+    json.append(",\n  \"batteryUnplugGuard\": ");
+    json.append(prefs.batteryUnplugGuard ? "true" : "false");
+    json.append(",\n  \"profile\": ");
+    json.append(std::to_string((prefs.profile >= 0 && prefs.profile <= 4) ? prefs.profile : 0));
+    json.append(",\n  \"intensities\": [");
+    for (size_t i = 0; i < prefs.intensities.size(); ++i) {
+        if (i > 0) json.append(", ");
+        const int v = (prefs.intensities[i] >= 0 && prefs.intensities[i] <= 2) ? prefs.intensities[i] : 1;
+        json.append(std::to_string(v));
+    }
+    json.append("],\n  \"freezeTargetExes\": [");
+    bool firstEx = true;
+    for (const auto& ex : prefs.freezeTargetExes) {
+        if (ex.empty()) continue;
+        if (!firstEx) json.append(", ");
+        firstEx = false;
+        AppendJsonEscaped(json, WideToUtf8(ex));
+    }
+    json.append("]\n}\n");
 
     std::lock_guard<std::mutex> lock(mutex_);
     return AtomicWriteFile(GetTurboPrefsPathLocked(), json);
@@ -2054,6 +2155,14 @@ std::optional<TurboSessionRecord> BackupManager::LoadTurboSession() const {
                     DWORD v = 0;
                     if (!cur.ParseUInt32(v)) break;
                     session.origToastEnabledVal = static_cast<uint32_t>(v);
+                } else if (field == "hasOrigNocToasts") {
+                    if (!cur.ParseBool(session.hasOrigNocToasts)) break;
+                } else if (field == "origNocToastsExisted") {
+                    if (!cur.ParseBool(session.origNocToastsExisted)) break;
+                } else if (field == "origNocToastsVal") {
+                    DWORD v = 0;
+                    if (!cur.ParseUInt32(v)) break;
+                    session.origNocToastsVal = static_cast<uint32_t>(v);
                 } else if (field == "hasOrigWin32PrioritySep") {
                     if (!cur.ParseBool(session.hasOrigWin32PrioritySep)) break;
                 } else if (field == "origWin32PrioritySepExisted") {
@@ -2094,6 +2203,76 @@ std::optional<TurboSessionRecord> BackupManager::LoadTurboSession() const {
                     DWORD v = 0;
                     if (!cur.ParseUInt32(v)) break;
                     session.origWifiPowerDc = static_cast<uint32_t>(v);
+                } else if (field == "batteryGuardActive") {
+                    if (!cur.ParseBool(session.batteryGuardActive)) break;
+                } else if (field == "frozenPids") {
+                    if (!cur.Consume('[')) break;
+                    bool arrOk = true;
+                    if (!cur.Consume(']')) {
+                        for (;;) {
+                            if (!cur.Consume('{')) {
+                                arrOk = false;
+                                break;
+                            }
+                            TurboFrozenPidEntry fp{};
+                            if (!cur.Consume('}')) {
+                                for (;;) {
+                                    std::string fkey;
+                                    if (!cur.ParseString(fkey) || !cur.Consume(':')) {
+                                        arrOk = false;
+                                        break;
+                                    }
+                                    if (fkey == "pid") {
+                                        DWORD v = 0;
+                                        if (!cur.ParseUInt32(v)) { arrOk = false; break; }
+                                        fp.pid = static_cast<uint32_t>(v);
+                                    } else if (fkey == "createTimeLo") {
+                                        DWORD v = 0;
+                                        if (!cur.ParseUInt32(v)) { arrOk = false; break; }
+                                        fp.createTimeLo = static_cast<uint32_t>(v);
+                                    } else if (fkey == "createTimeHi") {
+                                        DWORD v = 0;
+                                        if (!cur.ParseUInt32(v)) { arrOk = false; break; }
+                                        fp.createTimeHi = static_cast<uint32_t>(v);
+                                    } else if (fkey == "exeName") {
+                                        if (!cur.ParseString(fp.exeName)) { arrOk = false; break; }
+                                    } else {
+                                        if (!cur.SkipValue()) { arrOk = false; break; }
+                                    }
+                                    if (cur.Consume(',')) continue;
+                                    if (!cur.Consume('}')) { arrOk = false; }
+                                    break;
+                                }
+                            }
+                            if (!arrOk) break;
+                            if (fp.pid > 4U) {
+                                session.frozenPids.push_back(std::move(fp));
+                            }
+                            if (cur.Consume(',')) continue;
+                            if (!cur.Consume(']')) arrOk = false;
+                            break;
+                        }
+                    }
+                    if (!arrOk) break;
+                } else if (field == "createdQosKeyNames") {
+                    if (!cur.Consume('[')) break;
+                    bool arrOk = true;
+                    if (!cur.Consume(']')) {
+                        for (;;) {
+                            std::string kname;
+                            if (!cur.ParseString(kname)) {
+                                arrOk = false;
+                                break;
+                            }
+                            if (!kname.empty()) {
+                                session.createdQosKeyNames.push_back(std::move(kname));
+                            }
+                            if (cur.Consume(',')) continue;
+                            if (!cur.Consume(']')) arrOk = false;
+                            break;
+                        }
+                    }
+                    if (!arrOk) break;
                 } else if (field == "pausedServices") {
                     if (!cur.Consume('[')) break;
                     bool arrOk = true;
@@ -2181,6 +2360,12 @@ bool BackupManager::SaveTurboSessionAtomic(const TurboSessionRecord& session) co
     json.append(session.origToastEnabledExisted ? "true" : "false");
     json.append(",\n  \"origToastEnabledVal\": ");
     json.append(std::to_string(session.origToastEnabledVal));
+    json.append(",\n  \"hasOrigNocToasts\": ");
+    json.append(session.hasOrigNocToasts ? "true" : "false");
+    json.append(",\n  \"origNocToastsExisted\": ");
+    json.append(session.origNocToastsExisted ? "true" : "false");
+    json.append(",\n  \"origNocToastsVal\": ");
+    json.append(std::to_string(session.origNocToastsVal));
     json.append(",\n  \"hasOrigWin32PrioritySep\": ");
     json.append(session.hasOrigWin32PrioritySep ? "true" : "false");
     json.append(",\n  \"origWin32PrioritySepExisted\": ");
@@ -2226,6 +2411,35 @@ bool BackupManager::SaveTurboSessionAtomic(const TurboSessionRecord& session) co
     if (!first) {
         json.append("\n  ");
     }
+    json.append("],\n  \"batteryGuardActive\": ");
+    json.append(session.batteryGuardActive ? "true" : "false");
+    json.append(",\n  \"frozenPids\": [");
+    bool firstFp = true;
+    for (const auto& fp : session.frozenPids) {
+        if (fp.pid <= 4U) continue;
+        if (!firstFp) json.push_back(',');
+        firstFp = false;
+        json.append("\n    {\"pid\": ");
+        json.append(std::to_string(fp.pid));
+        json.append(", \"createTimeLo\": ");
+        json.append(std::to_string(fp.createTimeLo));
+        json.append(", \"createTimeHi\": ");
+        json.append(std::to_string(fp.createTimeHi));
+        json.append(", \"exeName\": ");
+        AppendJsonEscaped(json, fp.exeName);
+        json.push_back('}');
+    }
+    if (!firstFp) json.append("\n  ");
+    json.append("],\n  \"createdQosKeyNames\": [");
+    bool firstQos = true;
+    for (const auto& qk : session.createdQosKeyNames) {
+        if (qk.empty()) continue;
+        if (!firstQos) json.push_back(',');
+        firstQos = false;
+        json.append("\n    ");
+        AppendJsonEscaped(json, qk);
+    }
+    if (!firstQos) json.append("\n  ");
     json.append("]\n}\n");
 
     std::lock_guard<std::mutex> lock(mutex_);

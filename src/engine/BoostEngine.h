@@ -9,7 +9,9 @@
 #include <windows.h>
 
 #include "engine/DynamicPriorityEngine.h"
+#include "engine/OverdriveMonitors.h"
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <mutex>
@@ -18,6 +20,20 @@
 #include <vector>
 
 namespace volt {
+
+enum class TurboProfile : int {
+    Game = 0,
+    Emulator = 1,
+    Livestream = 2,
+    WorkStudy = 3,
+    Custom = 4,
+};
+
+enum class TurboIntensity : int {
+    Light = 0,
+    Medium = 1,
+    Deep = 2,
+};
 
 struct TurboOptions {
     bool cleanStandbyRam       = true;  // 01: Xả RAM đa tầng (2 lượt)
@@ -32,22 +48,146 @@ struct TurboOptions {
     bool ultraLightMode        = false; // 10: Chế độ Siêu nhẹ (Ctrl + Shift + T)
     bool deepBloatProcessCut   = true;  // 11: Cắt tiến trình nền thừa & dịch vụ người dùng
     bool dynamicGamePriority   = true;  // 12: Ưu tiên tiến trình Game & Khung hình động
+    bool cpuCoreIsolation      = false; // 13: Phân vùng nhân CPU riêng cho Game (>= 6 luồng)
+    bool freezeBgApps          = false; // 14: Đóng băng ứng dụng nền (tự chọn, luôn mặc định TẮT)
+    bool quietNotifications    = true;  // 15: Tắt thông báo Windows khi bật Overdrive
+    bool eventLowMemPurge      = true;  // 16: Tự xả RAM theo sự kiện thiếu bộ nhớ (0% CPU)
+    bool thermalGuard          = true;  // 17: Giám sát & bảo vệ nhiệt độ chủ động
+    bool gameQosDscp           = true;  // 18: Ưu tiên gói tin Game QoS DSCP 46
+    bool etwFpsMonitor         = true;  // 19: Đo FPS & Frametime ETW trực tiếp
+    bool batteryUnplugGuard    = true;  // 20: Tự hạ mức điện năng khi rút sạc laptop
 
-    static constexpr TurboOptions Defaults() noexcept { return TurboOptions{}; }
+    TurboProfile profile = TurboProfile::Game;
+    std::array<TurboIntensity, 20> intensities = {
+        TurboIntensity::Medium, TurboIntensity::Medium, TurboIntensity::Medium, TurboIntensity::Medium,
+        TurboIntensity::Medium, TurboIntensity::Medium, TurboIntensity::Medium, TurboIntensity::Medium,
+        TurboIntensity::Medium, TurboIntensity::Medium, TurboIntensity::Medium, TurboIntensity::Medium,
+        TurboIntensity::Medium, TurboIntensity::Medium, TurboIntensity::Medium, TurboIntensity::Medium,
+        TurboIntensity::Medium, TurboIntensity::Medium, TurboIntensity::Medium, TurboIntensity::Medium,
+    };
+    std::vector<std::wstring> freezeTargetExes;
+
+    static TurboOptions Defaults() { return TurboOptions{}; }
+
+    static TurboOptions PresetFor(TurboProfile targetProfile, bool cpuIsolationSupported) {
+        TurboOptions o{};
+        o.profile = targetProfile;
+        o.freezeBgApps = false; // ALWAYS opt-in, default OFF across every preset!
+        o.ultraLightMode = false;
+
+        if (targetProfile == TurboProfile::Game) {
+            o.cpuCoreIsolation = cpuIsolationSupported;
+            o.intensities.fill(TurboIntensity::Medium);
+            o.intensities[0] = TurboIntensity::Deep;
+            o.intensities[2] = TurboIntensity::Deep;
+            o.intensities[3] = TurboIntensity::Deep;
+            o.intensities[11] = TurboIntensity::Deep;
+        } else if (targetProfile == TurboProfile::Emulator) {
+            o.cpuCoreIsolation = cpuIsolationSupported;
+            o.intensities.fill(TurboIntensity::Medium);
+            o.intensities[0] = TurboIntensity::Deep;
+            o.intensities[2] = TurboIntensity::Deep;
+            o.intensities[12] = TurboIntensity::Deep;
+        } else if (targetProfile == TurboProfile::Livestream) {
+            // Preserve streaming/capture smoothness: no core isolation starvation & no aggressive bloat kill
+            o.cpuCoreIsolation = false;
+            o.deepBloatProcessCut = false;
+            o.gpuAndPopupLite = false;
+            o.processAndIoIsolation = true;
+            o.networkLowLatency = true;
+            o.gameQosDscp = true;
+            o.quietNotifications = true;
+            o.thermalGuard = true;
+            o.etwFpsMonitor = true;
+            o.eventLowMemPurge = true;
+            o.batteryUnplugGuard = true;
+            o.intensities.fill(TurboIntensity::Medium);
+        } else if (targetProfile == TurboProfile::WorkStudy) {
+            o.cleanStandbyRam = true;
+            o.pauseBgServices = false;
+            o.highPerfPowerPlan = false;
+            o.timerAndQuantum = false;
+            o.processAndIoIsolation = false;
+            o.networkLowLatency = false;
+            o.gpuAndPopupLite = false;
+            o.cacheAndTempFlush = true;
+            o.autoTurboGames = false;
+            o.ultraLightMode = false;
+            o.deepBloatProcessCut = false;
+            o.dynamicGamePriority = false;
+            o.cpuCoreIsolation = false;
+            o.freezeBgApps = false;
+            o.quietNotifications = true;
+            o.eventLowMemPurge = true;
+            o.thermalGuard = true;
+            o.gameQosDscp = false;
+            o.etwFpsMonitor = false;
+            o.batteryUnplugGuard = true;
+            o.intensities.fill(TurboIntensity::Light);
+        } else {
+            o.profile = TurboProfile::Custom;
+        }
+        return o;
+    }
+
+    bool GetModuleEnabled(int idx) const noexcept {
+        switch (idx) {
+            case 0: return cleanStandbyRam;
+            case 1: return pauseBgServices;
+            case 2: return highPerfPowerPlan;
+            case 3: return timerAndQuantum;
+            case 4: return processAndIoIsolation;
+            case 5: return networkLowLatency;
+            case 6: return gpuAndPopupLite;
+            case 7: return cacheAndTempFlush;
+            case 8: return autoTurboGames;
+            case 9: return ultraLightMode;
+            case 10: return deepBloatProcessCut;
+            case 11: return dynamicGamePriority;
+            case 12: return cpuCoreIsolation;
+            case 13: return freezeBgApps;
+            case 14: return quietNotifications;
+            case 15: return eventLowMemPurge;
+            case 16: return thermalGuard;
+            case 17: return gameQosDscp;
+            case 18: return etwFpsMonitor;
+            case 19: return batteryUnplugGuard;
+            default: return false;
+        }
+    }
+
+    void SetModuleEnabled(int idx, bool on) noexcept {
+        switch (idx) {
+            case 0: cleanStandbyRam = on; break;
+            case 1: pauseBgServices = on; break;
+            case 2: highPerfPowerPlan = on; break;
+            case 3: timerAndQuantum = on; break;
+            case 4: processAndIoIsolation = on; break;
+            case 5: networkLowLatency = on; break;
+            case 6: gpuAndPopupLite = on; break;
+            case 7: cacheAndTempFlush = on; break;
+            case 8: autoTurboGames = on; break;
+            case 9: ultraLightMode = on; break;
+            case 10: deepBloatProcessCut = on; break;
+            case 11: dynamicGamePriority = on; break;
+            case 12: cpuCoreIsolation = on; break;
+            case 13: freezeBgApps = on; break;
+            case 14: quietNotifications = on; break;
+            case 15: eventLowMemPurge = on; break;
+            case 16: thermalGuard = on; break;
+            case 17: gameQosDscp = on; break;
+            case 18: etwFpsMonitor = on; break;
+            case 19: batteryUnplugGuard = on; break;
+            default: break;
+        }
+    }
 
     int EnabledCount() const noexcept {
-        return (cleanStandbyRam ? 1 : 0) +
-               (pauseBgServices ? 1 : 0) +
-               (highPerfPowerPlan ? 1 : 0) +
-               (timerAndQuantum ? 1 : 0) +
-               (processAndIoIsolation ? 1 : 0) +
-               (networkLowLatency ? 1 : 0) +
-               (gpuAndPopupLite ? 1 : 0) +
-               (cacheAndTempFlush ? 1 : 0) +
-               (autoTurboGames ? 1 : 0) +
-               (ultraLightMode ? 1 : 0) +
-               (deepBloatProcessCut ? 1 : 0) +
-               (dynamicGamePriority ? 1 : 0);
+        int total = 0;
+        for (int i = 0; i < 20; ++i) {
+            if (GetModuleEnabled(i)) ++total;
+        }
+        return total;
     }
 };
 
@@ -77,6 +217,7 @@ struct TurboStatus {
     uint32_t processCount = 0;
     uint32_t processCountBefore = 0;
     int processesReduced = 0;
+    int frozenAppsCount = 0;
     std::wstring summary;
     std::wstring errorDetail;
 };
@@ -91,6 +232,55 @@ struct TurboLiveMetrics {
     int pingMs = -1; // -1 = offline / unreachable
     uint32_t totalProcesses = 0;
     int processDelta = 0;
+
+    // Wave 54 Overdrive 20-module live telemetry
+    bool thermalGuardRunning = false;
+    bool thermalThrottling = false;
+    std::wstring thermalStatusVi;
+    bool hasFps = false;
+    double avgFps = 0.0;
+    double low1PctFps = 0.0;
+    double frameTimeMs = 0.0;
+    bool batterySaverStepped = false;
+    uint64_t activeElapsedSec = 0;
+    int frozenAppsCount = 0;
+    int activeServicesPaused = 0;
+    uint64_t sessionRamFreedMB = 0;
+    bool hasBaseline = false;
+    uint64_t baselineRamAvailMB = 0;
+    int baselinePingMs = -1;
+    double baselineCpuGHz = 0.0;
+    uint32_t baselineProcesses = 0;
+};
+
+struct TurboSessionReport {
+    uint64_t ramAvailBeforeMB = 0;
+    uint64_t ramAvailAfterMB = 0;
+    uint64_t ramFreedMB = 0;
+    uint32_t procBefore = 0;
+    uint32_t procAfter = 0;
+    int pingBeforeMs = -1;
+    int pingAfterMs = -1;
+    double cpuBeforeGHz = 0.0;
+    double cpuAfterGHz = 0.0;
+    int servicesPaused = 0;
+    int frozenAppsCount = 0;
+    uint64_t elapsedSec = 0;
+    bool hasFps = false;
+    double avgFps = 0.0;
+    double low1PctFps = 0.0;
+    double frameTimeMs = 0.0;
+    bool valid = false;
+};
+
+struct ModuleVerifyResult {
+    int index = 0;
+    std::string id;
+    bool supported = true;
+    bool applyOk = false;
+    bool verifyOk = false;
+    bool revertOk = false;
+    std::string detail;
 };
 
 class BoostEngine {
@@ -114,6 +304,22 @@ public:
     static int MeasureNetworkPingMs() noexcept;
     bool WriteAuditLog() const;
 
+    // Module 20: Battery Unplug Guard (called from WM_POWERBROADCAST PBT_APMPOWERSTATUSCHANGE)
+    void OnPowerSourceChanged(bool onBattery);
+
+    // Before vs After Session Report + PII-scrubbed export
+    TurboSessionReport GetLastSessionReport() const;
+    bool ExportSessionReportSync(std::wstring& outPath) const;
+
+    // Static / live helpers for Overdrive modules 13, 14, 17, 19
+    static std::vector<FreezableAppEntry> ScanFreezableAppsSync();
+    static bool IsCpuIsolationSupported(uint32_t& outCores, std::wstring& outReason);
+    bool IsThermalGuardRunning() const noexcept;
+    bool IsEtwFpsRunning() const noexcept;
+
+    // Gate 2 Self-Verification of Modules 13..20 (Apply -> Read-back -> Revert -> Verify Original)
+    std::vector<ModuleVerifyResult> RunModules13To20SelfVerifySync();
+
     bool IsActive() const noexcept;
     bool IsUltraLightActive() const noexcept;
 
@@ -136,6 +342,9 @@ private:
     bool ThrottleBackgroundProcessLocked(DWORD pid);
     void ApplySmartPriorityAndQosLocked(DWORD triggerGamePid);
     void RestoreModifiedProcessesLocked();
+
+    void ApplyThermalOrBatteryStepDownLocked(bool stepDown);
+    void OnThermalGuardStepChange(bool stepDown);
 
     void StartLowMemGuard();
     void StopLowMemGuard() noexcept;
@@ -177,6 +386,9 @@ private:
     bool hasOrigToastEnabled_ = false;
     bool origToastEnabledExisted_ = false;
     uint32_t origToastEnabledVal_ = 1;
+    bool hasOrigNocToasts_ = false;
+    bool origNocToastsExisted_ = false;
+    uint32_t origNocToastsVal_ = 1;
     bool hasOrigWin32PrioritySep_ = false;
     bool origWin32PrioritySepExisted_ = false;
     uint32_t origWin32PrioritySepVal_ = 2;
@@ -201,6 +413,29 @@ private:
     std::vector<std::wstring> pausedServices_;
     std::vector<ModifiedProcessState> modifiedProcesses_;
     DynamicPriorityEngine dynamicPriorityEngine_;
+
+    // Wave 54 Modules 13..20 state & monitors
+    CpuCoreIsolationManager cpuIsolation_;
+    ThermalGuardMonitor thermalGuardMonitor_;
+    EtwFpsMonitor etwFpsMonitor_;
+    std::vector<FrozenPidRecord> frozenPids_;
+    std::vector<std::wstring> createdQosKeyNames_;
+    bool batteryGuardEnabled_ = false;
+    bool batterySaverStepped_ = false;
+    bool thermalSteppedDown_ = false;
+    uint32_t savedOverdriveEppAc_ = 0;
+    uint32_t savedOverdriveBoostAc_ = 2;
+    bool hasSavedOverdrivePower_ = false;
+
+    // Session baseline & Before/After report
+    bool hasBaseline_ = false;
+    ULONGLONG sessionStartTickMs_ = 0;
+    uint64_t baselineRamAvailMB_ = 0;
+    int baselinePingMs_ = -1;
+    double baselineCpuGHz_ = 0.0;
+    uint32_t baselineProcesses_ = 0;
+    uint64_t sessionRamFreedMB_ = 0;
+    TurboSessionReport lastSessionReport_{};
 };
 
 } // namespace volt

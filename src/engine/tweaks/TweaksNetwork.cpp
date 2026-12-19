@@ -428,14 +428,14 @@ std::vector<TweakDef> BuildNetworkTweaks() {
             MakeRegDword(HKEY_LOCAL_MACHINE, kAfdParamsKey, L"FastCopyReceiveThreshold", 1500, 1024, false),
         });
 
-    // 125c. net_sys_resp_zero (Wave 49 — Max game responsiveness = 0; ONLY SystemResponsiveness, NEVER Tasks\Audio!)
+    // 125c. net_sys_resp_zero (Wave 49 / Wave 53 A1.2: clamped to 10 — NEVER 0 and NEVER touches Tasks\Audio!)
     AddTweak(list,
         "net_sys_resp_zero",
         L"Dành trọn 100% nhịp phản hồi cho trò chơi",
         L"Đặt ngưỡng dự phòng đa phương tiện về 0 tối đa cho game; có thể ảnh hưởng nhẹ âm thanh phát nền.",
         TweakRisk::Advanced, false, true, IconType::Gauge,
         {
-            MakeRegDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile", L"SystemResponsiveness", 0, 20, true),
+            MakeRegDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile", L"SystemResponsiveness", 10, 20, true),
         });
 
     // 125d. net_lan_eee_intmod_flow_off (Wave 49 — HARD-LOCKED on Laptop & DesktopWifi; DesktopLan Ethernet ONLY!)
@@ -494,6 +494,7 @@ std::vector<TweakDef> BuildNetworkTweaks() {
             MakeVirtualNetAdaptersOff(),
         });
 
+    ApplyWave53ClassificationToList(list);
     return list;
 }
 

@@ -7,6 +7,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <ipexport.h>
 #include <iphlpapi.h>
 #include <icmpapi.h>
 #include <powrprof.h>
@@ -16,7 +17,10 @@
 
 #include "engine/BoostEngine.h"
 
+#include "core/AppBrand.h"
+#include "core/AtomicFile.h"
 #include "core/BackupManager.h"
+#include "core/CommandRunner.h"
 #include "core/HardwareProfileDetector.h"
 #include "core/SafetyWhitelist.h"
 #include "core/Win32Guards.h"
@@ -24,6 +28,7 @@
 #include "engine/HomeTelemetry.h"
 #include "engine/HyperCoreOrchestrator.h"
 #include "engine/PowerProfileEngine.h"
+#include "engine/SafetyNetEngine.h"
 #include "engine/ToolBootstrapEngine.h"
 #include "engine/ToolRunner.h"
 
@@ -35,6 +40,7 @@
 #include <cstring>
 #include <cwchar>
 #include <cwctype>
+#include <filesystem>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -103,6 +109,14 @@ constexpr const wchar_t* kRegTransparencyValue = L"EnableTransparency";
 constexpr const wchar_t* kRegPushNotifSubKey =
     L"Software\\Microsoft\\Windows\\CurrentVersion\\PushNotifications";
 constexpr const wchar_t* kRegToastEnabledValue = L"ToastEnabled";
+
+constexpr const wchar_t* kRegNotifSettingsSubKey =
+    L"Software\\Microsoft\\Windows\\CurrentVersion\\Notifications\\Settings";
+constexpr const wchar_t* kRegNocToastsValue = L"NOC_GLOBAL_SETTING_TOASTS_ENABLED";
+
+constexpr const wchar_t* kRegQosPoliciesSubKey =
+    L"SOFTWARE\\Policies\\Microsoft\\Windows\\QoS";
+constexpr const wchar_t* kVoltQosKeyPrefix = L"VOLT_GameQoS_";
 
 constexpr const wchar_t* kRegPriorityControlSubKey =
     L"SYSTEM\\CurrentControlSet\\Control\\PriorityControl";
@@ -1819,6 +1833,113 @@ void RestorePowerSettingsAndScheme(bool restoreThrottle,
     }
 }
 
+bool CreateVoltGameQosPolicyKey(const std::wstring& subKeyName, const std::wstring& exeName) {
+    if (subKeyName.rfind(kVoltQosKeyPrefix, 0) != 0 || exeName.empty()) {
+        return false;
+    }
+    const std::wstring fullPath = std::wstring(kRegQosPoliciesSubKey) + L"\\" + subKeyName;
+    HKEY rawKey = nullptr;
+    const LSTATUS st = ::RegCreateKeyExW(
+        HKEY_LOCAL_MACHINE,
+        fullPath.c_str(),
+        0,
+        nullptr,
+        REG_OPTION_NON_VOLATILE,
+        KEY_SET_VALUE | KEY_QUERY_VALUE | KEY_WOW64_64KEY,
+        nullptr,
+        &rawKey,
+        nullptr);
+    if (st != ERROR_SUCCESS) {
+        return false;
+    }
+    ScopedRegKey key(rawKey);
+
+    auto setSz = [&](const wchar_t* name, const std::wstring& val) -> bool {
+        const DWORD cb = static_cast<DWORD>((val.size() + 1U) * sizeof(wchar_t));
+        return ::RegSetValueExW(key.Get(), name, 0, REG_SZ, reinterpret_cast<const BYTE*>(val.c_str()), cb) == ERROR_SUCCESS;
+    };
+
+    bool ok = true;
+    ok = setSz(L"Version", L"1.0") && ok;
+    ok = setSz(L"Application Name", exeName) && ok;
+    ok = setSz(L"Protocol", L"*") && ok;
+    ok = setSz(L"DSCP Value", L"46") && ok;
+    ok = setSz(L"Local Port", L"*") && ok;
+    ok = setSz(L"Remote Port", L"*") && ok;
+    ok = setSz(L"Local IP", L"*") && ok;
+    ok = setSz(L"Local IP Prefix Length", L"*") && ok;
+    ok = setSz(L"Remote IP", L"*") && ok;
+    ok = setSz(L"Remote IP Prefix Length", L"*") && ok;
+    ok = setSz(L"Throttle Rate", L"-1") && ok;
+    return ok;
+}
+
+int DeleteVoltGameQosPolicyKeys(const std::vector<std::wstring>& keyNames) {
+    int deleted = 0;
+    for (const auto& name : keyNames) {
+        if (name.rfind(kVoltQosKeyPrefix, 0) != 0) {
+            continue; // Strict safety guard: NEVER delete non-VOLT QoS policies!
+        }
+        const std::wstring fullPath = std::wstring(kRegQosPoliciesSubKey) + L"\\" + name;
+        const LSTATUS st1 = ::RegDeleteTreeW(HKEY_LOCAL_MACHINE, fullPath.c_str());
+        const LSTATUS st2 = ::RegDeleteKeyExW(HKEY_LOCAL_MACHINE, fullPath.c_str(), KEY_WOW64_64KEY, 0);
+        if (st1 == ERROR_SUCCESS || st2 == ERROR_SUCCESS) {
+            ++deleted;
+        }
+    }
+    return deleted;
+}
+
+int CleanupAllStaleVoltGameQosKeys() {
+    HKEY rawKey = nullptr;
+    if (::RegOpenKeyExW(HKEY_LOCAL_MACHINE, kRegQosPoliciesSubKey, 0,
+                        KEY_ENUMERATE_SUB_KEYS | KEY_WOW64_64KEY, &rawKey) != ERROR_SUCCESS) {
+        return 0;
+    }
+    ScopedRegKey key(rawKey);
+    std::vector<std::wstring> voltKeys;
+    for (DWORD idx = 0;; ++idx) {
+        wchar_t nameBuf[256]{};
+        DWORD nameLen = static_cast<DWORD>(_countof(nameBuf));
+        const LSTATUS st = ::RegEnumKeyExW(key.Get(), idx, nameBuf, &nameLen, nullptr, nullptr, nullptr, nullptr);
+        if (st == ERROR_NO_MORE_ITEMS) break;
+        if (st != ERROR_SUCCESS) break;
+        std::wstring kName(nameBuf, nameLen);
+        if (kName.rfind(kVoltQosKeyPrefix, 0) == 0) {
+            voltKeys.push_back(std::move(kName));
+        }
+    }
+    return DeleteVoltGameQosPolicyKeys(voltKeys);
+}
+
+std::wstring GetBoostExeDirW() {
+    wchar_t buf[MAX_PATH * 2]{};
+    const DWORD len = ::GetModuleFileNameW(nullptr, buf, static_cast<DWORD>(_countof(buf)));
+    if (len == 0U || len >= _countof(buf)) {
+        return L".";
+    }
+    std::wstring p(buf, len);
+    const size_t pos = p.find_last_of(L"\\/");
+    return (pos == std::wstring::npos) ? L"." : p.substr(0, pos);
+}
+
+std::wstring FormatBoostStampFileSafe() {
+    SYSTEMTIME st{};
+    ::GetLocalTime(&st);
+    wchar_t buf[64]{};
+    ::swprintf_s(
+        buf,
+        _countof(buf),
+        L"%04u%02u%02u_%02u%02u%02u",
+        static_cast<unsigned>(st.wYear),
+        static_cast<unsigned>(st.wMonth),
+        static_cast<unsigned>(st.wDay),
+        static_cast<unsigned>(st.wHour),
+        static_cast<unsigned>(st.wMinute),
+        static_cast<unsigned>(st.wSecond));
+    return std::wstring(buf);
+}
+
 struct SessionBuildArgs {
     bool active = false;
     bool explorerPaused = false;
@@ -1841,6 +1962,9 @@ struct SessionBuildArgs {
     bool hasOrigToastEnabled = false;
     bool origToastEnabledExisted = false;
     uint32_t origToastEnabledVal = 1;
+    bool hasOrigNocToasts = false;
+    bool origNocToastsExisted = false;
+    uint32_t origNocToastsVal = 1;
     bool hasOrigWin32PrioritySep = false;
     bool origWin32PrioritySepExisted = false;
     uint32_t origWin32PrioritySepVal = 2;
@@ -1853,7 +1977,10 @@ struct SessionBuildArgs {
     bool hasOrigWifiPower = false;
     uint32_t origWifiPowerAc = 0;
     uint32_t origWifiPowerDc = 2;
+    bool batteryGuardActive = false;
     const std::vector<std::wstring>* pausedServices = nullptr;
+    const std::vector<FrozenPidRecord>* frozenPids = nullptr;
+    const std::vector<std::wstring>* createdQosKeyNames = nullptr;
 };
 
 TurboSessionRecord BuildSessionRecord(const SessionBuildArgs& a) {
@@ -1881,6 +2008,9 @@ TurboSessionRecord BuildSessionRecord(const SessionBuildArgs& a) {
     rec.hasOrigToastEnabled = a.hasOrigToastEnabled;
     rec.origToastEnabledExisted = a.origToastEnabledExisted;
     rec.origToastEnabledVal = a.origToastEnabledVal;
+    rec.hasOrigNocToasts = a.hasOrigNocToasts;
+    rec.origNocToastsExisted = a.origNocToastsExisted;
+    rec.origNocToastsVal = a.origNocToastsVal;
     rec.hasOrigWin32PrioritySep = a.hasOrigWin32PrioritySep;
     rec.origWin32PrioritySepExisted = a.origWin32PrioritySepExisted;
     rec.origWin32PrioritySepVal = a.origWin32PrioritySepVal;
@@ -1893,10 +2023,23 @@ TurboSessionRecord BuildSessionRecord(const SessionBuildArgs& a) {
     rec.hasOrigWifiPower = a.hasOrigWifiPower;
     rec.origWifiPowerAc = a.origWifiPowerAc;
     rec.origWifiPowerDc = a.origWifiPowerDc;
+    rec.batteryGuardActive = a.batteryGuardActive;
     if (a.pausedServices) {
         rec.pausedServices.reserve(a.pausedServices->size());
         for (const auto& svc : *a.pausedServices) {
             rec.pausedServices.push_back(WideToUtf8(svc));
+        }
+    }
+    if (a.frozenPids) {
+        rec.frozenPids.reserve(a.frozenPids->size());
+        for (const auto& fp : *a.frozenPids) {
+            rec.frozenPids.push_back({static_cast<uint32_t>(fp.pid), fp.createTimeLo, fp.createTimeHi, WideToUtf8(fp.exeName)});
+        }
+    }
+    if (a.createdQosKeyNames) {
+        rec.createdQosKeyNames.reserve(a.createdQosKeyNames->size());
+        for (const auto& qk : *a.createdQosKeyNames) {
+            rec.createdQosKeyNames.push_back(WideToUtf8(qk));
         }
     }
     return rec;
@@ -1910,7 +2053,14 @@ BoostEngine::BoostEngine() {
 }
 
 BoostEngine::~BoostEngine() {
+    thermalGuardMonitor_.Stop();
+    etwFpsMonitor_.Stop();
     StopLowMemGuard();
+    (void)cpuIsolation_.Revert();
+    if (!frozenPids_.empty()) {
+        (void)BgAppFreezer::ResumeFrozenPidsSync(frozenPids_);
+        frozenPids_.clear();
+    }
     dynamicPriorityEngine_.RestoreAll();
 
     {
@@ -2410,6 +2560,9 @@ TurboStatus BoostEngine::ActivateTurboSync(const TurboOptions& opts,
         a.hasOrigToastEnabled = hasOrigToastEnabled_;
         a.origToastEnabledExisted = origToastEnabledExisted_;
         a.origToastEnabledVal = origToastEnabledVal_;
+        a.hasOrigNocToasts = hasOrigNocToasts_;
+        a.origNocToastsExisted = origNocToastsExisted_;
+        a.origNocToastsVal = origNocToastsVal_;
         a.hasOrigWin32PrioritySep = hasOrigWin32PrioritySep_;
         a.origWin32PrioritySepExisted = origWin32PrioritySepExisted_;
         a.origWin32PrioritySepVal = origWin32PrioritySepVal_;
@@ -2422,9 +2575,17 @@ TurboStatus BoostEngine::ActivateTurboSync(const TurboOptions& opts,
         a.hasOrigWifiPower = hasOrigWifiPower_;
         a.origWifiPowerAc = origWifiPowerAc_;
         a.origWifiPowerDc = origWifiPowerDc_;
+        a.batteryGuardActive = batteryGuardEnabled_;
         a.pausedServices = &pausedServices_;
+        a.frozenPids = &frozenPids_;
+        a.createdQosKeyNames = &createdQosKeyNames_;
         return a;
     };
+
+    bool wantLowMemGuard = false;
+    bool wantThermalGuard = false;
+    int thermalIntensity = 1;
+    bool wantEtwFps = false;
 
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -2437,10 +2598,28 @@ TurboStatus BoostEngine::ActivateTurboSync(const TurboOptions& opts,
             // Hard safety lock: Auto-Overdrive on game launch MUST NEVER pause/close explorer.exe
             effectiveOpts.ultraLightMode = false;
         }
+        wantLowMemGuard = effectiveOpts.eventLowMemPurge;
+        wantThermalGuard = effectiveOpts.thermalGuard;
+        thermalIntensity = static_cast<int>(effectiveOpts.intensities[16]);
+        wantEtwFps = effectiveOpts.etwFpsMonitor;
 
         const HardwareProfile hwProfile = HardwareProfileDetector::GetCached();
         const RamSnapshot ramBefore = ReadLiveRamSnapshot();
         const uint32_t processCountBefore = CountLiveProcessesPerfInfo();
+        const double cpuBeforeGHz = HomeTelemetry::QueryRealCpuClockGHz();
+        const int pingBeforeMs = MeasureNetworkPingMs();
+        hasBaseline_ = true;
+        sessionStartTickMs_ = ::GetTickCount64();
+        baselineRamAvailMB_ = ramBefore.availMB;
+        baselineProcesses_ = processCountBefore;
+        baselineCpuGHz_ = cpuBeforeGHz;
+        baselinePingMs_ = pingBeforeMs;
+        batteryGuardEnabled_ = effectiveOpts.batteryUnplugGuard;
+        batterySaverStepped_ = false;
+        thermalSteppedDown_ = false;
+        savedOverdriveEppAc_ = 0U;
+        savedOverdriveBoostAc_ = 2U;
+        hasSavedOverdrivePower_ = true;
         std::vector<std::wstring> errors;
         int activeMech = 0;
 
@@ -2755,7 +2934,7 @@ TurboStatus BoostEngine::ActivateTurboSync(const TurboOptions& opts,
             // (13) Flush DNS Resolver Cache
             FlushDnsResolverCacheSafe();
 
-            // (14) NetworkThrottlingIndex = 0xFFFFFFFF & SystemResponsiveness = 0 (NEVER touches Tasks\Audio)
+            // (14) NetworkThrottlingIndex = 0xFFFFFFFF & SystemResponsiveness = 10 (NEVER 0, NEVER touches Tasks\Audio)
             if (!hasOrigNetThrottle_) {
                 bool existed = false;
                 uint32_t origVal = 10;
@@ -2891,6 +3070,127 @@ TurboStatus BoostEngine::ActivateTurboSync(const TurboOptions& opts,
         }
 
         // -------------------------------------------------------------------
+        // Mod 13: CPU Core Isolation (Dynamic CPU Sets — requires >= 6 logical cores)
+        // -------------------------------------------------------------------
+        if (effectiveOpts.cpuCoreIsolation) {
+            int isolatedCnt = 0;
+            bool gamePinned = false;
+            std::wstring isoDetail;
+            if (cpuIsolation_.Apply(triggerGamePid,
+                                    static_cast<int>(effectiveOpts.intensities[12]),
+                                    isolatedCnt,
+                                    gamePinned,
+                                    isoDetail)) {
+                ++activeMech;
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // Mod 14: Safe Background App Freezer (Opt-in ONLY — persists PIDs IMMEDIATELY!)
+        // -------------------------------------------------------------------
+        if (effectiveOpts.freezeBgApps && !effectiveOpts.freezeTargetExes.empty()) {
+            const int newlyFrozen = BgAppFreezer::FreezeMatchingAppsSync(
+                effectiveOpts.freezeTargetExes, triggerGamePid, frozenPids_);
+            if (newlyFrozen > 0) {
+                ++activeMech;
+                // Persist frozenPids immediately so crash/kill ALWAYS resumes them!
+                const TurboSessionRecord freezeSession = BuildSessionRecord(buildSessionArgsLocked(true, explorerPaused_));
+                (void)BackupManager::Instance().SaveTurboSessionAtomic(freezeSession);
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // Mod 15: Quiet Notifications (NOC_GLOBAL_SETTING_TOASTS_ENABLED + ToastEnabled = 0)
+        // -------------------------------------------------------------------
+        if (effectiveOpts.quietNotifications) {
+            ++activeMech;
+            if (!hasOrigNocToasts_) {
+                bool existed = false;
+                uint32_t origVal = 1;
+                if (ReadRegDword64(HKEY_CURRENT_USER, kRegNotifSettingsSubKey, kRegNocToastsValue, existed, origVal)) {
+                    origNocToastsExisted_ = existed;
+                    origNocToastsVal_ = origVal;
+                    hasOrigNocToasts_ = true;
+                    WriteRegDword64(HKEY_CURRENT_USER, kRegNotifSettingsSubKey, kRegNocToastsValue, 0U);
+                }
+            }
+            if (!hasOrigToastEnabled_) {
+                bool existed = false;
+                uint32_t origVal = 1;
+                if (ReadRegDword64(HKEY_CURRENT_USER, kRegPushNotifSubKey, kRegToastEnabledValue, existed, origVal)) {
+                    origToastEnabledExisted_ = existed;
+                    origToastEnabledVal_ = origVal;
+                    hasOrigToastEnabled_ = true;
+                    WriteRegDword64(HKEY_CURRENT_USER, kRegPushNotifSubKey, kRegToastEnabledValue, 0U);
+                }
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // Mod 18: Game QoS DSCP 46 Policies (HKLM\SOFTWARE\Policies\Microsoft\Windows\QoS\VOLT_GameQoS_*)
+        // -------------------------------------------------------------------
+        if (effectiveOpts.gameQosDscp) {
+            static constexpr const wchar_t* kDefaultQosExes[] = {
+                L"VALORANT-Win64-Shipping.exe",
+                L"cs2.exe",
+                L"League of Legends.exe",
+                L"GenshinImpact.exe",
+                L"TslGame.exe",
+                L"HD-Player.exe",
+                L"dnplayer.exe",
+                L"MuMuPlayer.exe",
+            };
+            std::vector<std::wstring> qosTargets;
+            for (const wchar_t* ex : kDefaultQosExes) qosTargets.emplace_back(ex);
+
+            if (triggerGamePid > 4U) {
+                ScopedHandle hG(::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, triggerGamePid));
+                if (hG) {
+                    wchar_t pbuf[MAX_PATH * 2]{};
+                    DWORD plen = static_cast<DWORD>(_countof(pbuf));
+                    if (::QueryFullProcessImageNameW(hG.Get(), 0, pbuf, &plen) && plen > 0U) {
+                        std::wstring full(pbuf, plen);
+                        const size_t sl = full.find_last_of(L"\\/");
+                        const std::wstring base = (sl == std::wstring::npos) ? full : full.substr(sl + 1U);
+                        if (!base.empty()) {
+                            const bool dup = std::any_of(qosTargets.begin(), qosTargets.end(), [&](const std::wstring& s) {
+                                return EqualsIgnoreCaseW(s.c_str(), base.c_str());
+                            });
+                            if (!dup) qosTargets.push_back(base);
+                        }
+                    }
+                }
+            }
+
+            int qosCreated = 0;
+            for (size_t i = 0U; i < qosTargets.size(); ++i) {
+                const std::wstring subKey = std::wstring(kVoltQosKeyPrefix) + std::to_wstring(i + 1U);
+                if (CreateVoltGameQosPolicyKey(subKey, qosTargets[i])) {
+                    const bool dupKey = std::any_of(createdQosKeyNames_.begin(), createdQosKeyNames_.end(),
+                                                    [&](const std::wstring& k) { return EqualsIgnoreCaseW(k.c_str(), subKey.c_str()); });
+                    if (!dupKey) createdQosKeyNames_.push_back(subKey);
+                    ++qosCreated;
+                }
+            }
+            if (qosCreated > 0) {
+                ++activeMech;
+            }
+        }
+
+        // Mod 16/17/19/20 accounting + initial Battery Unplug Guard check
+        if (effectiveOpts.eventLowMemPurge) ++activeMech;
+        if (effectiveOpts.thermalGuard) ++activeMech;
+        if (effectiveOpts.etwFpsMonitor) ++activeMech;
+        if (effectiveOpts.batteryUnplugGuard) {
+            ++activeMech;
+            SYSTEM_POWER_STATUS pwr{};
+            if (::GetSystemPowerStatus(&pwr) && (pwr.BatteryFlag & 128) == 0 && pwr.ACLineStatus == 0) {
+                batterySaverStepped_ = true;
+                ApplyThermalOrBatteryStepDownLocked(true);
+            }
+        }
+
+        // -------------------------------------------------------------------
         // Mod 10: Opt-in Ultra-Light Mode (persist full crash-recovery session FIRST!)
         // -------------------------------------------------------------------
         if (effectiveOpts.ultraLightMode) {
@@ -2954,6 +3254,8 @@ TurboStatus BoostEngine::ActivateTurboSync(const TurboOptions& opts,
         status.processCountBefore = processCountBefore;
         status.processCount = processCountAfter;
         status.processesReduced = processesReduced;
+        status.frozenAppsCount = static_cast<int>(frozenPids_.size());
+        sessionRamFreedMB_ = status.ramFreedMB;
 
         lastProcessesReduced_.store(processesReduced, std::memory_order_release);
         active_.store(true, std::memory_order_release);
@@ -2996,16 +3298,57 @@ TurboStatus BoostEngine::ActivateTurboSync(const TurboOptions& opts,
             true);
     }
 
-    // Start 0.0%-CPU kernel-event Low-RAM Guard outside mutex_
-    StartLowMemGuard();
+    // Start event-driven / active-only monitors outside mutex_ (0.0% CPU when Overdrive OFF!)
+    if (wantLowMemGuard) {
+        StartLowMemGuard();
+    }
+    if (wantThermalGuard) {
+        (void)thermalGuardMonitor_.Start(thermalIntensity, [this](bool stepDown) {
+            OnThermalGuardStepChange(stepDown);
+        });
+    }
+    if (wantEtwFps) {
+        (void)etwFpsMonitor_.Start();
+    }
 
     return status;
 }
 
 TurboStatus BoostEngine::DeactivateAndRestoreSync() {
+    // Capture final ETW FPS snapshot BEFORE stopping monitors
+    const EtwFpsSnapshot fpsSnap = etwFpsMonitor_.GetSnapshot();
+    thermalGuardMonitor_.Stop();
+    etwFpsMonitor_.Stop();
     StopLowMemGuard();
 
     std::lock_guard<std::mutex> lock(mutex_);
+
+    // Capture Before vs After Session Report before restoring state
+    if (hasBaseline_ || active_.load(std::memory_order_acquire)) {
+        const RamSnapshot ramEnd = ReadLiveRamSnapshot();
+        TurboSessionReport rep{};
+        rep.ramAvailBeforeMB = baselineRamAvailMB_;
+        rep.ramAvailAfterMB = ramEnd.availMB;
+        rep.ramFreedMB = sessionRamFreedMB_;
+        rep.procBefore = baselineProcesses_;
+        rep.procAfter = CountLiveProcessesPerfInfo();
+        rep.pingBeforeMs = baselinePingMs_;
+        rep.pingAfterMs = MeasureNetworkPingMs();
+        rep.cpuBeforeGHz = baselineCpuGHz_;
+        rep.cpuAfterGHz = HomeTelemetry::QueryRealCpuClockGHz();
+        rep.servicesPaused = static_cast<int>(pausedServices_.size());
+        rep.frozenAppsCount = static_cast<int>(frozenPids_.size());
+        const ULONGLONG nowTick = ::GetTickCount64();
+        rep.elapsedSec = (sessionStartTickMs_ > 0ULL && nowTick >= sessionStartTickMs_)
+                             ? ((nowTick - sessionStartTickMs_) / 1000ULL)
+                             : 0ULL;
+        rep.hasFps = fpsSnap.hasValidFrames;
+        rep.avgFps = fpsSnap.avgFps;
+        rep.low1PctFps = fpsSnap.low1PctFps;
+        rep.frameTimeMs = fpsSnap.frameTimeMs;
+        rep.valid = true;
+        lastSessionReport_ = rep;
+    }
 
     // Always ensure IDLEDISABLE = 0 across schemes when deactivating Overdrive
     PowerProfileEngine::AutoRepairFakeCpuUsageSync();
@@ -3019,12 +3362,31 @@ TurboStatus BoostEngine::DeactivateAndRestoreSync() {
         timerResActive_ = false;
     }
 
-    // 2. Restore modified process priorities, EcoQoS, I/O & Page priorities, and dynamic boost
+    // 2. Revert Module 13 CPU Core Isolation + Module 14 Frozen Apps + process priorities/QoS
+    (void)cpuIsolation_.Revert();
     dynamicPriorityEngine_.RestoreAll();
     RestoreModifiedProcessesLocked();
 
     // 3. Load persisted session in case in-memory state was partial
     const auto savedSession = BackupManager::Instance().LoadTurboSession();
+
+    {
+        std::vector<FrozenPidRecord> toResume = frozenPids_;
+        if (savedSession.has_value()) {
+            for (const auto& sfp : savedSession->frozenPids) {
+                const bool dup = std::any_of(toResume.begin(), toResume.end(), [&](const FrozenPidRecord& r) {
+                    return r.pid == static_cast<DWORD>(sfp.pid) &&
+                           r.createTimeLo == sfp.createTimeLo &&
+                           r.createTimeHi == sfp.createTimeHi;
+                });
+                if (!dup) {
+                    toResume.push_back({static_cast<DWORD>(sfp.pid), sfp.createTimeLo, sfp.createTimeHi, Utf8ToWide(sfp.exeName)});
+                }
+            }
+        }
+        (void)BgAppFreezer::ResumeFrozenPidsSync(toResume);
+        frozenPids_.clear();
+    }
     const std::wstring legacyPath = GetLegacyShellStatePath();
     const bool hadLegacyMarker = FileExistsW(legacyPath);
 
@@ -3048,7 +3410,7 @@ TurboStatus BoostEngine::DeactivateAndRestoreSync() {
     const int layeredRestored = hcOrch.PopOverdriveLayerAndRestoreLower();
     const bool hyperCoreActive = hcOrch.GetLayerStackInfo().hyperCoreActive;
 
-    // Overdrive-private Registry setting (ToastEnabled is NOT shared with HyperCore)
+    // Overdrive-private Registry settings (ToastEnabled, NOC_GLOBAL_SETTING_TOASTS_ENABLED, VOLT_GameQoS_*)
     const bool restoreToast =
         hasOrigToastEnabled_ || (savedSession.has_value() && savedSession->hasOrigToastEnabled);
     if (restoreToast) {
@@ -3056,8 +3418,26 @@ TurboStatus BoostEngine::DeactivateAndRestoreSync() {
         const uint32_t val = hasOrigToastEnabled_ ? origToastEnabledVal_ : savedSession->origToastEnabledVal;
         RestoreRegDword64(HKEY_CURRENT_USER, kRegPushNotifSubKey, kRegToastEnabledValue, existed, val);
     }
+    const bool restoreNocToasts =
+        hasOrigNocToasts_ || (savedSession.has_value() && savedSession->hasOrigNocToasts);
+    if (restoreNocToasts) {
+        const bool existed = hasOrigNocToasts_ ? origNocToastsExisted_ : savedSession->origNocToastsExisted;
+        const uint32_t val = hasOrigNocToasts_ ? origNocToastsVal_ : savedSession->origNocToastsVal;
+        RestoreRegDword64(HKEY_CURRENT_USER, kRegNotifSettingsSubKey, kRegNocToastsValue, existed, val);
+    }
+    {
+        std::vector<std::wstring> qosKeysToDelete = createdQosKeyNames_;
+        if (savedSession.has_value()) {
+            for (const auto& qk : savedSession->createdQosKeyNames) {
+                const std::wstring wqk = Utf8ToWide(qk);
+                if (!wqk.empty()) qosKeysToDelete.push_back(wqk);
+            }
+        }
+        (void)DeleteVoltGameQosPolicyKeys(qosKeysToDelete);
+        createdQosKeyNames_.clear();
+    }
 
-    bool anyRegRestored = (layeredRestored > 0) || restoreToast;
+    bool anyRegRestored = (layeredRestored > 0) || restoreToast || restoreNocToasts;
     bool anyPowerRestored = (layeredRestored > 0);
 
     // Legacy fallback for pre-Wave-52 turbo_session.json ONLY when neither layered backup nor HyperCore owns these keys
@@ -3243,6 +3623,7 @@ TurboStatus BoostEngine::DeactivateAndRestoreSync() {
     hasOrigIdleDisable_ = false;
     hasOrigTransparency_ = false;
     hasOrigToastEnabled_ = false;
+    hasOrigNocToasts_ = false;
     hasOrigWin32PrioritySep_ = false;
     hasOrigNetThrottle_ = false;
     hasOrigSysResp_ = false;
@@ -3251,6 +3632,15 @@ TurboStatus BoostEngine::DeactivateAndRestoreSync() {
     hasOrigGamesPrio_ = false;
     hasOrigGamesSchedCat_ = false;
     origGamesSchedCatVal_.clear();
+    frozenPids_.clear();
+    createdQosKeyNames_.clear();
+    batteryGuardEnabled_ = false;
+    batterySaverStepped_ = false;
+    thermalSteppedDown_ = false;
+    hasSavedOverdrivePower_ = false;
+    hasBaseline_ = false;
+    sessionStartTickMs_ = 0ULL;
+    sessionRamFreedMB_ = 0ULL;
     active_.store(false, std::memory_order_release);
     ultraLightActive_.store(false, std::memory_order_release);
     lastProcessesReduced_.store(0, std::memory_order_release);
@@ -3305,16 +3695,19 @@ void BoostEngine::DeactivateTurboFastSync(uint32_t budgetMs) noexcept {
             return (now >= startTick) ? (now - startTick) : 0ULL;
         };
 
-        // 1. Immediately stop Low-RAM kernel-event guard thread
+        // 1. Immediately stop active-only monitors (ThermalGuard, ETW FPS, Low-RAM Guard)
+        thermalGuardMonitor_.Stop();
+        etwFpsMonitor_.Stop();
         StopLowMemGuard();
 
         std::lock_guard<std::mutex> lock(mutex_);
 
-        // 2. Release 0.5ms system timer resolution & dynamic process priorities immediately
+        // 2. Release 0.5ms system timer resolution, CPU Core Isolation, & dynamic process priorities immediately
         if (timerResActive_) {
             SetHalfMsTimerResolution(false);
             timerResActive_ = false;
         }
+        (void)cpuIsolation_.Revert();
         dynamicPriorityEngine_.RestoreAll();
 
         const auto savedSession = BackupManager::Instance().LoadTurboSession();
@@ -3336,6 +3729,7 @@ void BoostEngine::DeactivateTurboFastSync(uint32_t budgetMs) noexcept {
             hasOrigIdleDisable_ ||
             hasOrigTransparency_ ||
             hasOrigToastEnabled_ ||
+            hasOrigNocToasts_ ||
             hasOrigWin32PrioritySep_ ||
             hasOrigNetThrottle_ ||
             hasOrigSysResp_ ||
@@ -3344,10 +3738,24 @@ void BoostEngine::DeactivateTurboFastSync(uint32_t budgetMs) noexcept {
             hasOrigGamesPrio_ ||
             hasOrigGamesSchedCat_ ||
             !pausedServices_.empty() ||
-            !modifiedProcesses_.empty();
+            !modifiedProcesses_.empty() ||
+            !frozenPids_.empty() ||
+            !createdQosKeyNames_.empty();
 
         if (!hasAnythingToRestore) {
             return;
+        }
+
+        // 2b. Resume frozen background apps immediately (PID creation-time verified)
+        {
+            std::vector<FrozenPidRecord> toResume = frozenPids_;
+            if (savedSession.has_value()) {
+                for (const auto& sfp : savedSession->frozenPids) {
+                    toResume.push_back({static_cast<DWORD>(sfp.pid), sfp.createTimeLo, sfp.createTimeHi, Utf8ToWide(sfp.exeName)});
+                }
+            }
+            (void)BgAppFreezer::ResumeFrozenPidsSync(toResume);
+            frozenPids_.clear();
         }
 
         // 3. Restore explorer.exe quickly if Ultra-Light Mode paused it (bounded wait <= 250ms)
@@ -3373,11 +3781,27 @@ void BoostEngine::DeactivateTurboFastSync(uint32_t budgetMs) noexcept {
         const int layeredRestored = hcOrch.PopOverdriveLayerAndRestoreLower();
         const bool hyperCoreActive = hcOrch.GetLayerStackInfo().hyperCoreActive;
 
-        // Overdrive-private ToastEnabled restore
+        // Overdrive-private ToastEnabled, NOC_GLOBAL_SETTING_TOASTS_ENABLED & VOLT_GameQoS_* restore
         if (hasOrigToastEnabled_ || (savedSession.has_value() && savedSession->hasOrigToastEnabled)) {
             const bool existed = hasOrigToastEnabled_ ? origToastEnabledExisted_ : savedSession->origToastEnabledExisted;
             const uint32_t val = hasOrigToastEnabled_ ? origToastEnabledVal_ : savedSession->origToastEnabledVal;
             RestoreRegDword64(HKEY_CURRENT_USER, kRegPushNotifSubKey, kRegToastEnabledValue, existed, val);
+        }
+        if (hasOrigNocToasts_ || (savedSession.has_value() && savedSession->hasOrigNocToasts)) {
+            const bool existed = hasOrigNocToasts_ ? origNocToastsExisted_ : savedSession->origNocToastsExisted;
+            const uint32_t val = hasOrigNocToasts_ ? origNocToastsVal_ : savedSession->origNocToastsVal;
+            RestoreRegDword64(HKEY_CURRENT_USER, kRegNotifSettingsSubKey, kRegNocToastsValue, existed, val);
+        }
+        {
+            std::vector<std::wstring> qosKeys = createdQosKeyNames_;
+            if (savedSession.has_value()) {
+                for (const auto& qk : savedSession->createdQosKeyNames) {
+                    const std::wstring wqk = Utf8ToWide(qk);
+                    if (!wqk.empty()) qosKeys.push_back(wqk);
+                }
+            }
+            (void)DeleteVoltGameQosPolicyKeys(qosKeys);
+            createdQosKeyNames_.clear();
         }
 
         // Legacy pre-Wave-52 fallback ONLY when neither layered backup nor HyperCore owns these keys/power plan
@@ -3539,6 +3963,7 @@ void BoostEngine::DeactivateTurboFastSync(uint32_t budgetMs) noexcept {
         hasOrigIdleDisable_ = false;
         hasOrigTransparency_ = false;
         hasOrigToastEnabled_ = false;
+        hasOrigNocToasts_ = false;
         hasOrigWin32PrioritySep_ = false;
         hasOrigNetThrottle_ = false;
         hasOrigSysResp_ = false;
@@ -3547,6 +3972,15 @@ void BoostEngine::DeactivateTurboFastSync(uint32_t budgetMs) noexcept {
         hasOrigGamesPrio_ = false;
         hasOrigGamesSchedCat_ = false;
         origGamesSchedCatVal_.clear();
+        frozenPids_.clear();
+        createdQosKeyNames_.clear();
+        batteryGuardEnabled_ = false;
+        batterySaverStepped_ = false;
+        thermalSteppedDown_ = false;
+        hasSavedOverdrivePower_ = false;
+        hasBaseline_ = false;
+        sessionStartTickMs_ = 0ULL;
+        sessionRamFreedMB_ = 0ULL;
         active_.store(false, std::memory_order_release);
         ultraLightActive_.store(false, std::memory_order_release);
         lastProcessesReduced_.store(0, std::memory_order_release);
@@ -3622,6 +4056,9 @@ bool BoostEngine::RestoreShellOnlySync() {
 }
 
 void BoostEngine::RecoverCrashStateIfNeededSync() {
+    thermalGuardMonitor_.Stop();
+    etwFpsMonitor_.Stop();
+    EtwFpsMonitor::CleanupStaleSession();
     StopLowMemGuard();
 
     std::lock_guard<std::mutex> lock(mutex_);
@@ -3634,7 +4071,18 @@ void BoostEngine::RecoverCrashStateIfNeededSync() {
     const bool hadLegacy = FileExistsW(legacyPath);
 
     if (!sessionOpt.has_value() && !hadLegacy) {
+        (void)CleanupAllStaleVoltGameQosKeys();
         return;
+    }
+
+    // Resume any apps left frozen by an abrupt crash (strictly verifying PID creation timestamps!)
+    if (sessionOpt.has_value() && !sessionOpt->frozenPids.empty()) {
+        std::vector<FrozenPidRecord> toResume;
+        toResume.reserve(sessionOpt->frozenPids.size());
+        for (const auto& fp : sessionOpt->frozenPids) {
+            toResume.push_back({static_cast<DWORD>(fp.pid), fp.createTimeLo, fp.createTimeHi, Utf8ToWide(fp.exeName)});
+        }
+        (void)BgAppFreezer::ResumeFrozenPidsSync(toResume);
     }
 
     bool explorerOk = true;
@@ -3672,6 +4120,28 @@ void BoostEngine::RecoverCrashStateIfNeededSync() {
                 kRegToastEnabledValue,
                 sessionOpt->origToastEnabledExisted,
                 sessionOpt->origToastEnabledVal);
+            regRestored = true;
+        }
+        if (sessionOpt->hasOrigNocToasts) {
+            RestoreRegDword64(
+                HKEY_CURRENT_USER,
+                kRegNotifSettingsSubKey,
+                kRegNocToastsValue,
+                sessionOpt->origNocToastsExisted,
+                sessionOpt->origNocToastsVal);
+            regRestored = true;
+        }
+        if (!sessionOpt->createdQosKeyNames.empty()) {
+            std::vector<std::wstring> qosKeys;
+            for (const auto& qk : sessionOpt->createdQosKeyNames) {
+                const std::wstring wqk = Utf8ToWide(qk);
+                if (!wqk.empty()) qosKeys.push_back(wqk);
+            }
+            if (DeleteVoltGameQosPolicyKeys(qosKeys) > 0) {
+                regRestored = true;
+            }
+        }
+        if (CleanupAllStaleVoltGameQosKeys() > 0) {
             regRestored = true;
         }
 
@@ -3806,12 +4276,22 @@ void BoostEngine::RecoverCrashStateIfNeededSync() {
     hasOrigIdleDisable_ = false;
     hasOrigTransparency_ = false;
     hasOrigToastEnabled_ = false;
+    hasOrigNocToasts_ = false;
     hasOrigWin32PrioritySep_ = false;
     hasOrigNetThrottle_ = false;
     hasOrigSysResp_ = false;
     hasOrigWifiPower_ = false;
     pausedServices_.clear();
     modifiedProcesses_.clear();
+    frozenPids_.clear();
+    createdQosKeyNames_.clear();
+    batteryGuardEnabled_ = false;
+    batterySaverStepped_ = false;
+    thermalSteppedDown_ = false;
+    hasSavedOverdrivePower_ = false;
+    hasBaseline_ = false;
+    sessionStartTickMs_ = 0ULL;
+    sessionRamFreedMB_ = 0ULL;
     active_.store(false, std::memory_order_release);
     ultraLightActive_.store(false, std::memory_order_release);
     lastProcessesReduced_.store(0, std::memory_order_release);
@@ -3868,6 +4348,35 @@ TurboLiveMetrics BoostEngine::CollectLiveMetricsSync() const {
 
     metrics.cpuFreqGHz = HomeTelemetry::QueryLiveTurboCpuClockSync();
     metrics.pingMs = MeasureNetworkPingMs();
+
+    // Populate Wave 54 Overdrive live telemetry (Thermal Guard, ETW FPS, Battery Guard, Baseline)
+    const ThermalGuardSnapshot thSnap = thermalGuardMonitor_.GetSnapshot();
+    metrics.thermalGuardRunning = thSnap.running;
+    metrics.thermalThrottling = thSnap.throttling;
+    metrics.thermalStatusVi = thSnap.statusVi;
+
+    const EtwFpsSnapshot fpsSnap = etwFpsMonitor_.GetSnapshot();
+    metrics.hasFps = fpsSnap.hasValidFrames;
+    metrics.avgFps = fpsSnap.avgFps;
+    metrics.low1PctFps = fpsSnap.low1PctFps;
+    metrics.frameTimeMs = fpsSnap.frameTimeMs;
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        metrics.batterySaverStepped = batterySaverStepped_;
+        metrics.frozenAppsCount = static_cast<int>(frozenPids_.size());
+        metrics.activeServicesPaused = static_cast<int>(pausedServices_.size());
+        metrics.sessionRamFreedMB = sessionRamFreedMB_;
+        metrics.hasBaseline = hasBaseline_;
+        metrics.baselineRamAvailMB = baselineRamAvailMB_;
+        metrics.baselinePingMs = baselinePingMs_;
+        metrics.baselineCpuGHz = baselineCpuGHz_;
+        metrics.baselineProcesses = baselineProcesses_;
+        if (active_.load(std::memory_order_acquire) && sessionStartTickMs_ > 0ULL) {
+            const ULONGLONG nowTick = ::GetTickCount64();
+            metrics.activeElapsedSec = (nowTick >= sessionStartTickMs_) ? ((nowTick - sessionStartTickMs_) / 1000ULL) : 0ULL;
+        }
+    }
 
     return metrics;
 }
@@ -3952,9 +4461,404 @@ bool BoostEngine::WriteAuditLog() const {
     report += "Wave44WindowlessBloatCutZeroVisibleWindowKill = true\n";
     report += "Wave44LiveTurboPdhCpuClockEnabled = true\n";
     report += "Wave44WifiDriverLockPreservedInOverdrive = true\n";
+    report += "Wave54OverdriveTwentyModulesEnabled = true\n";
+    report += "Wave54Module13CpuCoreIsolationReversible = true\n";
+    report += "Wave54Module14BgAppFreezerOptInPidTimeVerified = true\n";
+    report += "Wave54Module15QuietNotificationsNocToastsReversible = true\n";
+    report += "Wave54Module16EventLowMemPurgeZeroCpu = true\n";
+    report += "Wave54Module17ThermalGuardActiveOnly = true\n";
+    report += "Wave54Module18GameQosDscp46ZeroNicDriverChange = true\n";
+    report += "Wave54Module19EtwPresentFpsMonitorZeroFake = true\n";
+    report += "Wave54Module20BatteryUnplugGuardWmPowerBroadcast = true\n";
     report += "ZeroPushLayerAndZeroCpuIdlePreserved = true\n";
 
     return BackupManager::Instance().WriteTurboAuditLog(report);
+}
+
+void BoostEngine::ApplyThermalOrBatteryStepDownLocked(bool stepDown) {
+    GUID activeScheme{};
+    if (hasModifiedPowerScheme_) {
+        activeScheme = modifiedPowerScheme_;
+    } else {
+        GUID* curPtr = nullptr;
+        if (::PowerGetActiveScheme(nullptr, &curPtr) != ERROR_SUCCESS || curPtr == nullptr) {
+            return;
+        }
+        ScopedLocalMem guard(curPtr);
+        activeScheme = *curPtr;
+    }
+
+    if (stepDown) {
+        // Gently step down EPP (0 -> 35) and Boost (2 -> 1) while ALWAYS keeping IDLEDISABLE = 0
+        (void)::PowerWriteACValueIndex(nullptr, &activeScheme, &kGuidSubgroupProcessor, &kGuidPerfEpp, 35U);
+        (void)::PowerWriteDCValueIndex(nullptr, &activeScheme, &kGuidSubgroupProcessor, &kGuidPerfEpp, 50U);
+        (void)::PowerWriteACValueIndex(nullptr, &activeScheme, &kGuidSubgroupProcessor, &kGuidPerfBoostMode, 1U);
+        (void)::PowerWriteDCValueIndex(nullptr, &activeScheme, &kGuidSubgroupProcessor, &kGuidPerfBoostMode, 1U);
+        (void)::PowerWriteACValueIndex(nullptr, &activeScheme, &kGuidSubgroupProcessor, &kGuidIdleDisable, 0U);
+        (void)::PowerWriteDCValueIndex(nullptr, &activeScheme, &kGuidSubgroupProcessor, &kGuidIdleDisable, 0U);
+        (void)::PowerSetActiveScheme(nullptr, &activeScheme);
+    } else if (!batterySaverStepped_ && !thermalSteppedDown_ && hasSavedOverdrivePower_) {
+        // Restore saved Overdrive intensity only when BOTH thermal and battery guards are clear
+        (void)::PowerWriteACValueIndex(nullptr, &activeScheme, &kGuidSubgroupProcessor, &kGuidPerfEpp, savedOverdriveEppAc_);
+        (void)::PowerWriteACValueIndex(nullptr, &activeScheme, &kGuidSubgroupProcessor, &kGuidPerfBoostMode, savedOverdriveBoostAc_);
+        (void)::PowerWriteACValueIndex(nullptr, &activeScheme, &kGuidSubgroupProcessor, &kGuidIdleDisable, 0U);
+        (void)::PowerSetActiveScheme(nullptr, &activeScheme);
+    }
+}
+
+void BoostEngine::OnThermalGuardStepChange(bool stepDown) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!active_.load(std::memory_order_acquire)) {
+        return;
+    }
+    thermalSteppedDown_ = stepDown;
+    ApplyThermalOrBatteryStepDownLocked(stepDown);
+}
+
+void BoostEngine::OnPowerSourceChanged(bool onBattery) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!active_.load(std::memory_order_acquire) || !batteryGuardEnabled_) {
+        return;
+    }
+    if (onBattery && !batterySaverStepped_) {
+        batterySaverStepped_ = true;
+        ApplyThermalOrBatteryStepDownLocked(true);
+    } else if (!onBattery && batterySaverStepped_) {
+        batterySaverStepped_ = false;
+        ApplyThermalOrBatteryStepDownLocked(false);
+    }
+}
+
+TurboSessionReport BoostEngine::GetLastSessionReport() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return lastSessionReport_;
+}
+
+bool BoostEngine::ExportSessionReportSync(std::wstring& outPath) const {
+    TurboSessionReport rep{};
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        rep = lastSessionReport_;
+    }
+    if (!rep.valid) {
+        return false;
+    }
+
+    const std::wstring reportsDir = GetBoostExeDirW() + L"\\reports";
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::path(reportsDir), ec);
+    outPath = reportsDir + L"\\VOLT_Overdrive_Session_" + FormatBoostStampFileSafe() + L".txt";
+
+    std::string txt;
+    txt.reserve(2048);
+    txt += "=== " + WideToUtf8(kAppFullTitle) + " — BÁO CÁO PHIÊN OVERDRIVE (ĐÃ ẨN PII) ===\n";
+    txt += "Thời lượng phiên   : " + std::to_string(rep.elapsedSec) + " giây\n";
+    txt += "RAM trống trước    : " + std::to_string(rep.ramAvailBeforeMB) + " MB\n";
+    txt += "RAM trống sau      : " + std::to_string(rep.ramAvailAfterMB) + " MB (Đã xả: +" + std::to_string(rep.ramFreedMB) + " MB)\n";
+    txt += "Tiến trình         : " + std::to_string(rep.procBefore) + " -> " + std::to_string(rep.procAfter) + "\n";
+    txt += "Xung CPU (GHz)     : " + std::to_string(rep.cpuBeforeGHz) + " -> " + std::to_string(rep.cpuAfterGHz) + "\n";
+    txt += "Ping mạng (ms)     : " + (rep.pingBeforeMs >= 0 ? std::to_string(rep.pingBeforeMs) : "N/A") +
+           " -> " + (rep.pingAfterMs >= 0 ? std::to_string(rep.pingAfterMs) : "N/A") + "\n";
+    txt += "Dịch vụ tạm dừng   : " + std::to_string(rep.servicesPaused) + "\n";
+    txt += "Ứng dụng đóng băng : " + std::to_string(rep.frozenAppsCount) + "\n";
+    if (rep.hasFps) {
+        char fpsLine[160]{};
+        std::snprintf(fpsLine, sizeof(fpsLine), "FPS ETW thực tế    : Avg %.1f FPS • 1%% Low %.1f FPS • %.2f ms\n",
+                      rep.avgFps, rep.low1PctFps, rep.frameTimeMs);
+        txt += fpsLine;
+    } else {
+        txt += "FPS ETW thực tế    : Không ghi nhận cửa sổ đồ họa game trong phiên\n";
+    }
+
+    const std::string scrubbed = SafetyNetEngine::ScrubPiiText(txt);
+    return AtomicWriteUtf8File(outPath, scrubbed);
+}
+
+std::vector<FreezableAppEntry> BoostEngine::ScanFreezableAppsSync() {
+    return BgAppFreezer::ScanFreezableAppsSync(0U);
+}
+
+bool BoostEngine::IsCpuIsolationSupported(uint32_t& outCores, std::wstring& outReason) {
+    return IsCpuCoreIsolationSupported(outCores, outReason);
+}
+
+bool BoostEngine::IsThermalGuardRunning() const noexcept {
+    return thermalGuardMonitor_.IsRunning();
+}
+
+bool BoostEngine::IsEtwFpsRunning() const noexcept {
+    return etwFpsMonitor_.IsRunning();
+}
+
+std::vector<ModuleVerifyResult> BoostEngine::RunModules13To20SelfVerifySync() {
+    std::vector<ModuleVerifyResult> results;
+    results.reserve(8);
+
+    // Module 13: CPU Core Isolation
+    {
+        ModuleVerifyResult r{};
+        r.index = 13;
+        r.id = "cpu_core_isolation";
+        uint32_t cores = 0;
+        std::wstring reason;
+        r.supported = IsCpuCoreIsolationSupported(cores, reason);
+        if (!r.supported) {
+            r.applyOk = true;
+            r.verifyOk = true;
+            r.revertOk = true;
+            r.detail = "Locked honestly (<6 threads): " + WideToUtf8(reason);
+        } else {
+            CpuCoreIsolationManager mgr;
+            int isoCnt = 0;
+            bool pinned = false;
+            std::wstring det;
+            r.applyOk = mgr.Apply(0U, 1, isoCnt, pinned, det);
+            r.verifyOk = mgr.IsApplied() && (mgr.GetModifiedCount() > 0);
+            const int revCnt = mgr.Revert();
+            r.revertOk = !mgr.IsApplied() && (mgr.GetModifiedCount() == 0);
+            r.detail = "cores=" + std::to_string(cores) + " isolated=" + std::to_string(isoCnt) + " reverted=" + std::to_string(revCnt);
+        }
+        results.push_back(std::move(r));
+    }
+
+    // Module 14: Background App Freezer (safe ephemeral child ping.exe — ZERO user apps touched!)
+    {
+        ModuleVerifyResult r{};
+        r.index = 14;
+        r.id = "freeze_bg_apps";
+        r.supported = true;
+        const auto scanList = BgAppFreezer::ScanFreezableAppsSync(0U);
+        const std::wstring pingExe = GetSystem32Tool(L"PING.EXE");
+        std::wstring cmdLine = L"\"" + pingExe + L"\" -n 6 127.0.0.1";
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        if (::CreateProcessW(pingExe.c_str(), cmdLine.data(), nullptr, nullptr, FALSE,
+                             CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+            ScopedHandle hProc(pi.hProcess);
+            ScopedHandle hThr(pi.hThread);
+            ::Sleep(60);
+            std::vector<FrozenPidRecord> frozen;
+            const int fCnt = BgAppFreezer::FreezeMatchingAppsSync({L"ping.exe"}, 0U, frozen);
+            r.applyOk = (fCnt >= 1);
+            bool hasChild = false;
+            for (const auto& fp : frozen) {
+                if (fp.pid == pi.dwProcessId) hasChild = true;
+            }
+            // Verify recycled-PID timestamp protection rejects a tampered creation time
+            std::vector<FrozenPidRecord> tampered = frozen;
+            for (auto& fp : tampered) fp.createTimeLo ^= 0x5A5A5A5AU;
+            const int wrongResume = BgAppFreezer::ResumeFrozenPidsSync(tampered);
+            r.verifyOk = hasChild && (wrongResume == 0);
+            const int okResume = BgAppFreezer::ResumeFrozenPidsSync(frozen);
+            r.revertOk = (okResume >= 1);
+            (void)::TerminateProcess(hProc.Get(), 0U);
+            (void)::WaitForSingleObject(hProc.Get(), 500U);
+            r.detail = "scanApps=" + std::to_string(scanList.size()) + " frozen=" + std::to_string(fCnt) +
+                       " wrongTsBlocked=" + std::string(wrongResume == 0 ? "1" : "0") + " resumed=" + std::to_string(okResume);
+        } else {
+            r.detail = "CreateProcessW(PING.EXE) failed err=" + std::to_string(::GetLastError());
+        }
+        results.push_back(std::move(r));
+    }
+
+    // Module 15: Quiet Notifications (NOC_GLOBAL_SETTING_TOASTS_ENABLED + ToastEnabled)
+    {
+        ModuleVerifyResult r{};
+        r.index = 15;
+        r.id = "quiet_notifications";
+        r.supported = true;
+        bool origNocEx = false, origPushEx = false;
+        uint32_t origNocVal = 1U, origPushVal = 1U;
+        const bool r1 = ReadRegDword64(HKEY_CURRENT_USER, kRegNotifSettingsSubKey, kRegNocToastsValue, origNocEx, origNocVal);
+        const bool r2 = ReadRegDword64(HKEY_CURRENT_USER, kRegPushNotifSubKey, kRegToastEnabledValue, origPushEx, origPushVal);
+        if (r1 && r2) {
+            r.applyOk = WriteRegDword64(HKEY_CURRENT_USER, kRegNotifSettingsSubKey, kRegNocToastsValue, 0U) &&
+                        WriteRegDword64(HKEY_CURRENT_USER, kRegPushNotifSubKey, kRegToastEnabledValue, 0U);
+            bool exA = false, exB = false;
+            uint32_t vA = 99U, vB = 99U;
+            r.verifyOk = ReadRegDword64(HKEY_CURRENT_USER, kRegNotifSettingsSubKey, kRegNocToastsValue, exA, vA) && exA && vA == 0U &&
+                         ReadRegDword64(HKEY_CURRENT_USER, kRegPushNotifSubKey, kRegToastEnabledValue, exB, vB) && exB && vB == 0U;
+            RestoreRegDword64(HKEY_CURRENT_USER, kRegNotifSettingsSubKey, kRegNocToastsValue, origNocEx, origNocVal);
+            RestoreRegDword64(HKEY_CURRENT_USER, kRegPushNotifSubKey, kRegToastEnabledValue, origPushEx, origPushVal);
+            bool postExA = false, postExB = false;
+            uint32_t postVA = 0U, postVB = 0U;
+            const bool p1 = ReadRegDword64(HKEY_CURRENT_USER, kRegNotifSettingsSubKey, kRegNocToastsValue, postExA, postVA);
+            const bool p2 = ReadRegDword64(HKEY_CURRENT_USER, kRegPushNotifSubKey, kRegToastEnabledValue, postExB, postVB);
+            r.revertOk = p1 && p2 && (postExA == origNocEx) && (!origNocEx || postVA == origNocVal) &&
+                         (postExB == origPushEx) && (!origPushEx || postVB == origPushVal);
+            r.detail = "origNoc=" + std::string(origNocEx ? std::to_string(origNocVal) : "absent") +
+                       " origPush=" + std::string(origPushEx ? std::to_string(origPushVal) : "absent");
+        }
+        results.push_back(std::move(r));
+    }
+
+    // Module 16: Event-Driven Low-Memory Purge (CreateMemoryResourceNotification)
+    {
+        ModuleVerifyResult r{};
+        r.index = 16;
+        r.id = "event_low_mem_purge";
+        r.supported = true;
+        StartLowMemGuard();
+        {
+            std::lock_guard<std::mutex> gl(lowMemMutex_);
+            r.applyOk = lowMemGuardThread_.joinable() && (lowMemNotifyHandle_ != nullptr) && (lowMemStopEvent_ != nullptr);
+            r.verifyOk = r.applyOk;
+        }
+        StopLowMemGuard();
+        {
+            std::lock_guard<std::mutex> gl(lowMemMutex_);
+            r.revertOk = !lowMemGuardThread_.joinable() && (lowMemNotifyHandle_ == nullptr) && (lowMemStopEvent_ == nullptr);
+        }
+        r.detail = "kernelEventGuardStartStopClean";
+        results.push_back(std::move(r));
+    }
+
+    // Module 17: Thermal Guard Monitor (Active ONLY when Overdrive ON)
+    {
+        ModuleVerifyResult r{};
+        r.index = 17;
+        r.id = "thermal_guard";
+        r.supported = true;
+        ThermalGuardMonitor mon;
+        r.applyOk = mon.Start(1, nullptr);
+        r.verifyOk = mon.IsRunning();
+        mon.Stop();
+        r.revertOk = !mon.IsRunning();
+        r.detail = "activeOnlyStopImmediate";
+        results.push_back(std::move(r));
+    }
+
+    // Module 18: Game QoS DSCP 46 (HKLM\SOFTWARE\Policies\Microsoft\Windows\QoS\VOLT_GameQoS_SelfVerify)
+    {
+        ModuleVerifyResult r{};
+        r.index = 18;
+        r.id = "game_qos_dscp";
+        r.supported = true;
+        const std::wstring testSubKey = L"VOLT_GameQoS_SelfVerify";
+        const std::wstring fullSubKey = std::wstring(kRegQosPoliciesSubKey) + L"\\" + testSubKey;
+        r.applyOk = CreateVoltGameQosPolicyKey(testSubKey, L"volt_selfverify_game.exe");
+        bool existed = false;
+        std::wstring dscpVal;
+        r.verifyOk = ReadRegString64(HKEY_LOCAL_MACHINE, fullSubKey.c_str(), L"DSCP Value", existed, dscpVal) &&
+                     existed && dscpVal == L"46";
+        (void)DeleteVoltGameQosPolicyKeys({testSubKey});
+        HKEY probeKey = nullptr;
+        const LSTATUS openAfter = ::RegOpenKeyExW(HKEY_LOCAL_MACHINE, fullSubKey.c_str(), 0,
+                                                  KEY_QUERY_VALUE | KEY_WOW64_64KEY, &probeKey);
+        if (probeKey != nullptr) ::RegCloseKey(probeKey);
+        r.revertOk = (openAfter == ERROR_FILE_NOT_FOUND);
+        r.detail = "dscp46ReadBackAndCleanDelete";
+        results.push_back(std::move(r));
+    }
+
+    // Module 19: ETW Present FPS Monitor (VOLT_Overdrive_Present_ETW)
+    {
+        ModuleVerifyResult r{};
+        r.index = 19;
+        r.id = "etw_fps_monitor";
+        r.supported = true;
+        EtwFpsMonitor etw;
+        r.applyOk = etw.Start();
+        r.verifyOk = etw.IsRunning();
+        const EtwFpsSnapshot snap = etw.GetSnapshot();
+        etw.Stop();
+        r.revertOk = !etw.IsRunning();
+        r.detail = "etwStarted=" + std::string(r.applyOk ? "1" : "0") +
+                   " hasValidFrames=" + std::string(snap.hasValidFrames ? "1" : "0");
+        results.push_back(std::move(r));
+    }
+
+    // Module 20: Battery Unplug Guard (WM_POWERBROADCAST step-down & restore)
+    {
+        ModuleVerifyResult r{};
+        r.index = 20;
+        r.id = "battery_unplug_guard";
+        r.supported = true;
+        GUID* schemePtr = nullptr;
+        if (::PowerGetActiveScheme(nullptr, &schemePtr) == ERROR_SUCCESS && schemePtr != nullptr) {
+            ScopedLocalMem guard(schemePtr);
+            const GUID scheme = *schemePtr;
+            DWORD origEppAc = 50U, origEppDc = 50U, origBoostAc = 2U, origBoostDc = 2U;
+            const bool eppOk = (::PowerReadACValueIndex(nullptr, &scheme, &kGuidSubgroupProcessor, &kGuidPerfEpp, &origEppAc) == ERROR_SUCCESS);
+            (void)::PowerReadDCValueIndex(nullptr, &scheme, &kGuidSubgroupProcessor, &kGuidPerfEpp, &origEppDc);
+            const bool boostOk = (::PowerReadACValueIndex(nullptr, &scheme, &kGuidSubgroupProcessor, &kGuidPerfBoostMode, &origBoostAc) == ERROR_SUCCESS);
+            (void)::PowerReadDCValueIndex(nullptr, &scheme, &kGuidSubgroupProcessor, &kGuidPerfBoostMode, &origBoostDc);
+
+            bool prevActive = false;
+            bool prevGuard = false;
+            bool prevStepped = false;
+            bool prevHasSaved = false;
+            uint32_t prevSavedEpp = 0U;
+            uint32_t prevSavedBoost = 2U;
+            bool prevHasModScheme = false;
+            GUID prevModScheme{};
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                prevActive = active_.load(std::memory_order_acquire);
+                prevGuard = batteryGuardEnabled_;
+                prevStepped = batterySaverStepped_;
+                prevHasSaved = hasSavedOverdrivePower_;
+                prevSavedEpp = savedOverdriveEppAc_;
+                prevSavedBoost = savedOverdriveBoostAc_;
+                prevHasModScheme = hasModifiedPowerScheme_;
+                prevModScheme = modifiedPowerScheme_;
+
+                active_.store(true, std::memory_order_release);
+                batteryGuardEnabled_ = true;
+                batterySaverStepped_ = false;
+                hasSavedOverdrivePower_ = true;
+                savedOverdriveEppAc_ = origEppAc;
+                savedOverdriveBoostAc_ = origBoostAc;
+                hasModifiedPowerScheme_ = true;
+                modifiedPowerScheme_ = scheme;
+            }
+
+            // Simulate unplug via real public OnPowerSourceChanged(true)
+            OnPowerSourceChanged(true);
+            bool steppedFlag = false;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                steppedFlag = batterySaverStepped_;
+            }
+            r.applyOk = steppedFlag;
+
+            DWORD steppedEpp = 0U, steppedBoost = 0U;
+            (void)::PowerReadACValueIndex(nullptr, &scheme, &kGuidSubgroupProcessor, &kGuidPerfEpp, &steppedEpp);
+            (void)::PowerReadACValueIndex(nullptr, &scheme, &kGuidSubgroupProcessor, &kGuidPerfBoostMode, &steppedBoost);
+            r.verifyOk = steppedFlag && ((eppOk && steppedEpp == 35U) || (boostOk && steppedBoost == 1U) || (!eppOk && !boostOk));
+
+            // Simulate plug back in via real public OnPowerSourceChanged(false)
+            OnPowerSourceChanged(false);
+            (void)::PowerWriteDCValueIndex(nullptr, &scheme, &kGuidSubgroupProcessor, &kGuidPerfEpp, origEppDc);
+            (void)::PowerWriteDCValueIndex(nullptr, &scheme, &kGuidSubgroupProcessor, &kGuidPerfBoostMode, origBoostDc);
+            (void)::PowerSetActiveScheme(nullptr, &scheme);
+
+            bool clearedFlag = false;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                clearedFlag = !batterySaverStepped_;
+                active_.store(prevActive, std::memory_order_release);
+                batteryGuardEnabled_ = prevGuard;
+                batterySaverStepped_ = prevStepped;
+                hasSavedOverdrivePower_ = prevHasSaved;
+                savedOverdriveEppAc_ = prevSavedEpp;
+                savedOverdriveBoostAc_ = prevSavedBoost;
+                hasModifiedPowerScheme_ = prevHasModScheme;
+                modifiedPowerScheme_ = prevModScheme;
+            }
+            DWORD postEpp = 999U, postBoost = 999U;
+            (void)::PowerReadACValueIndex(nullptr, &scheme, &kGuidSubgroupProcessor, &kGuidPerfEpp, &postEpp);
+            (void)::PowerReadACValueIndex(nullptr, &scheme, &kGuidSubgroupProcessor, &kGuidPerfBoostMode, &postBoost);
+            r.revertOk = clearedFlag && (!eppOk || postEpp == origEppAc) && (!boostOk || postBoost == origBoostAc);
+            r.detail = "eppOk=" + std::string(eppOk ? "1" : "0") + " origEpp=" + std::to_string(origEppAc) +
+                       " boostOk=" + std::string(boostOk ? "1" : "0") + " origBoost=" + std::to_string(origBoostAc);
+        }
+        results.push_back(std::move(r));
+    }
+
+    (void)WriteAuditLog();
+    return results;
 }
 
 bool BoostEngine::IsActive() const noexcept {

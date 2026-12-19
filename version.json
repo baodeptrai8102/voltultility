@@ -1,16 +1,16 @@
 {
-  "version": "3.1.1",
+  "version": "3.2.0",
   "releaseDate": "2026-12-19",
-  "downloadUrl": "https://github.com/baodeptrai8102/voltultility/releases/download/v3.1.1/VOLT_Setup.exe",
-  "sha256": "baf33e9372530c77f8c983c70ccc895fb79f9a90b4063c3cb87dc47f1e2fa074",
+  "downloadUrl": "https://github.com/baodeptrai8102/voltultility/releases/download/v3.2.0/VOLT_Setup.exe",
+  "sha256": "5f6de07de35dddbe6cdfdc73a0cc850e19823ddd716a6caa79b59b56c4ab0c11",
   "assetName": "VOLT_Setup.exe",
-  "sizeBytes": 7210496,
+  "sizeBytes": 8192512,
   "mandatory": false,
   "isSetupPackage": true,
   "changelog": [
-    "Sửa triệt để lỗi hiện cửa sổ đen find và không tự mở lại app khi cập nhật trên Windows 11 (nâng cấp ngầm native không cần CMD).",
-    "Hoàn thiện giao diện HYPERCORE 9-Zone Machine Map, kiểm tra sức khỏe hệ thống (HealthGate), chống trôi tinh chỉnh (DriftGuard) và xuất báo cáo hiệu năng trước/sau.",
-    "Vá lỗi kiểm tra SHA-256 cho bản sao lưu Hybrid VSS BCD và nâng tổng số tinh chỉnh lên 267 mục an toàn.",
-    "Hỗ trợ đăng nhập Google & Discord OAuth 2.0 + PKCE trực tiếp và sửa mượt thanh cuộn Overdrive."
+    "Đại tu giao diện Overdrive 3 khối gọn gàng + bổ sung 8 mô-đun tối ưu thật mới (tổng 20 mô-đun): cô lập nhân CPU, đóng băng app nền tự chọn, im lặng thông báo, tự xả RAM theo sự kiện nhân, Thermal Guard bảo vệ nhiệt, ưu tiên gói tin game QoS DSCP, đo FPS / 1% Low ETW Present thật và bảo vệ pin khi rút sạc.",
+    "Đại tu giao diện HYPERCORE 3 tầng rõ ràng (thanh chọn 4 mức, dropdown mục đích, menu phụ ⋯, 2 tab Kế hoạch / Kết quả & Đo), sửa dứt điểm báo trôi cấu hình giả, mở rộng Sidebar 208px không cắt chữ và thêm nhãn Mới xanh ngọc.",
+    "Tích hợp Bộ An toàn tăng FPS (SafetyNet áp dụng 4 tầng có tự kiểm chứng A/B, hộp xác nhận 15s, CrashGuard, gói khôi phục ngoại tuyến, 274 tinh chỉnh chuẩn hóa PowerCfg GUID).",
+    "Thêm 2 trang chẩn đoán mới: Sức khỏe máy 9 bộ phận (NVMe SMART, Pin, RAM, Sự cố 30 ngày, Mạng 10 gói) và Thông số Linh kiện 11 nhóm kèm xuất báo cáo ẩn danh HTML/TXT."
   ]
 }

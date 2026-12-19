@@ -1,5 +1,6 @@
 #include "views/RepairView.h"
 
+#include "core/AppBrand.h"
 #include "ui/IconRenderer.h"
 
 #include <windows.h>
@@ -1915,9 +1916,11 @@ void RepairView::RenderRebootBanner(const UiResources& ui, const LayoutMetrics& 
         m.rebootCancelBtnRect.left - 12.0f,
         m.rebootBannerRect.bottom
     );
+    const std::wstring rebootMsg =
+        std::wstring(L"Đang chuẩn bị khởi động lại theo lệnh ") + kAppFullTitle + L"...";
     draw::DrawTextClipped(
         ui,
-        L"Đang chuẩn bị khởi động lại theo lệnh VOLT Engine v3.0...",
+        rebootMsg,
         fmtBtn125_ ? fmtBtn125_ : ui.fontBody,
         msgR,
         Theme::VSS45_REBOOT_BAR_TXT,

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 
-project(VOLT VERSION 3.1.1 LANGUAGES CXX)
+project(VOLT VERSION 3.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -16,6 +16,7 @@ set(VOLT_SOURCES
     src/core/PrivilegeHelper.cpp
     src/core/CommandRunner.cpp
     src/core/BackupManager.cpp
+    src/core/AppStateManager.cpp
     src/core/HardwareProfileDetector.cpp
     src/core/OemVendorDetector.cpp
     src/engine/WinRegistry.cpp
@@ -23,6 +24,7 @@ set(VOLT_SOURCES
     src/engine/HardwareProbe.cpp
     src/engine/MetricsSampler.cpp
     src/engine/BoostEngine.cpp
+    src/engine/OverdriveMonitors.cpp
     src/engine/AutoTurboWatcher.cpp
     src/engine/TweakEngine.cpp
     src/engine/tweaks/TweaksOverview.cpp
@@ -47,6 +49,10 @@ set(VOLT_SOURCES
     src/engine/HyperCoreEngine.cpp
     src/engine/HyperCoreOrchestrator.cpp
     src/engine/HyperCoreBenchmark.cpp
+    src/engine/CompatProfileEngine.cpp
+    src/engine/SafetyNetEngine.cpp
+    src/engine/HardwareInventoryEngine.cpp
+    src/engine/HealthCheckEngine.cpp
     src/engine/SpeedTestEngine.cpp
     src/engine/ToolRunner.cpp
     src/engine/ToolBootstrapEngine.cpp
@@ -66,6 +72,7 @@ set(VOLT_SOURCES
     src/ui/ToastManager.cpp
     src/ui/DeepCleanerModal.cpp
     src/ui/LegalModal.cpp
+    src/ui/ConfirmRevertModal.cpp
     src/ui/LiveMetricsChart.cpp
     src/ui/MainWindow.cpp
     src/views/HomeView.cpp
@@ -84,6 +91,8 @@ set(VOLT_SOURCES
     src/views/SpeedTestSubView.cpp
     src/views/ProToolsSubView.cpp
     src/views/GameConfigSubView.cpp
+    src/views/HealthCheckSubView.cpp
+    src/views/InventorySubView.cpp
     src/views/SplashView.cpp
     src/views/AuthView.cpp
     src/views/UpdateModal.cpp

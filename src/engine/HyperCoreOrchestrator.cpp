@@ -1446,22 +1446,22 @@ bool HyperCoreOrchestrator::LoadStateLocked() const {
 
 bool HyperCoreOrchestrator::WriteRegRecordEffectiveLocked(const RegLayerRecord& rec, std::string* outWrittenDesc) {
     const HKEY root = NameToHive(rec.hiveName);
-    const bool isString = (rec.origType == REG_SZ || rec.origType == REG_EXPAND_SZ) &&
-                          (!rec.origStr.empty() || !rec.hcStr.empty() || !rec.odStr.empty());
 
     if (rec.hasOverdrive) {
-        if (isString) {
+        if (!rec.odStr.empty()) {
+            const DWORD strType = (rec.origType == REG_EXPAND_SZ) ? REG_EXPAND_SZ : REG_SZ;
             if (outWrittenDesc) *outWrittenDesc = WideToUtf8(rec.odStr);
-            return WriteRegStringVerifiedRaw(root, rec.subKey, rec.valueName, rec.odStr);
+            return WriteRegStringVerifiedRaw(root, rec.subKey, rec.valueName, rec.odStr, strType);
         }
         if (outWrittenDesc) *outWrittenDesc = std::to_string(rec.odDword);
         return WriteRegDwordVerifiedRaw(root, rec.subKey, rec.valueName, rec.odDword);
     }
 
     if (rec.hasHyperCore) {
-        if (isString) {
+        if (!rec.hcStr.empty()) {
+            const DWORD strType = (rec.origType == REG_EXPAND_SZ) ? REG_EXPAND_SZ : REG_SZ;
             if (outWrittenDesc) *outWrittenDesc = WideToUtf8(rec.hcStr);
-            return WriteRegStringVerifiedRaw(root, rec.subKey, rec.valueName, rec.hcStr);
+            return WriteRegStringVerifiedRaw(root, rec.subKey, rec.valueName, rec.hcStr, strType);
         }
         if (outWrittenDesc) *outWrittenDesc = std::to_string(rec.hcDword);
         return WriteRegDwordVerifiedRaw(root, rec.subKey, rec.valueName, rec.hcDword);
@@ -2414,7 +2414,8 @@ HealthGateReport HyperCoreOrchestrator::RunHealthGateOnceSync() {
 // 1.4 DriftGuard (1-Shot Startup & Sleep Resume Check — NEVER Auto-Reapplies!)
 // ============================================================================
 
-bool HyperCoreOrchestrator::IsItemAppliedLiveUnlocked(const std::string& itemId) const {
+namespace {
+std::optional<bool> CheckKnownItemLiveUnlocked(const std::string& itemId) {
     if (itemId == "hc_cpu_win32_prio") {
         auto v = WinRegistry::ReadDword(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\PriorityControl", L"Win32PrioritySeparation");
         return v.has_value() && *v == 0x26U;
@@ -2438,11 +2439,11 @@ bool HyperCoreOrchestrator::IsItemAppliedLiveUnlocked(const std::string& itemId)
     }
     if (itemId == "hc_ram_svchost_split") {
         auto v = WinRegistry::ReadDword(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control", L"SvcHostSplitThresholdInKB");
-        return v.has_value() && *v >= ComputeCanonicalSvcHostSplitKb();
+        return v.has_value() && *v >= HyperCoreOrchestrator::ComputeCanonicalSvcHostSplitKb();
     }
     if (itemId == "hc_ram_io_lock") {
         auto v = WinRegistry::ReadDword(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management", L"IoPageLockLimit");
-        return v.has_value() && *v >= ComputeCanonicalIoPageLockBytes();
+        return v.has_value() && *v >= HyperCoreOrchestrator::ComputeCanonicalIoPageLockBytes();
     }
     if (itemId == "hc_ram_disable_paging_exec") {
         auto v = WinRegistry::ReadDword(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management", L"DisablePagingExecutive");
@@ -2480,7 +2481,199 @@ bool HyperCoreOrchestrator::IsItemAppliedLiveUnlocked(const std::string& itemId)
         auto v = WinRegistry::ReadDword(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power", L"HiberbootEnabled");
         return v.has_value() && *v == 0U;
     }
-    return false;
+    if (itemId == "hc_power_modern_standby_off") {
+        auto v = WinRegistry::ReadDword(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Power", L"CsEnabled");
+        return v.has_value() && *v == 0U;
+    }
+    // Delegated TweakEngine items, one-shot actions (standby purge), and volatile runtime leases (0.5ms timer)
+    // do not have a direct check here — return nullopt so RunDriftCheckSync never flags false-positive drift.
+    return std::nullopt;
+}
+
+HyperCoreZoneId ZoneForHyperCoreItemId(const std::string& id) noexcept {
+    if (id.rfind("hc_cpu_", 0) == 0) return HyperCoreZoneId::Cpu;
+    if (id.rfind("hc_gpu_", 0) == 0) return HyperCoreZoneId::Gpu;
+    if (id.rfind("hc_ram_", 0) == 0) return HyperCoreZoneId::Ram;
+    if (id.rfind("hc_storage_", 0) == 0) return HyperCoreZoneId::Storage;
+    if (id.rfind("hc_net_", 0) == 0) return HyperCoreZoneId::Network;
+    if (id.rfind("hc_win_", 0) == 0) return HyperCoreZoneId::WindowsCore;
+    if (id.rfind("hc_game_", 0) == 0) return HyperCoreZoneId::GameApps;
+    if (id.rfind("hc_sec_", 0) == 0) return HyperCoreZoneId::Security;
+    if (id.rfind("hc_power_", 0) == 0) return HyperCoreZoneId::ThermalPower;
+    return HyperCoreZoneId::WindowsCore;
+}
+
+const char* ItemForHyperCoreRegRecord(const std::wstring& subKey, const std::wstring& valName) noexcept {
+    if (EqualsIgnoreCaseW(valName, L"Win32PrioritySeparation")) return "hc_cpu_win32_prio";
+    if (EqualsIgnoreCaseW(valName, L"PowerThrottlingOff")) return "hc_cpu_power_throttle";
+    if (EqualsIgnoreCaseW(valName, L"GPU Priority") ||
+        EqualsIgnoreCaseW(valName, L"Priority") ||
+        EqualsIgnoreCaseW(valName, L"Scheduling Category") ||
+        EqualsIgnoreCaseW(valName, L"SFIO Priority") ||
+        EqualsIgnoreCaseW(valName, L"SystemResponsiveness")) {
+        return "hc_cpu_mmcss_games";
+    }
+    if (EqualsIgnoreCaseW(valName, L"OverlayTestMode")) return "hc_gpu_mpo_off";
+    if (EqualsIgnoreCaseW(valName, L"HwSchMode")) return "hc_gpu_hags_on";
+    if (EqualsIgnoreCaseW(valName, L"MSISupported")) return "hc_gpu_msi_mode";
+    if (EqualsIgnoreCaseW(valName, L"SvcHostSplitThresholdInKB")) return "hc_ram_svchost_split";
+    if (EqualsIgnoreCaseW(valName, L"IoPageLockLimit")) return "hc_ram_io_lock";
+    if (EqualsIgnoreCaseW(valName, L"DisablePagingExecutive")) return "hc_ram_disable_paging_exec";
+    if (EqualsIgnoreCaseW(valName, L"NtfsDisableLastAccessUpdate") ||
+        EqualsIgnoreCaseW(valName, L"NtfsDisable8dot3NameCreation") ||
+        EqualsIgnoreCaseW(valName, L"NtfsMemoryUsage")) {
+        return "hc_storage_ntfs_fast";
+    }
+    if (EqualsIgnoreCaseW(valName, L"NetworkThrottlingIndex")) return "hc_net_throttling_off";
+    if (EqualsIgnoreCaseW(valName, L"TCPNoDelay") ||
+        EqualsIgnoreCaseW(valName, L"TcpAckFrequency") ||
+        EqualsIgnoreCaseW(valName, L"TcpDelAckTicks")) {
+        return "hc_net_lan_nagle_off";
+    }
+    if (EqualsIgnoreCaseW(valName, L"GlobalUserDisabled")) return "hc_win_bg_apps_off";
+    if (EqualsIgnoreCaseW(valName, L"GameDVR_Enabled") ||
+        EqualsIgnoreCaseW(valName, L"AllowGameDVR")) {
+        return "hc_game_gamedvr_off";
+    }
+    if (EqualsIgnoreCaseW(valName, L"EnableVirtualizationBasedSecurity") ||
+        (EqualsIgnoreCaseW(valName, L"Enabled") && ContainsIgnoreCaseW(subKey, L"HypervisorEnforcedCodeIntegrity"))) {
+        return "hc_sec_vbs_hvci_off";
+    }
+    if (EqualsIgnoreCaseW(valName, L"FeatureSettingsOverride") ||
+        EqualsIgnoreCaseW(valName, L"FeatureSettingsOverrideMask")) {
+        return "hc_sec_spectre_off";
+    }
+    if (EqualsIgnoreCaseW(valName, L"HiberbootEnabled")) return "hc_power_fast_startup_off";
+    if (EqualsIgnoreCaseW(valName, L"CsEnabled")) return "hc_power_modern_standby_off";
+    return nullptr;
+}
+
+const char* ItemForHyperCoreServiceName(const std::wstring& svcName) noexcept {
+    if (EqualsIgnoreCaseW(svcName, L"DiagTrack") ||
+        EqualsIgnoreCaseW(svcName, L"dmwappushservice") ||
+        EqualsIgnoreCaseW(svcName, L"WerSvc") ||
+        EqualsIgnoreCaseW(svcName, L"MapsBroker") ||
+        EqualsIgnoreCaseW(svcName, L"RetailDemo") ||
+        EqualsIgnoreCaseW(svcName, L"Fax")) {
+        return "hc_win_telemetry_services";
+    }
+    if (EqualsIgnoreCaseW(svcName, L"InventorySvc")) return "hc_win_inventory_off";
+    if (EqualsIgnoreCaseW(svcName, L"whesvc")) return "hc_win_whesvc_off";
+    if (EqualsIgnoreCaseW(svcName, L"SSDPSRV")) return "hc_win_ssdp_off";
+    if (EqualsIgnoreCaseW(svcName, L"smphost")) return "hc_win_smphost_off";
+    if (EqualsIgnoreCaseW(svcName, L"nvagent")) return "hc_win_nvagent_off";
+    if (EqualsIgnoreCaseW(svcName, L"InstallService")) return "hc_win_install_manual";
+    if (EqualsIgnoreCaseW(svcName, L"SysMain")) return "hc_win_sysmain_off";
+    if (EqualsIgnoreCaseW(svcName, L"DPS") ||
+        EqualsIgnoreCaseW(svcName, L"WdiServiceHost") ||
+        EqualsIgnoreCaseW(svcName, L"WdiSystemHost") ||
+        EqualsIgnoreCaseW(svcName, L"PcaSvc") ||
+        EqualsIgnoreCaseW(svcName, L"XblAuthManager") ||
+        EqualsIgnoreCaseW(svcName, L"XblGameSave") ||
+        EqualsIgnoreCaseW(svcName, L"XboxNetApiSvc") ||
+        EqualsIgnoreCaseW(svcName, L"PhoneSvc") ||
+        EqualsIgnoreCaseW(svcName, L"RemoteRegistry")) {
+        return "hc_win_deep_services";
+    }
+    return nullptr;
+}
+
+std::wstring LookupHyperCoreItemViName(const std::string& id) {
+    struct NameEntry {
+        const char* id;
+        const wchar_t* viName;
+    };
+    static constexpr NameEntry kCatalogViNames[] = {
+        {"hc_cpu_mmcss_games", L"Ưu tiên lập lịch CPU và đồ họa cho trò chơi"},
+        {"hc_cpu_unpark_cores", L"Giữ các nhân xử lý sẵn sàng khi cắm điện"},
+        {"hc_cpu_epp_fast", L"Ưu tiên tốc độ phản hồi xung nhịp khi cắm sạc"},
+        {"hc_cpu_boost_policy", L"Cho phép tăng xung nhịp linh hoạt theo tải thực tế"},
+        {"hc_cpu_win32_prio", L"Tối ưu lát cắt CPU cho cửa sổ đang hoạt động"},
+        {"hc_cpu_power_throttle", L"Tắt cơ chế bóp xung nền cho tiến trình chính"},
+        {"hc_cpu_latency_hints", L"Tăng tốc phản hồi đánh thức nhân xử lý khi có tải đột ngột"},
+        {"hc_cpu_timer_05ms", L"Bật độ phân giải nhịp hệ thống 0,5 ms dùng chung"},
+        {"hc_cpu_bcd_timer", L"Đồng bộ nhịp xung nhân hệ thống ổn định"},
+        {"hc_cpu_pcore_pin", L"Ghim trò chơi vào nhóm nhân hiệu năng cao"},
+        {"hc_gpu_dx_global", L"Tối ưu đường dẫn hiển thị DirectX toàn hệ thống"},
+        {"hc_gpu_hags_on", L"Bật lập lịch phần cứng trực tiếp trên card đồ họa"},
+        {"hc_gpu_intel_perf", L"Tối ưu chế độ hiệu năng cho đồ họa tích hợp Intel"},
+        {"hc_gpu_mpo_off", L"Tắt lớp ghép đa mặt phẳng gây giật khung hình"},
+        {"hc_gpu_msi_mode", L"Chuyển ngắt phần cứng đồ họa sang truyền trực tiếp"},
+        {"hc_gpu_nv_drs", L"Áp hồ sơ độ trễ thấp cho card đồ họa NVIDIA"},
+        {"hc_gpu_amd_delag", L"Tối ưu độ trễ và độ ổn định cho card đồ họa AMD"},
+        {"hc_ram_standby_purge", L"Giải phóng bộ nhớ đệm chờ dư thừa ngay lập tức"},
+        {"hc_ram_fth_off", L"Tắt lớp tương thích bộ nhớ cũ gây chậm ứng dụng"},
+        {"hc_ram_svchost_split", L"Gom nhóm tiến trình hệ thống theo dung lượng RAM thật"},
+        {"hc_ram_io_lock", L"Mở rộng bộ đệm khóa đọc ghi theo dung lượng RAM"},
+        {"hc_ram_mem_comp_off", L"Tắt nén bộ nhớ nền để giải phóng sức mạnh CPU"},
+        {"hc_ram_disable_paging_exec", L"Giữ phần nhân hệ thống nằm trọn trên RAM vật lý"},
+        {"hc_storage_ntfs_fast", L"Giảm ghi nhật ký truy cập phụ trên ổ đĩa hệ thống"},
+        {"hc_storage_ssd_trim", L"Đảm bảo tính năng tự làm sạch vùng nhớ trống SSD"},
+        {"hc_storage_storport_idle", L"Tắt chế độ ngủ ngắt quãng của bộ điều khiển ổ đĩa"},
+        {"hc_storage_ssd_power", L"Giữ ổ đĩa SSD luôn tỉnh táo khi cắm điện"},
+        {"hc_storage_write_cache_flush", L"Bỏ qua xả cưỡng bức bộ đệm ghi trên ổ hệ thống"},
+        {"hc_net_throttling_off", L"Gỡ giới hạn băng thông đa phương tiện nền"},
+        {"hc_net_dns_cache", L"Tối ưu bộ nhớ đệm phân giải tên miền mạng"},
+        {"hc_net_lan_nagle_off", L"Gửi gói tin trò chơi ngay lập tức trên mạng dây"},
+        {"hc_net_lan_eee_flow", L"Tắt tiết kiệm điện và gom ngắt trên card mạng dây"},
+        {"hc_net_lan_lso_green", L"Tắt gộp gói lớn và chế độ tiết kiệm xanh trên mạng dây"},
+        {"hc_net_virtual_adapters", L"Tắt các card mạng ảo dư thừa không sử dụng"},
+        {"hc_net_wifi_adv", L"Tinh chỉnh nâng cao độ ổn định card không dây"},
+        {"hc_win_telemetry_services", L"Tắt nhóm dịch vụ thu thập chẩn đoán và báo lỗi nền"},
+        {"hc_win_widgets_off", L"Tắt bảng tin và tiện ích chạy ngầm trên thanh tác vụ"},
+        {"hc_win_bg_apps_off", L"Chặn ứng dụng hệ thống tự chạy ngầm vô ích"},
+        {"hc_win_peruser_lock", L"Tắt các bản sao dịch vụ thừa theo tài khoản người dùng"},
+        {"hc_win_etw_autologger", L"Tắt phiên ghi nhật ký đo đạc tự động của hệ thống"},
+        {"hc_win_telemetry_tasks", L"Tắt các tác vụ định kỳ gửi báo cáo trải nghiệm nền"},
+        {"hc_win_inventory_off", L"Tắt dịch vụ kiểm kê phần mềm chạy ngầm"},
+        {"hc_win_whesvc_off", L"Tắt dịch vụ kiểm tra sức khỏe nâng cấp nền"},
+        {"hc_win_ssdp_off", L"Tắt dịch vụ tự dò tìm thiết bị mạng nội bộ"},
+        {"hc_win_smphost_off", L"Tắt dịch vụ quản lý cụm ổ đĩa khi không sử dụng"},
+        {"hc_win_nvagent_off", L"Tắt dịch vụ ảo hóa mạng khi không chạy máy ảo"},
+        {"hc_win_install_manual", L"Chuyển dịch vụ cài ứng dụng cửa hàng sang chạy khi cần"},
+        {"hc_win_oem_bloat", L"Cắt dịch vụ đo đạc và hỗ trợ chạy ngầm của hãng máy"},
+        {"hc_win_intel_gfx_app", L"Tắt ứng dụng phụ chạy ngầm của trung tâm đồ họa Intel"},
+        {"hc_win_crossdevice_off", L"Tắt tiến trình tiếp nối phiên làm việc giữa điện thoại và máy tính"},
+        {"hc_win_sysmain_off", L"Tắt dịch vụ nạp sẵn ứng dụng nền trên ổ thể rắn"},
+        {"hc_win_deep_services", L"Cắt sâu dịch vụ nền phụ và tác vụ định kỳ dư thừa"},
+        {"hc_win_aux_drivers", L"Chuyển nhóm trình điều khiển phụ ít dùng sang khởi động khi cần"},
+        {"hc_game_gamedvr_off", L"Tắt ghi hình nền tự động khi chơi trò chơi"},
+        {"hc_game_overlays_off", L"Tắt các lớp phủ hiển thị phụ khi chơi game"},
+        {"hc_game_steam_overlay_off", L"Tắt lớp phủ giao diện Steam trong lúc chơi game"},
+        {"hc_game_hw_accel_off", L"Tắt tăng tốc đồ họa của trình duyệt và ứng dụng trò chuyện nền"},
+        {"hc_game_bg_updaters_off", L"Tắt dịch vụ tự kiểm tra cập nhật nền của trình duyệt và ứng dụng"},
+        {"hc_game_ifeo_prio", L"Ưu tiên tài nguyên CPU và đọc đĩa cho trò chơi phổ biến"},
+        {"hc_sec_vbs_hvci_off", L"Tắt cách ly lõi bảo mật dựa trên ảo hóa"},
+        {"hc_sec_spectre_off", L"Tắt bản vá giảm tốc lỗ hổng bộ xử lý đời cũ"},
+        {"hc_sec_cfg_sehop_off", L"Tắt kiểm tra luồng điều khiển và xử lý ngoại lệ nâng cao"},
+        {"hc_sec_defender_rt_off", L"Giảm quét bảo vệ thời gian thực khi chơi game"},
+        {"hc_sec_hyperv_off", L"Tắt tầng ảo hóa Hyper-V khi khởi động hệ thống"},
+        {"hc_power_fast_startup_off", L"Tắt khởi động nhanh để nhân hệ thống làm mới sạch sau mỗi lần tắt máy"},
+        {"hc_power_cooling_active", L"Ưu tiên làm mát chủ động bằng quạt trước khi hạ xung CPU"},
+        {"hc_power_high_perf", L"Kích hoạt gói nguồn hiệu năng cao có bảo vệ pin khi rút sạc"},
+        {"hc_power_pcie_aspm", L"Tắt ngủ tiết kiệm điện đường truyền kết nối đồ họa khi cắm sạc"},
+        {"hc_power_usb_suspend", L"Tắt tự tạm ngưng nguồn cổng USB trên máy bàn"},
+        {"hc_power_hibernate_off", L"Tắt chế độ ngủ đông để giải phóng dung lượng ổ hệ thống"},
+        {"hc_power_modern_standby_off", L"Tắt chế độ ngủ hiện đại để chuyển sang chuẩn ngủ cổ điển"},
+    };
+    for (const auto& entry : kCatalogViNames) {
+        if (id == entry.id) {
+            return entry.viName;
+        }
+    }
+    if (id.rfind("svc:", 0) == 0) {
+        return L"Dịch vụ nền hệ thống Windows";
+    }
+    if (id.rfind("reg:", 0) == 0) {
+        return L"Cấu hình hệ thống Windows";
+    }
+    return L"Cấu hình tối ưu HyperCore";
+}
+} // namespace
+
+bool HyperCoreOrchestrator::IsItemAppliedLiveUnlocked(const std::string& itemId) const {
+    const auto checked = CheckKnownItemLiveUnlocked(itemId);
+    return checked.has_value() && *checked;
 }
 
 DriftReport HyperCoreOrchestrator::RunDriftCheckSync() {
@@ -2509,57 +2702,82 @@ DriftReport HyperCoreOrchestrator::RunDriftCheckSync() {
 
     rep.windowsBuildChanged = !rep.recordedBuild.empty() && (rep.recordedBuild != rep.currentBuild);
 
-    // 1. Check applied high-level item IDs
-    auto zoneForItem = [](const std::string& id) noexcept -> HyperCoreZoneId {
-        if (id.rfind("hc_cpu_", 0) == 0) return HyperCoreZoneId::Cpu;
-        if (id.rfind("hc_gpu_", 0) == 0) return HyperCoreZoneId::Gpu;
-        if (id.rfind("hc_ram_", 0) == 0) return HyperCoreZoneId::Ram;
-        if (id.rfind("hc_storage_", 0) == 0) return HyperCoreZoneId::Storage;
-        if (id.rfind("hc_net_", 0) == 0) return HyperCoreZoneId::Network;
-        if (id.rfind("hc_win_", 0) == 0) return HyperCoreZoneId::WindowsCore;
-        if (id.rfind("hc_game_", 0) == 0) return HyperCoreZoneId::GameApps;
-        if (id.rfind("hc_sec_", 0) == 0) return HyperCoreZoneId::Security;
-        return HyperCoreZoneId::ThermalPower;
+    std::unordered_set<std::string> appliedSet(appliedIds.begin(), appliedIds.end());
+    std::unordered_set<std::string> driftedSeen;
+
+    auto pushDrifted = [&](const std::string& id, std::wstring viName, HyperCoreZoneId zone) {
+        if (!driftedSeen.insert(id).second) {
+            return;
+        }
+        rep.driftedItemIds.push_back(id);
+        rep.driftedItems.push_back(DriftReport::DriftedItemDisplay{id, std::move(viName), zone});
+        const size_t zi = static_cast<size_t>(zone);
+        if (zi < kHyperCoreZoneCount) {
+            rep.driftedZones[zi] = true;
+        }
     };
 
+    // 1. Check applied high-level item IDs using 3-state live probe (zero false positives)
     for (const std::string& id : appliedIds) {
-        if (!IsItemAppliedLiveUnlocked(id)) {
-            rep.driftedItemIds.push_back(id);
-            rep.driftedZones[static_cast<size_t>(zoneForItem(id))] = true;
+        const auto liveCheck = CheckKnownItemLiveUnlocked(id);
+        if (liveCheck.has_value() && !*liveCheck) {
+            pushDrifted(id, LookupHyperCoreItemViName(id), ZoneForHyperCoreItemId(id));
         }
     }
 
-    // 2. Check HyperCore-owned services directly (catches Windows Update / manual SCM resets!)
+    // 2. Check HyperCore-owned services directly (skip protected services & reverted items)
     for (const auto& [k, s] : svcSnap) {
-        if (!s.hasHyperCore) continue;
+        if (!s.hasHyperCore || IsProtectedServiceOrDriver(s.name)) continue;
+        const char* ownerItem = ItemForHyperCoreServiceName(s.name);
+        if (ownerItem != nullptr && appliedSet.find(ownerItem) == appliedSet.end()) {
+            continue;
+        }
         const ServiceState live = WinService::QueryState(s.name);
         if (live.exists && live.startType != s.hcStartType) {
-            rep.driftedItemIds.push_back("svc:" + k);
-            rep.driftedZones[static_cast<size_t>(HyperCoreZoneId::WindowsCore)] = true;
-        }
-    }
-
-    // 3. Check HyperCore-owned Registry values (when Overdrive is NOT overriding them)
-    for (const auto& [k, r] : regSnap) {
-        if (!r.hasHyperCore || r.hasOverdrive) continue;
-        bool existed = false;
-        DWORD type = 0, dw = 0;
-        std::wstring str;
-        if (ReadRegLiveRaw(NameToHive(r.hiveName), r.subKey, r.valueName, existed, type, dw, str)) {
-            const bool isStr = (r.origType == REG_SZ || r.origType == REG_EXPAND_SZ) && !r.hcStr.empty();
-            const bool match = existed && (isStr ? EqualsIgnoreCaseW(str, r.hcStr) : (dw == r.hcDword));
-            if (!match) {
-                rep.driftedItemIds.push_back("reg:" + k);
-                rep.driftedZones[static_cast<size_t>(HyperCoreZoneId::WindowsCore)] = true;
+            if (ownerItem != nullptr) {
+                const std::string itemId(ownerItem);
+                pushDrifted(itemId, LookupHyperCoreItemViName(itemId), ZoneForHyperCoreItemId(itemId));
+            } else {
+                pushDrifted("svc:" + k, L"Dịch vụ nền hệ thống Windows", HyperCoreZoneId::WindowsCore);
             }
         }
     }
 
-    if (rep.windowsBuildChanged || !rep.driftedItemIds.empty()) {
+    // 3. Check HyperCore-owned Registry values (when Overdrive is NOT overriding them)
+    // Uses !r.hcStr.empty() directly so newly created REG_SZ values (origExisted=false, origType=0)
+    // compare as strings instead of false-drifting as DWORD 0!
+    for (const auto& [k, r] : regSnap) {
+        if (!r.hasHyperCore || r.hasOverdrive) continue;
+        const char* ownerItem = ItemForHyperCoreRegRecord(r.subKey, r.valueName);
+        if (ownerItem != nullptr && appliedSet.find(ownerItem) == appliedSet.end()) {
+            continue;
+        }
+        bool existed = false;
+        DWORD type = 0, dw = 0;
+        std::wstring str;
+        if (ReadRegLiveRaw(NameToHive(r.hiveName), r.subKey, r.valueName, existed, type, dw, str)) {
+            const bool isStr = !r.hcStr.empty();
+            const bool match = existed &&
+                               (isStr ? ((type == REG_SZ || type == REG_EXPAND_SZ) && EqualsIgnoreCaseW(str, r.hcStr))
+                                      : (type == REG_DWORD && dw == r.hcDword));
+            if (!match) {
+                if (ownerItem != nullptr) {
+                    const std::string itemId(ownerItem);
+                    pushDrifted(itemId, LookupHyperCoreItemViName(itemId), ZoneForHyperCoreItemId(itemId));
+                } else {
+                    pushDrifted("reg:" + k, L"Cấu hình hệ thống Windows", HyperCoreZoneId::WindowsCore);
+                }
+            }
+        }
+    }
+
+    if (!rep.driftedItemIds.empty()) {
         rep.summary = L"Phát hiện " + std::to_wstring(rep.driftedItemIds.size()) +
                       L" mục bị trôi cấu hình" +
                       (rep.windowsBuildChanged ? L" (sau khi Windows cập nhật)" : L"") +
                       L" — bấm Áp dụng lại nếu muốn khôi phục gói tối ưu.";
+    } else if (rep.windowsBuildChanged) {
+        rep.summary = L"Windows vừa cập nhật bản dựng mới — tất cả cấu hình HyperCore vẫn đang giữ nguyên trạng thái đã áp.";
     } else {
         rep.summary = L"Tất cả cấu hình HyperCore đang giữ nguyên trạng thái đã áp.";
     }
@@ -3771,19 +3989,24 @@ HyperCoreDraftSummary HyperCoreOrchestrator::SummarizeDraft(const std::vector<Hy
     sum.estimatedProcLow = pf.estimatedLow;
     sum.estimatedProcHigh = pf.estimatedHigh;
 
-    const wchar_t* riskTxt = (sum.highestRisk == HyperCoreRisk::Risky)
-                                 ? L"Rủi ro"
-                                 : ((sum.highestRisk == HyperCoreRisk::Warn) ? L"Cảnh báo" : L"An toàn");
+    if (sum.changeCount == 0) {
+        sum.summaryLine = L"Chưa có thay đổi nào để áp dụng";
+        return sum;
+    }
+
     std::wstring procPart;
     if (sum.estimatedProcLow == sum.estimatedProcHigh) {
-        procPart = L"Giảm khoảng " + std::to_wstring(sum.certainProcDelta) + L" tiến trình";
+        procPart = L"dự kiến giảm ~" + std::to_wstring(sum.certainProcDelta) + L" tiến trình";
     } else {
-        procPart = L"Ước lượng giảm " + std::to_wstring(sum.estimatedProcLow) + L"–" +
+        procPart = L"dự kiến giảm ~" + std::to_wstring(sum.estimatedProcLow) + L"–" +
                    std::to_wstring(sum.estimatedProcHigh) + L" tiến trình";
     }
-    sum.summaryLine = L"Sẽ đổi " + std::to_wstring(sum.changeCount) + L" mục • " + procPart +
-                      L" • Cần khởi động lại: " + (sum.needsReboot ? L"Có" : L"Không") +
-                      L" • Rủi ro cao nhất: " + riskTxt;
+    sum.summaryLine = L"Sẽ bật " + std::to_wstring(sum.applyCount) +
+                      L" • tắt " + std::to_wstring(sum.revertCount) +
+                      L" • " + procPart;
+    if (sum.needsReboot) {
+        sum.summaryLine += L" • cần khởi động lại";
+    }
     return sum;
 }
 
@@ -4080,14 +4303,76 @@ HyperCoreApplyResult HyperCoreOrchestrator::ApplyDriftedItemsSync(
     const std::function<void(const HyperCoreApplyProgress&)>& onProgress,
     const std::atomic<bool>* cancelFlag) {
     std::vector<HyperCorePlanItem> driftedOnly;
+    std::unordered_set<std::string> catalogDriftedIds;
     driftedOnly.reserve(catalog.size());
     for (HyperCorePlanItem it : catalog) {
         if (it.liveState == HyperCoreItemLiveState::Drifted && it.applicable && !it.locked) {
             it.draftSelected = true;
+            catalogDriftedIds.insert(it.id);
             driftedOnly.push_back(std::move(it));
         }
     }
-    return ApplyDraftPlanSync(tweakEngine, driftedOnly, onProgress, cancelFlag);
+    HyperCoreApplyResult res = ApplyDraftPlanSync(tweakEngine, driftedOnly, onProgress, cancelFlag);
+
+    // Also restore any remaining drifted raw reg:/svc: layer records directly so clicking "Áp dụng lại" clears 100% of banner items
+    int rawDriftedTotal = 0;
+    int rawReapplied = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        EnsureLoadedLocked();
+        std::unordered_set<std::string> appliedSet(state_.appliedItemIds.begin(), state_.appliedItemIds.end());
+
+        for (const auto& kv : backup_.regLayers) {
+            const RegLayerRecord& r = kv.second;
+            if (!r.hasHyperCore || r.hasOverdrive) continue;
+            const char* ownerItem = ItemForHyperCoreRegRecord(r.subKey, r.valueName);
+            if (ownerItem != nullptr) {
+                if (appliedSet.find(ownerItem) == appliedSet.end()) continue;
+                if (catalogDriftedIds.find(ownerItem) != catalogDriftedIds.end()) continue;
+            }
+            bool existed = false;
+            DWORD type = 0, dw = 0;
+            std::wstring str;
+            if (ReadRegLiveRaw(NameToHive(r.hiveName), r.subKey, r.valueName, existed, type, dw, str)) {
+                const bool isStr = !r.hcStr.empty();
+                const bool match = existed &&
+                                   (isStr ? ((type == REG_SZ || type == REG_EXPAND_SZ) && EqualsIgnoreCaseW(str, r.hcStr))
+                                          : (type == REG_DWORD && dw == r.hcDword));
+                if (!match) {
+                    ++rawDriftedTotal;
+                    if (WriteRegRecordEffectiveLocked(r)) {
+                        ++rawReapplied;
+                    }
+                }
+            }
+        }
+        for (const auto& kv : backup_.serviceLayers) {
+            const ServiceLayerRecord& s = kv.second;
+            if (!s.hasHyperCore || IsProtectedServiceOrDriver(s.name)) continue;
+            const char* ownerItem = ItemForHyperCoreServiceName(s.name);
+            if (ownerItem != nullptr) {
+                if (appliedSet.find(ownerItem) == appliedSet.end()) continue;
+                if (catalogDriftedIds.find(ownerItem) != catalogDriftedIds.end()) continue;
+            }
+            const ServiceState live = WinService::QueryState(s.name);
+            if (live.exists && live.startType != s.hcStartType) {
+                ++rawDriftedTotal;
+                if (WinService::SetStartType("hc_drift_reapply", s.name, s.hcStartType).ok) {
+                    ++rawReapplied;
+                }
+            }
+        }
+    }
+
+    res.driftedTotal = static_cast<int>(driftedOnly.size()) + rawDriftedTotal;
+    res.driftedRestored = res.succeeded + rawReapplied;
+    if (rawReapplied > 0) {
+        res.succeeded += rawReapplied;
+    }
+    res.ok = !res.cancelled && (res.driftedTotal == 0 || res.driftedRestored > 0);
+    res.summary = L"Đã khôi phục " + std::to_wstring(res.driftedRestored) +
+                  L"/" + std::to_wstring(res.driftedTotal) + L" mục";
+    return res;
 }
 
 Stage2CatalogAudit HyperCoreOrchestrator::BuildStage2VerificationSummarySync(TweakEngine& tweakEngine) {
@@ -4377,7 +4662,7 @@ std::vector<EnginePowerGuidAuditEntry> HyperCoreOrchestrator::AuditEnginePowerCf
     return out;
 }
 
-LegacyRiskyNotice HyperCoreOrchestrator::DetectLegacyRiskyEnabledItemsSync(TweakEngine& tweakEngine) const {
+LegacyRiskyNotice HyperCoreOrchestrator::DetectLegacyRiskyEnabledItemsSync(TweakEngine& tweakEngine) {
     LegacyRiskyNotice notice{};
     const HardwareSnapshot hw = HardwareProbe::DetectFast();
     const CompatReport compat = RunCompatScanSync();

@@ -2,6 +2,7 @@
 
 #include <windows.h>
 
+#include <array>
 #include <cstdint>
 #include <map>
 #include <mutex>
@@ -51,6 +52,24 @@ struct TurboPrefsRecord {
     bool ultraLightMode        = false; // 10: Chế độ Siêu nhẹ (Ctrl + Shift + T)
     bool deepBloatProcessCut   = true;  // 11: Dọn tiến trình rác nền an toàn
     bool dynamicGamePriority   = true;  // 12: Phân cấp ưu tiên động Game & Giả lập
+    bool cpuCoreIsolation      = false; // 13: Phân vùng nhân CPU riêng cho Game (>=6 luồng)
+    bool freezeBgApps          = false; // 14: Đóng băng ứng dụng nền (tự chọn, mặc định TẮT)
+    bool quietNotifications    = true;  // 15: Chế độ Không làm phiền (Tắt thông báo)
+    bool eventLowMemPurge      = true;  // 16: Tự xả RAM theo sự kiện thiếu bộ nhớ
+    bool thermalGuard          = true;  // 17: Tự bảo vệ nhiệt độ & xung nhịp
+    bool gameQosDscp           = true;  // 18: Ưu tiên gói tin Game QoS DSCP 46
+    bool etwFpsMonitor         = true;  // 19: Đo FPS & Frametime ETW trực tiếp
+    bool batteryUnplugGuard    = true;  // 20: Tự hạ mức điện năng khi rút sạc pin
+    int profile                = 0;     // 0=Game, 1=Emulator, 2=Livestream, 3=WorkStudy, 4=Custom
+    std::array<int, 20> intensities = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+    std::vector<std::wstring> freezeTargetExes;
+};
+
+struct TurboFrozenPidEntry {
+    uint32_t pid = 0;
+    uint32_t createTimeLo = 0;
+    uint32_t createTimeHi = 0;
+    std::string exeName;
 };
 
 struct TurboSessionRecord {
@@ -71,6 +90,9 @@ struct TurboSessionRecord {
     bool hasOrigToastEnabled = false;
     bool origToastEnabledExisted = false;
     uint32_t origToastEnabledVal = 1;
+    bool hasOrigNocToasts = false;
+    bool origNocToastsExisted = false;
+    uint32_t origNocToastsVal = 1;
     bool hasOrigWin32PrioritySep = false;
     bool origWin32PrioritySepExisted = false;
     uint32_t origWin32PrioritySepVal = 2;
@@ -85,7 +107,10 @@ struct TurboSessionRecord {
     bool hasOrigWifiPower = false;
     uint32_t origWifiPowerAc = 0;
     uint32_t origWifiPowerDc = 0;
+    bool batteryGuardActive = false;
     std::vector<std::string> pausedServices;
+    std::vector<TurboFrozenPidEntry> frozenPids;
+    std::vector<std::string> createdQosKeyNames;
 };
 
 struct AppSettingsRecord {
@@ -124,6 +149,8 @@ public:
     std::wstring GetWave51AuditLogPath() const;
     std::wstring GetWave52AuditLogPath() const;
     std::wstring GetWave53AuditLogPath() const;
+    std::wstring GetWaveOverdriveUiAuditLogPath() const;
+    std::wstring GetWaveHyperCoreUiAuditLogPath() const;
     std::wstring GetHyperCoreAuditLogPath() const;
     std::wstring GetRecoveryRootDir() const;
     std::wstring GetLastRestoreVerifyLogPath() const;

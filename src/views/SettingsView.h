@@ -81,7 +81,10 @@ public:
                           bool unconfigured);
     void SetOnCheckUpdatesNow(std::function<void()> cb);
     void SetOnToggleAutoUpdate(std::function<void(bool enabled)> cb);
-    void SetOnOpenUpdateConfig(std::function<void()> cb);
+
+    // Wave 53: Expert Mode toggle (default OFF; hides expert-only Boot/Disk items when OFF)
+    void SetExpertMode(bool enabled) noexcept;
+    void SetOnExpertModeChanged(std::function<void(bool)> cb);
 
     void Render(const UiResources& ui, const D2D1_RECT_F& bounds) override;
     bool OnMouseMove(float x, float y, const D2D1_RECT_F& bounds) override;
@@ -101,7 +104,7 @@ public:
 
 private:
     static constexpr int kLeftSubTabCount = 4;
-    static constexpr int kSettingCount = 7;
+    static constexpr int kSettingCount = 8;
     static constexpr int kTelemetryCount = 6; // OS+Build, CPU, GPU, RAM, C:, VSS
     static constexpr size_t kMaxRestoreNameLen = 48u;
 
@@ -132,7 +135,6 @@ private:
         BtnClearLogsAndCache,
         UpdateAutoToggle,
         BtnCheckUpdatesNow,
-        BtnOpenUpdateConfig,
         SearchBox,
         SearchClear,
         BtnDeleteSelected,
@@ -170,7 +172,7 @@ private:
         std::array<D2D1_RECT_F, kLeftSubTabCount> subTabRects{};
         float leftHeaderDividerY = 0.0f;
 
-        // Sub-tab 0: Ứng dụng (7 crisp BẬT/TẮT tech cards + bottom Obsidian keycap strip)
+        // Sub-tab 0: Ứng dụng (8 crisp BẬT/TẮT tech cards + bottom Obsidian keycap strip)
         std::array<D2D1_RECT_F, kSettingCount> settingCards{};
         std::array<D2D1_RECT_F, kSettingCount> settingBadges{};
         D2D1_RECT_F shortcutStripRect{};
@@ -207,7 +209,6 @@ private:
         D2D1_RECT_F updateAutoToggleCard{};
         D2D1_RECT_F updateAutoToggleBadge{};
         D2D1_RECT_F btnCheckUpdatesNow{};
-        D2D1_RECT_F btnOpenUpdateConfig{};
         D2D1_RECT_F updateInfoCard{};
 
         // Right Column (Tạo khôi phục — Windows VSS)
@@ -287,6 +288,7 @@ private:
     int leftSubTab_ = 0;
 
     AppSettingsRecord settings_{};
+    bool expertMode_ = false;
     AuthSession authSession_{};
 
     HardwareSnapshot hw_{};
@@ -360,7 +362,7 @@ private:
     std::function<void(const std::wstring& message)> onShowInfoToast_;
     std::function<void()> onCheckUpdatesNow_;
     std::function<void(bool enabled)> onToggleAutoUpdate_;
-    std::function<void()> onOpenUpdateConfig_;
+    std::function<void(bool)> onExpertModeChanged_;
 
     // Cached device-dependent & device-independent Direct2D/DirectWrite resources
     mutable ID2D1RenderTarget* cachedRt_ = nullptr;

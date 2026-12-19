@@ -154,6 +154,35 @@ TweakAction MakeSteamOverlayOff() {
     return a;
 }
 
+TweakAction MakeServiceDelayedAutoStart(const wchar_t* svcName) {
+    TweakAction a{};
+    a.kind = ActionKind::ServiceDelayedAutoStart;
+    a.serviceName = svcName;
+    a.dwordApply = 1u;
+    a.dwordDefaultRevert = 0u;
+    a.hasDefaultRevert = true;
+    a.stopService = false;
+    return a;
+}
+
+TweakAction MakeAutoGameGpuPref() {
+    TweakAction a{};
+    a.kind = ActionKind::AutoGameGpuPref;
+    return a;
+}
+
+TweakAction MakeIntelBloatServicesSafe() {
+    TweakAction a{};
+    a.kind = ActionKind::IntelBloatServicesSafe;
+    return a;
+}
+
+TweakAction MakeBrowserMemorySaver() {
+    TweakAction a{};
+    a.kind = ActionKind::BrowserMemorySaver;
+    return a;
+}
+
 TweakAction MakeConditionalService(const wchar_t* svcName,
                                    DWORD startMode,
                                    DWORD defaultRevertMode,
@@ -201,7 +230,7 @@ void AddTweak(std::vector<TweakDef>& list,
 
 std::vector<TweakDef> BuildOverviewTweaks() {
     std::vector<TweakDef> list;
-    list.reserve(85);
+    list.reserve(93);
 
     constexpr const wchar_t* kCdmKey =
         L"Software\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager";
@@ -373,12 +402,12 @@ std::vector<TweakDef> BuildOverviewTweaks() {
             MakeAudioEnhancementsOff(),
         });
 
-    // 12d. ov_audio_ducking_off (Wave 51 Stage 4 — Disable Windows Communications auto-ducking; NEVER touches Audiosrv/Tasks\Audio!)
+    // 12d. ov_audio_ducking_off (Wave 51 Stage 4 / Wave 53 A5.2 SafeSet — Disable Windows Communications auto-ducking; NEVER touches Audiosrv/Tasks\Audio!)
     AddTweak(list,
         "ov_audio_ducking_off",
         L"Tắt tự động hạ nhỏ âm lượng khi có cuộc gọi",
         L"Giữ nguyên âm lượng trò chơi và âm thanh hệ thống khi mở ứng dụng thoại hay họp trực tuyến.",
-        TweakSubGroup::Core, TweakRisk::Safe, false, true, IconType::Sliders,
+        TweakSubGroup::Core, TweakRisk::Safe, false, false, IconType::Sliders,
         {
             MakeRegDword(HKEY_CURRENT_USER, L"Software\\Microsoft\\Multimedia\\Audio", L"UserDuckingPreference", 3, 2, true),
         });
@@ -795,14 +824,14 @@ std::vector<TweakDef> BuildOverviewTweaks() {
             MakeRegDword(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\PriorityControl", L"Win32PrioritySeparation", 0x26u, 2u, true),
         });
 
-    // 42. ov_lat_sys_resp (ONLY SystemResponsiveness — NEVER touch Tasks\Audio)
+    // 42. ov_lat_sys_resp (Wave 53 A1.2/A5.2: SystemResponsiveness = 10, NEVER 0 and NEVER touch Tasks\Audio!)
     AddTweak(list,
         "ov_lat_sys_resp",
         L"Tối ưu phản hồi tác vụ đa phương tiện",
         L"Giảm phần tài nguyên giữ dự phòng cho tác vụ nền, giữ an toàn tuyệt đối cho âm thanh.",
         TweakSubGroup::Latency, TweakRisk::Safe, false, false, IconType::Layers,
         {
-            MakeRegDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile", L"SystemResponsiveness", 0, 20, true),
+            MakeRegDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile", L"SystemResponsiveness", 10, 20, true),
         });
 
     // 43. ov_lat_kill_timeout
@@ -927,7 +956,7 @@ std::vector<TweakDef> BuildOverviewTweaks() {
             MakeService(L"VMUSBArbService", SERVICE_DEMAND_START, SERVICE_AUTO_START, true),
         });
 
-    // 49. ov_svc_intel
+    // 49. ov_svc_intel (Wave 53 A5/A6: igfxCUIService* protected — never touch Intel display CUI!)
     AddTweak(list,
         "ov_svc_intel",
         L"Chuyển dịch vụ phụ trợ Intel sang thủ công",
@@ -936,7 +965,6 @@ std::vector<TweakDef> BuildOverviewTweaks() {
         {
             MakeService(L"jhi_service", SERVICE_DEMAND_START, SERVICE_AUTO_START, true),
             MakeService(L"LMS", SERVICE_DEMAND_START, SERVICE_AUTO_START, true),
-            MakeService(L"igfxCUIService2.0.0.0", SERVICE_DEMAND_START, SERVICE_AUTO_START, true),
         });
 
     // 50. ov_svc_maps_loc
@@ -993,24 +1021,24 @@ std::vector<TweakDef> BuildOverviewTweaks() {
             MakeService(L"DPS", SERVICE_DISABLED, SERVICE_AUTO_START, true),
         });
 
-    // 55. ov_svc_spooler
+    // 55. ov_svc_spooler (Wave 53 A6: Spooler is Office-protected — safe DelayedAutoStart only, NEVER disable/stop!)
     AddTweak(list,
         "ov_svc_spooler",
         L"Tắt dịch vụ máy in chạy nền",
         L"Giải phóng bộ nhớ nếu bạn không dùng máy in hoặc tính năng in tệp PDF trên máy này.",
         TweakSubGroup::Services, TweakRisk::Advanced, false, true, IconType::Layout,
         {
-            MakeService(L"Spooler", SERVICE_DISABLED, SERVICE_AUTO_START, true),
+            MakeServiceDelayedAutoStart(L"Spooler"),
         });
 
-    // 56. ov_svc_smartcard (replaces bthserv — bthserv is hard-protected by SafetyWhitelist Phase 36)
+    // 56. ov_svc_smartcard (Wave 53 A6: SCardSvr is Enterprise/Office-protected — safe DelayedAutoStart only, NEVER disable/stop!)
     AddTweak(list,
         "ov_svc_smartcard",
         L"Tắt dịch vụ đầu đọc thẻ thông minh nền",
         L"Dừng dịch vụ quản lý thẻ chip bảo mật chạy nền nếu máy tính không dùng đầu đọc thẻ vật lý.",
         TweakSubGroup::Services, TweakRisk::Caution, false, true, IconType::Shield,
         {
-            MakeService(L"SCardSvr", SERVICE_DISABLED, SERVICE_DEMAND_START, true),
+            MakeServiceDelayedAutoStart(L"SCardSvr"),
         });
 
     // 57. ov_svc_xbox
@@ -1045,16 +1073,13 @@ std::vector<TweakDef> BuildOverviewTweaks() {
             MakePerUserServiceDisable(L"UdkUserSvc", SERVICE_DEMAND_START, true),
         });
 
-    // 57b. ov_svc_aux_bg_cut (Wave 44 — Verified safe auxiliary services cut; ZERO overlap & ZERO protected services)
+    // 57b. ov_svc_aux_bg_cut (Wave 44 / Wave 53 A6: RDP TermService/SessionEnv/UmRdpService protected & stripped!)
     AddTweak(list,
         "ov_svc_aux_bg_cut",
         L"Tắt nhóm dịch vụ phụ trợ nền không sử dụng",
         L"Dừng dịch vụ máy tính từ xa, ví điện tử, thử nghiệm và máy quét giúp giảm mạnh tiến trình ẩn.",
         TweakSubGroup::Services, TweakRisk::Caution, false, true, IconType::Wrench,
         {
-            MakeService(L"TermService", SERVICE_DISABLED, SERVICE_DEMAND_START, true),
-            MakeService(L"SessionEnv", SERVICE_DISABLED, SERVICE_DEMAND_START, true),
-            MakeService(L"UmRdpService", SERVICE_DISABLED, SERVICE_DEMAND_START, true),
             MakeService(L"WalletService", SERVICE_DISABLED, SERVICE_DEMAND_START, true),
             MakeService(L"wisvc", SERVICE_DISABLED, SERVICE_DEMAND_START, true),
             MakeService(L"TroubleshootingSvc", SERVICE_DISABLED, SERVICE_DEMAND_START, true),
@@ -1209,6 +1234,67 @@ std::vector<TweakDef> BuildOverviewTweaks() {
             MakeCrossDeviceStrip(),
         });
 
+    // =========================================================================
+    // Wave 53 Part A5 SafeSet v3.1 Tweaks (+5 tweaks -> 93 Overview tweaks)
+    // =========================================================================
+
+    // 71. ov_apps_game_gpu_pref_auto (v3.1 SafeSet: GpuPreference=2 for detected games)
+    AddTweak(list,
+        "ov_apps_game_gpu_pref_auto",
+        L"Ưu tiên card đồ họa mạnh cho trò chơi cài sẵn",
+        L"Tự gán ưu tiên đồ họa hiệu năng cao cho các trò chơi phát hiện trên máy, hữu ích trên laptop hai GPU.",
+        TweakSubGroup::Apps, TweakRisk::Safe, false, false, IconType::Monitor,
+        {
+            MakeAutoGameGpuPref(),
+        });
+    list.back().addedInVersion = "3.1";
+
+    // 72. ov_svc_intel_bloat_safe (v3.1 SafeSet: dynamic safe Intel updater/telemetry services ONLY)
+    AddTweak(list,
+        "ov_svc_intel_bloat_safe",
+        L"Chuyển dịch vụ cập nhật nền Intel sang thủ công",
+        L"Chỉ chuyển các dịch vụ hỗ trợ cập nhật Intel sang thủ công nếu có cài, giữ nguyên toàn bộ trình điều khiển.",
+        TweakSubGroup::Services, TweakRisk::Safe, false, false, IconType::Wrench,
+        {
+            MakeIntelBloatServicesSafe(),
+        });
+    list.back().addedInVersion = "3.1";
+
+    // 73. ov_svc_wsearch_delayed (v3.1 SafeSet: Office-safe Delayed Auto-Start for Windows Search)
+    AddTweak(list,
+        "ov_svc_wsearch_delayed",
+        L"Khởi động trễ dịch vụ lập chỉ mục tìm kiếm",
+        L"Giảm nghẽn ổ đĩa ngay lúc mới mở máy nhưng vẫn giữ nguyên tính năng tìm kiếm tệp và thư mục văn phòng.",
+        TweakSubGroup::Services, TweakRisk::Safe, false, false, IconType::Search,
+        {
+            MakeServiceDelayedAutoStart(L"WSearch"),
+        });
+    list.back().addedInVersion = "3.1";
+
+    // 74. ov_apps_office_perf_opt (v3.1 SafeSet: Office 16.0 HW accel & animations off, gated on Office presence)
+    AddTweak(list,
+        "ov_apps_office_perf_opt",
+        L"Giảm hiệu ứng nặng trong bộ ứng dụng Office",
+        L"Tắt hiệu ứng chuyển động thừa và tăng tốc đồ họa gây giật trên Word, Excel và PowerPoint khi mở nhiều tệp.",
+        TweakSubGroup::Apps, TweakRisk::Safe, false, false, IconType::Apps,
+        {
+            MakeRegDword(HKEY_CURRENT_USER, L"Software\\Microsoft\\Office\\16.0\\Common\\Graphics", L"DisableHardwareAcceleration", 1, 0, false),
+            MakeRegDword(HKEY_CURRENT_USER, L"Software\\Microsoft\\Office\\16.0\\Common\\Graphics", L"DisableAnimations", 1, 0, false),
+        });
+    list.back().addedInVersion = "3.1";
+
+    // 75. ov_apps_browser_memory_saver (v3.1 SafeSet: Chrome HighEfficiencyMode + Edge SleepingTabs/EfficiencyMode)
+    AddTweak(list,
+        "ov_apps_browser_memory_saver",
+        L"Bật tiết kiệm bộ nhớ thẻ ẩn cho trình duyệt",
+        L"Tự đưa thẻ không dùng về chế độ tiết kiệm RAM trên Chrome và Edge giúp máy mượt hơn khi mở nhiều tab.",
+        TweakSubGroup::Apps, TweakRisk::Safe, false, false, IconType::Globe,
+        {
+            MakeBrowserMemorySaver(),
+        });
+    list.back().addedInVersion = "3.1";
+
+    ApplyWave53ClassificationToList(list);
     return list;
 }
 

@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "SetupResource.h"
+#include "core/AppBrand.h"
 #include "core/AppVersion.h"
 #include "engine/BundledSilentInstallerEngine.h"
 
@@ -799,7 +800,7 @@ bool RegisterUninstallEntry(const std::wstring& installDir, DWORD estimatedKb) n
     const std::wstring uninstallCmd = L"\"" + dir + L"\\Uninstall.exe\" --uninstall";
 
     bool ok = true;
-    ok = RegSetStringValue(hKey.Get(), L"DisplayName", L"VOLT Engine v3.0") && ok;
+    ok = RegSetStringValue(hKey.Get(), L"DisplayName", volt::kAppFullTitle) && ok;
     ok = RegSetStringValue(hKey.Get(), L"DisplayVersion", volt::kVoltVersionFull) && ok;
     ok = RegSetStringValue(hKey.Get(), L"Publisher", L"VOLT Engine") && ok;
     ok = RegSetStringValue(hKey.Get(), L"InstallLocation", dir) && ok;
@@ -901,7 +902,7 @@ bool RunInstallPipeline(const InstallPipelineOptions& opts,
     emit(0, 0.18f, L"Thư mục cài đặt đã sẵn sàng.");
 
     // Step 2: Atomically extract VOLT.exe & default auth_config.json
-    emit(1, 0.25f, L"Đang giải nén VOLT Engine v3.0 (Ghi nguyên tử an toàn)...");
+    emit(1, 0.25f, std::wstring(L"Đang giải nén ") + volt::kAppFullTitle + L" (Ghi nguyên tử an toàn)...");
     const void* voltPtr = nullptr;
     size_t voltSize = 0;
     if (!LoadEmbeddedResource(IDR_VOLT_EXE_PAYLOAD, voltPtr, voltSize) || voltSize < 65536u) {
@@ -949,17 +950,18 @@ bool RunInstallPipeline(const InstallPipelineOptions& opts,
             AtomicWriteBinary(destUpdateCfgPath, updPtr, updSize, &updErr);
         }
     }
-    emit(1, 0.54f, L"Đã giải nén VOLT Engine v3.0 thành công.");
+    emit(1, 0.54f, std::wstring(L"Đã giải nén ") + volt::kAppFullTitle + L" thành công.");
 
     // Step 3: Create COM .lnk shortcuts
     emit(2, 0.60f, L"Đang tạo lối tắt truy cập nhanh...");
+    const std::wstring shortcutDesc = std::wstring(volt::kAppFullTitle) + L" — Windows Performance & Hybrid VSS";
     if (opts.isSelfTest) {
         const std::wstring testLnk = cleanDir + L"\\VOLT Engine.lnk";
         if (!CreateShellShortcutLnk(
                 destExePath,
                 cleanDir,
                 testLnk,
-                L"VOLT Engine v3.0 — Windows Performance & Hybrid VSS",
+                shortcutDesc,
                 destExePath)) {
             return fail(L"Không thể tạo lối tắt kiểm thử VOLT Engine.lnk.");
         }
@@ -974,7 +976,7 @@ bool RunInstallPipeline(const InstallPipelineOptions& opts,
                     destExePath,
                     cleanDir,
                     TrimTrailingSlashes(desktop) + L"\\VOLT Engine.lnk",
-                    L"VOLT Engine v3.0 — Windows Performance & Hybrid VSS",
+                    shortcutDesc,
                     destExePath);
             }
         }
@@ -987,7 +989,7 @@ bool RunInstallPipeline(const InstallPipelineOptions& opts,
                     destExePath,
                     cleanDir,
                     startLnk,
-                    L"VOLT Engine v3.0 — Windows Performance & Hybrid VSS",
+                    shortcutDesc,
                     destExePath);
             }
         }
@@ -1051,16 +1053,18 @@ int RunUninstallMode() {
     installDir = TrimTrailingSlashes(installDir);
 
     const std::wstring prompt =
-        L"Bạn có chắc chắn muốn gỡ cài đặt VOLT Engine v3.0 khỏi máy tính không?\n\n"
+        std::wstring(L"Bạn có chắc chắn muốn gỡ cài đặt ") + volt::kAppFullTitle +
+        L" khỏi máy tính không?\n\n"
         L"Thư mục cài đặt: " +
         installDir +
         L"\n\nLưu ý an toàn: Kho điểm khôi phục (Hybrid VSS Vault) tại "
         L"%ProgramData%\\VOLT_Engine\\vss_vault sẽ được giữ nguyên vẹn.";
 
+    const std::wstring uninstallTitle = std::wstring(L"Gỡ cài đặt ") + volt::kAppFullTitle;
     const int answer = ::MessageBoxW(
         nullptr,
         prompt.c_str(),
-        L"Gỡ cài đặt VOLT Engine v3.0",
+        uninstallTitle.c_str(),
         MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2);
     if (answer != IDYES) {
         return 0;
@@ -1094,11 +1098,14 @@ int RunUninstallMode() {
         ::DeleteFileW((installDir + L"\\VOLT.exe").c_str());
     }
 
+    const std::wstring doneMsg =
+        std::wstring(L"Đã gỡ cài đặt ") + volt::kAppFullTitle + L" thành công!\n\n"
+        L"Kho điểm khôi phục %ProgramData%\\VOLT_Engine\\vss_vault đã được giữ nguyên an toàn.";
+    const std::wstring doneTitle = std::wstring(L"Gỡ cài đặt hoàn tất — ") + volt::kAppFullTitle;
     ::MessageBoxW(
         nullptr,
-        L"Đã gỡ cài đặt VOLT Engine v3.0 thành công!\n\n"
-        L"Kho điểm khôi phục %ProgramData%\\VOLT_Engine\\vss_vault đã được giữ nguyên an toàn.",
-        L"Gỡ cài đặt hoàn tất — VOLT Engine v3.0",
+        doneMsg.c_str(),
+        doneTitle.c_str(),
         MB_OK | MB_ICONINFORMATION);
 
     // Schedule hidden self-cleanup of Uninstall.exe and <installDir>
@@ -1160,7 +1167,7 @@ int RunSelfTestMode(const std::wstring& requestedDir) {
         log += "\r\n";
     };
 
-    appendLog("=== VOLT_Setup v3.0 Headless SelfTest ===");
+    appendLog("=== VOLT_Setup " + WideToUtf8(volt::kAppVersion) + " Headless SelfTest ===");
     appendLog("SetupExeDir: " + WideToUtf8(setupExeDir));
     appendLog("TestInstallDir: " + WideToUtf8(testDir));
 
@@ -1384,7 +1391,7 @@ int RunSilentUpgradeMode(const std::wstring& requestedDir) {
 }
 
 // ============================================================================
-// Setup Window Application (Direct2D / DirectWrite / WIC — Aero-Tech v3.0)
+// Setup Window Application (Direct2D / DirectWrite / WIC — Aero-Tech v3.2)
 // ============================================================================
 enum class SetupStage : int {
     PreCheckDeps = 0,
@@ -1598,10 +1605,11 @@ private:
         const int posX = mi.rcWork.left + (workW - physW) / 2;
         const int posY = mi.rcWork.top + (workH - physH) / 2;
 
+        const std::wstring wndTitle = std::wstring(L"Cài đặt ") + volt::kAppFullTitle;
         hwnd_ = ::CreateWindowExW(
             WS_EX_APPWINDOW,
             kSetupWindowClass,
-            L"Cài đặt VOLT Engine v3.0",
+            wndTitle.c_str(),
             WS_POPUP | WS_CLIPCHILDREN | WS_MINIMIZEBOX | WS_SYSMENU,
             posX,
             posY,
@@ -2058,7 +2066,8 @@ private:
         if (SUCCEEDED(dlg->GetOptions(&flags))) {
             dlg->SetOptions(flags | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
         }
-        dlg->SetTitle(L"Chọn thư mục cài đặt VOLT Engine v3.0");
+        const std::wstring browseTitle = std::wstring(L"Chọn thư mục cài đặt ") + volt::kAppFullTitle;
+        dlg->SetTitle(browseTitle.c_str());
 
         std::wstring initialDir = TrimTrailingSlashes(installDir_);
         if (::GetFileAttributesW(initialDir.c_str()) == INVALID_FILE_ATTRIBUTES) {
@@ -2384,7 +2393,7 @@ private:
             DrawShieldHexCore(55.0f, 53.0f, 1.0f);
         }
 
-        // Title: "Cài đặt VOLT Engine" + measured "v3.0" pill
+        // Title: "Cài đặt VOLT Engine" + measured version pill
         const std::wstring titleStr = L"Cài đặt VOLT Engine";
         float titleWidth = 198.0f;
         ComPtr<IDWriteTextLayout> titleLayout;
@@ -2410,7 +2419,12 @@ private:
         rt_->FillRoundedRectangle(D2D1::RoundedRect(pillRc, 10.5f, 10.5f), solidBrush_.Get());
         solidBrush_->SetColor(SetupTheme::Hex(SetupTheme::kVersionBorder));
         rt_->DrawRoundedRectangle(D2D1::RoundedRect(pillRc, 10.5f, 10.5f), solidBrush_.Get(), 1.0f);
-        DrawTextSafe(L"v3.0", 4u, fontVersionPill_.Get(), pillRc, SetupTheme::Hex(SetupTheme::kVersionText));
+        DrawTextSafe(
+            volt::kAppVersion,
+            static_cast<UINT32>(std::wcslen(volt::kAppVersion)),
+            fontVersionPill_.Get(),
+            pillRc,
+            SetupTheme::Hex(SetupTheme::kVersionText));
 
         // Subtitle
         const std::wstring subStr = L"Tối ưu Windows Chuyên sâu • Hybrid VSS • Native C++20";
@@ -2701,10 +2715,12 @@ private:
             SetupTheme::Hex(SetupTheme::kTextPrimary, alpha));
 
         // 3. Three Clickable Checkbox Rows
+        const std::wstring autoLaunchLbl =
+            std::wstring(L"Mở ") + volt::kAppFullTitle + L" ngay sau khi cài đặt";
         const wchar_t* const kLabels[3] = {
             L"Tạo lối tắt ngoài màn hình (Desktop)",
             L"Thêm vào Start Menu & Trình quản lý ứng dụng Windows",
-            L"Mở VOLT Engine v3.0 ngay sau khi cài đặt",
+            autoLaunchLbl.c_str(),
         };
         const bool states[3] = {optDesktop_, optStartMenu_, optAutoLaunch_};
         const HoverTarget hTargets[3] = {HoverTarget::Chk0, HoverTarget::Chk1, HoverTarget::Chk2};
@@ -2797,7 +2813,7 @@ private:
 
         DrawShieldHexCore(320.0f, 190.0f + slideY, alpha);
 
-        const std::wstring title = L"Đang cài đặt VOLT Engine v3.0...";
+        const std::wstring title = std::wstring(L"Đang cài đặt ") + volt::kAppFullTitle + L"...";
         DrawTextSafe(
             title.c_str(),
             static_cast<UINT32>(title.size()),
@@ -2829,9 +2845,11 @@ private:
             D2D1::RectF(526.0f, 282.0f + slideY, 576.0f, 306.0f + slideY),
             SetupTheme::Hex(SetupTheme::kTextPrimary, alpha));
 
+        const std::wstring step2Lbl =
+            std::wstring(L"2. Giải nén ") + volt::kAppFullTitle + L" & cấu hình mặc định";
         const wchar_t* const kStepNames[5] = {
             L"1. Chuẩn bị thư mục cài đặt & đóng tiến trình cũ",
-            L"2. Giải nén VOLT Engine v3.0 & cấu hình mặc định",
+            step2Lbl.c_str(),
             L"3. Tạo lối tắt Desktop & Start Menu",
             L"4. Đăng ký ứng dụng trong Windows Apps & Features",
             L"5. Dọn dẹp thư mục bộ cài tạm setup_deps",
@@ -2887,8 +2905,8 @@ private:
         DrawCheckmark(cx, cy, 2.3f, SetupTheme::Hex(SetupTheme::kWhite, alpha), 3.4f);
 
         const std::wstring title = optAutoLaunch_
-            ? L"Cài đặt hoàn tất 100%! Đang khởi chạy VOLT Engine..."
-            : L"Cài đặt VOLT Engine v3.0 hoàn tất 100%!";
+            ? std::wstring(L"Cài đặt hoàn tất 100%! Đang khởi chạy VOLT Engine...")
+            : (std::wstring(L"Cài đặt ") + volt::kAppFullTitle + L" hoàn tất 100%!");
         DrawTextSafe(
             title.c_str(),
             static_cast<UINT32>(title.size()),
@@ -3216,10 +3234,11 @@ private:
 
     void TryCloseWindow() {
         if (stage_ == SetupStage::Installing) {
+            const std::wstring closeTitle = std::wstring(L"Cài đặt ") + volt::kAppFullTitle;
             const int res = ::MessageBoxW(
                 hwnd_,
                 L"Quá trình cài đặt đang diễn ra. Bạn có chắc muốn hủy cài đặt không?",
-                L"Cài đặt VOLT Engine v3.0",
+                closeTitle.c_str(),
                 MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
             if (res != IDYES) {
                 return;

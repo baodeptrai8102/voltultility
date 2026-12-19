@@ -170,6 +170,12 @@ TweakAction MakeDiskWriteCacheFlushOff() {
     return a;
 }
 
+TweakAction MakePowerOverlayAdaptive() {
+    TweakAction a{};
+    a.kind = ActionKind::PowerOverlayAdaptive;
+    return a;
+}
+
 TweakAction MakeGpuClassDword(const wchar_t* vendorToken,
                               const wchar_t* valueName,
                               DWORD applyVal,
@@ -279,7 +285,7 @@ void AddTweak(std::vector<TweakDef>& list,
 
 std::vector<TweakDef> BuildHardwareTweaks() {
     std::vector<TweakDef> list;
-    list.reserve(71);
+    list.reserve(75);
 
     constexpr const wchar_t* kSubProcessor   = L"54533251-82be-4824-96c1-47b60b740d00";
     constexpr const wchar_t* kSubEnergySaver = L"de830923-a562-41af-a086-e3a2c6bad2da";
@@ -540,6 +546,29 @@ std::vector<TweakDef> BuildHardwareTweaks() {
         {
             MakeCpuLatencyHintsVerified(),
         });
+
+    // 69j. hw_cpu_intel_speed_shift_ac (Wave 53 A5 v3.1 SafeSet — Intel-only live-probed PERFAUTONOMOUS & window on AC)
+    AddTweak(list,
+        "hw_cpu_intel_speed_shift_ac",
+        L"Tối ưu chuyển xung tự động Intel khi cắm sạc",
+        L"Rút ngắn cửa sổ phản hồi nâng xung tự động trên CPU Intel khi cắm điện mà vẫn giữ mát khi dùng pin.",
+        TweakSubGroup::Cpu, TweakRisk::Safe, false, false, 0, GpuVendorFilter::Any, IconType::Cpu,
+        {
+            MakePowerCfgAc(kSubProcessor, L"8baa4a8a-14c6-4451-8e8b-14bdbd197537", 1, 1),
+            MakePowerCfgAc(kSubProcessor, L"cfeda3d0-7697-4566-a922-a9086cd49dfa", 5000, 30000),
+        });
+    list.back().addedInVersion = "3.1";
+
+    // 69k. hw_cpu_power_overlay_adaptive (Wave 53 A5 v3.1 SafeSet — Adaptive Best Performance AC / Balanced DC overlay)
+    AddTweak(list,
+        "hw_cpu_power_overlay_adaptive",
+        L"Tự cân chỉnh mức hiệu năng nguồn theo sạc và pin",
+        L"Bật ưu tiên hiệu năng cao khi cắm sạc và chuyển về cân bằng khi rút pin để tối ưu mượt mà lẫn thời lượng pin.",
+        TweakSubGroup::Cpu, TweakRisk::Safe, false, false, 0, GpuVendorFilter::Any, IconType::Sliders,
+        {
+            MakePowerOverlayAdaptive(),
+        });
+    list.back().addedInVersion = "3.1";
 
     // =========================================================================
     // SubGroup: Gpu (22 tweaks: #70 - #83 + 5 Wave 44 + 1 Wave 49 + 2 Wave 51 tweaks)
@@ -1086,6 +1115,7 @@ std::vector<TweakDef> BuildHardwareTweaks() {
             MakeDiskWriteCacheFlushOff(),
         });
 
+    ApplyWave53ClassificationToList(list);
     return list;
 }
 

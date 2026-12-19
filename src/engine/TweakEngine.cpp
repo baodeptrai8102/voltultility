@@ -51,6 +51,13 @@ constexpr const wchar_t* kDisplayClassGuid = L"{4d36e968-e325-11ce-bfc1-08002be1
 constexpr const wchar_t* kNetClassGuid = L"{4d36e972-e325-11ce-bfc1-08002be10318}";
 constexpr const wchar_t* kSubUsbPowerGuid = L"2a737441-1930-4402-8d77-b2bebba308a3";
 constexpr const wchar_t* kGuidIdleDisableStr = L"5d76a2ca-e8c0-402f-a133-2158492d58ad";
+constexpr const wchar_t* kGuidProcThrottleMinStr = L"893dee8e-2bef-41e0-89c6-b55d0929964c";
+constexpr GUID kGuidOverlayBalanced = {
+    0x00000000U, 0x0000U, 0x0000U, {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+};
+constexpr GUID kGuidOverlayBestPerformance = {
+    0xded574b5U, 0x45a0U, 0x4f42U, {0x87, 0x37, 0x46, 0x34, 0x5c, 0x09, 0xc2, 0x38},
+};
 constexpr GUID kGuidDevClassDisplay = {
     0x4d36e968U, 0xe325U, 0x11ceU, {0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18},
 };
@@ -382,6 +389,18 @@ struct BatchQueryCache {
     bool hasSteamOverlay = false;
     bool steamInstalled = false;
     std::vector<std::wstring> steamLocalConfigPaths;
+
+    // Wave 53 Part A caches
+    mutable std::unordered_map<std::string, bool> powerGuidExistsCache;
+    bool hasGameGpuTargets = false;
+    std::vector<std::wstring> gameGpuExePaths;
+    bool hasIntelBloatSvcs = false;
+    std::vector<std::wstring> intelBloatSvcs;
+    bool hasBrowserDetect = false;
+    bool hasChrome = false;
+    bool hasEdge = false;
+    bool hasOffice16 = false;
+    bool office16Present = false;
 };
 
 ServiceState QueryServiceStateFast(const std::wstring& serviceName, const BatchQueryCache* cache) {
@@ -4245,8 +4264,386 @@ DWORD ComputeSvcHostRamSplitKb() noexcept {
     return static_cast<DWORD>(ramKB);
 }
 
+// ============================================================================
+// Wave 53 Part A: OS/Edition Gates, Live PowerCfg Probe, & v3.1 SafeSet Helpers
+// ============================================================================
+
+struct OsEditionInfo {
+    uint32_t buildNumber = 0;
+    bool isWindowsHome = false;
+};
+
+OsEditionInfo QueryOsEditionInfoCached() noexcept {
+    static const OsEditionInfo kCached = []() noexcept -> OsEditionInfo {
+        OsEditionInfo info{};
+        try {
+            const auto buildStr = WinRegistry::ReadString(
+                HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", L"CurrentBuildNumber");
+            if (buildStr.has_value() && !buildStr->empty()) {
+                info.buildNumber = static_cast<uint32_t>(std::stoul(*buildStr));
+            }
+        } catch (...) {
+        }
+        try {
+            const auto editionStr = WinRegistry::ReadString(
+                HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", L"EditionID");
+            if (editionStr.has_value()) {
+                const std::wstring low = ToLowerWide(*editionStr);
+                if (low == L"core" ||
+                    low == L"coresinglelanguage" ||
+                    low == L"corecountryspecific" ||
+                    low == L"coren" ||
+                    low.rfind(L"core", 0) == 0) {
+                    info.isWindowsHome = true;
+                }
+            }
+        } catch (...) {
+        }
+        return info;
+    }();
+    return kCached;
+}
+
+bool IsProOnlyGroupPolicyTweakId(const std::string& id) noexcept {
+    return id == "ov_priv_telemetry" ||
+           id == "ov_priv_diag_policy_hard" ||
+           id == "ov_priv_settingsync" ||
+           id == "ov_apps_store_auto_dl" ||
+           id == "adv_wu_drivers" ||
+           id == "adv_wu_no_reboot" ||
+           id == "adv_insider_lock" ||
+           id == "adv_appcompat" ||
+           id == "adv_cloud_content" ||
+           id == "adv_dma_guard_off";
+}
+
+bool IsSsdOnlyTweakId(const std::string& id) noexcept {
+    return id == "hw_disk_ssd_trim_on" ||
+           id == "hw_disk_nvme_write_cache" ||
+           id == "hw_ram_fixed_pagefile" ||
+           id == "hw_disk_storport_idle_off" ||
+           id == "hw_ram_boottrace_ssd" ||
+           id == "hw_ram_prefetch" ||
+           id == "hw_disk_nvme_ahci_ac" ||
+           id == "adv_nvme_extreme_io" ||
+           id == "adv_ai_nvme_pcie_ac_deep" ||
+           id == "ov_svc_sysmain";
+}
+
+bool IsIntelCpuSnapshot(const HardwareSnapshot& hw) noexcept {
+    return ContainsAsciiNoCaseW(hw.cpuVendor, L"intel") ||
+           ContainsAsciiNoCaseW(hw.cpuName, L"intel");
+}
+
+bool ProbePowerCfgGuidExists(bool isDc,
+                             const std::wstring& subRaw,
+                             const std::wstring& setRaw,
+                             const BatchQueryCache* cache) {
+    GUID subG{};
+    GUID setG{};
+    std::wstring subCanon;
+    std::wstring setCanon;
+    if (!ParsePowerGuidOrAlias(subRaw, subG, subCanon) ||
+        !ParsePowerGuidOrAlias(setRaw, setG, setCanon)) {
+        return false;
+    }
+
+    const std::string cacheKey =
+        std::string(isDc ? "dc|" : "ac|") + ToLowerAscii(WideToUtf8(subCanon + L"|" + setCanon));
+    if (cache && cache->valid) {
+        const auto it = cache->powerGuidExistsCache.find(cacheKey);
+        if (it != cache->powerGuidExistsCache.end()) {
+            return it->second;
+        }
+    }
+
+    DWORD val = 0;
+    const bool exists = isDc
+                            ? ReadDcPowerIndex(subG, setG, val, cache)
+                            : ReadAcPowerIndex(subG, setG, val, cache);
+    if (cache && cache->valid) {
+        cache->powerGuidExistsCache[cacheKey] = exists;
+    }
+    return exists;
+}
+
+bool GuidsEqualExact(const GUID& a, const GUID& b) noexcept {
+    return std::memcmp(&a, &b, sizeof(GUID)) == 0;
+}
+
+bool IsPowerOverlayApiAvailable() noexcept {
+    HMODULE hPowr = ::GetModuleHandleW(L"powrprof.dll");
+    if (!hPowr) {
+        hPowr = ::LoadLibraryW(L"powrprof.dll");
+    }
+    if (!hPowr) {
+        return false;
+    }
+    return ::GetProcAddress(hPowr, "PowerSetActiveOverlayScheme") != nullptr;
+}
+
+bool GetEffectivePowerOverlayGuid(GUID& outGuid) noexcept {
+    using PowerGetEffectiveOverlaySchemeFn = DWORD(WINAPI*)(GUID*);
+    HMODULE hPowr = ::GetModuleHandleW(L"powrprof.dll");
+    if (!hPowr) {
+        hPowr = ::LoadLibraryW(L"powrprof.dll");
+    }
+    if (!hPowr) {
+        return false;
+    }
+    auto fn = reinterpret_cast<PowerGetEffectiveOverlaySchemeFn>(
+        ::GetProcAddress(hPowr, "PowerGetEffectiveOverlayScheme"));
+    if (!fn) {
+        return false;
+    }
+    return fn(&outGuid) == ERROR_SUCCESS;
+}
+
+bool SetActivePowerOverlayGuid(const GUID& targetGuid) noexcept {
+    using PowerSetActiveOverlaySchemeFn = DWORD(WINAPI*)(const GUID*);
+    HMODULE hPowr = ::GetModuleHandleW(L"powrprof.dll");
+    if (!hPowr) {
+        hPowr = ::LoadLibraryW(L"powrprof.dll");
+    }
+    if (!hPowr) {
+        return false;
+    }
+    auto fn = reinterpret_cast<PowerSetActiveOverlaySchemeFn>(
+        ::GetProcAddress(hPowr, "PowerSetActiveOverlayScheme"));
+    if (!fn) {
+        return false;
+    }
+    return fn(&targetGuid) == ERROR_SUCCESS;
+}
+
+GUID ResolveAdaptiveOverlayTargetGuid() noexcept {
+    SYSTEM_POWER_STATUS sps{};
+    if (::GetSystemPowerStatus(&sps) && sps.ACLineStatus == 0) {
+        return kGuidOverlayBalanced;
+    }
+    return kGuidOverlayBestPerformance;
+}
+
+bool QueryServiceDelayedAutoStartState(const std::wstring& svcName,
+                                       bool& outExists,
+                                       DWORD& outStartType,
+                                       bool& outDelayed,
+                                       const BatchQueryCache* cache) {
+    outExists = false;
+    outStartType = SERVICE_DISABLED;
+    outDelayed = false;
+
+    const ServiceState baseState = QueryServiceStateFast(svcName, cache);
+    if (!baseState.exists) {
+        return false;
+    }
+    outExists = true;
+    outStartType = baseState.startType;
+
+    SC_HANDLE scmRaw = (cache && cache->valid && cache->scmHandle != nullptr)
+                           ? cache->scmHandle
+                           : nullptr;
+    ScopedServiceHandle ownedScm;
+    if (scmRaw == nullptr) {
+        ownedScm.Reset(::OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT));
+        scmRaw = ownedScm.Get();
+    }
+    if (scmRaw == nullptr) {
+        return false;
+    }
+
+    ScopedServiceHandle svc(::OpenServiceW(scmRaw, svcName.c_str(), SERVICE_QUERY_CONFIG));
+    if (!svc) {
+        return false;
+    }
+
+    SERVICE_DELAYED_AUTO_START_INFO info{};
+    DWORD needed = 0;
+    if (::QueryServiceConfig2W(
+            svc.Get(),
+            SERVICE_CONFIG_DELAYED_AUTO_START_INFO,
+            reinterpret_cast<LPBYTE>(&info),
+            sizeof(info),
+            &needed)) {
+        outDelayed = (info.fDelayedAutostart != FALSE);
+        return true;
+    }
+    return false;
+}
+
+std::vector<std::wstring> DiscoverIntelBloatServices(const BatchQueryCache* cache) {
+    if (cache && cache->valid && cache->hasIntelBloatSvcs) {
+        return cache->intelBloatSvcs;
+    }
+    static constexpr std::array<const wchar_t*, 6> kCandidates = {
+        L"DSAService",
+        L"DSAUpdateService",
+        L"WMIRegistrationService",
+        L"CLS",
+        L"SurSvc",
+        L"iSCTAgent",
+    };
+    std::vector<std::wstring> found;
+    for (const wchar_t* svc : kCandidates) {
+        if (IsProtectedService(svc)) {
+            continue;
+        }
+        if (QueryServiceStateFast(svc, cache).exists) {
+            found.emplace_back(svc);
+        }
+    }
+    return found;
+}
+
+std::wstring GetEnvVarLocalW(const wchar_t* name) {
+    const DWORD needed = ::GetEnvironmentVariableW(name, nullptr, 0);
+    if (needed <= 1) {
+        return {};
+    }
+    std::wstring buf(needed, L'\0');
+    const DWORD written = ::GetEnvironmentVariableW(name, buf.data(), needed);
+    if (written == 0 || written >= needed) {
+        return {};
+    }
+    buf.resize(written);
+    return buf;
+}
+
+bool FileExistsLocalW(const std::wstring& path) noexcept {
+    if (path.empty()) {
+        return false;
+    }
+    const DWORD attr = ::GetFileAttributesW(path.c_str());
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0u;
+}
+
+void DetectInstalledBrowsersCached(const BatchQueryCache* cache, bool& outChrome, bool& outEdge) {
+    if (cache && cache->valid && cache->hasBrowserDetect) {
+        outChrome = cache->hasChrome;
+        outEdge = cache->hasEdge;
+        return;
+    }
+    outChrome =
+        RegKeyExists(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\chrome.exe") ||
+        RegKeyExists(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\chrome.exe") ||
+        RegKeyExists(HKEY_CURRENT_USER, L"Software\\Google\\Chrome");
+    outEdge =
+        RegKeyExists(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\msedge.exe") ||
+        RegKeyExists(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\EdgeUpdate") ||
+        FileExistsLocalW(L"C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe") ||
+        FileExistsLocalW(L"C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe");
+}
+
+bool IsOffice16PresentCached(const BatchQueryCache* cache) {
+    if (cache && cache->valid && cache->hasOffice16) {
+        return cache->office16Present;
+    }
+    return RegKeyExists(HKEY_CURRENT_USER, L"Software\\Microsoft\\Office\\16.0");
+}
+
+void ScanSubdirsForExe(const std::wstring& parentDir,
+                       const std::wstring& exeName,
+                       std::vector<std::wstring>& outPaths) {
+    if (parentDir.empty()) {
+        return;
+    }
+    WIN32_FIND_DATAW fd{};
+    HANDLE hFind = ::FindFirstFileW((parentDir + L"\\*").c_str(), &fd);
+    if (hFind == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    do {
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0u) {
+            continue;
+        }
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) {
+            continue;
+        }
+        const std::wstring candidate = parentDir + L"\\" + fd.cFileName + L"\\" + exeName;
+        if (FileExistsLocalW(candidate)) {
+            AppendUniqueWideNoCase(outPaths, candidate);
+        }
+    } while (::FindNextFileW(hFind, &fd) != FALSE);
+    ::FindClose(hFind);
+}
+
+std::vector<std::wstring> DiscoverInstalledGameExePaths(const BatchQueryCache* cache) {
+    if (cache && cache->valid && cache->hasGameGpuTargets) {
+        return cache->gameGpuExePaths;
+    }
+    std::vector<std::wstring> out;
+    const auto games = GameConfigEngine::DetectAllGamesSync();
+    const std::wstring localApp = GetEnvVarLocalW(L"LOCALAPPDATA");
+    const std::wstring pf86 = GetEnvVarLocalW(L"ProgramFiles(x86)");
+    const std::wstring pf64 = GetEnvVarLocalW(L"ProgramFiles");
+
+    auto tryCandidate = [&](const std::wstring& p) {
+        if (FileExistsLocalW(p)) {
+            AppendUniqueWideNoCase(out, p);
+        }
+    };
+
+    for (const auto& g : games) {
+        if (!g.installed) {
+            continue;
+        }
+        switch (g.id) {
+            case GameId::Roblox:
+                if (!localApp.empty()) {
+                    ScanSubdirsForExe(localApp + L"\\Roblox\\Versions", L"RobloxPlayerBeta.exe", out);
+                }
+                if (!pf86.empty()) {
+                    ScanSubdirsForExe(pf86 + L"\\Roblox\\Versions", L"RobloxPlayerBeta.exe", out);
+                }
+                break;
+
+            case GameId::Valorant:
+                tryCandidate(L"C:\\Riot Games\\VALORANT\\live\\ShooterGame\\Binaries\\Win64\\VALORANT-Win64-Shipping.exe");
+                tryCandidate(L"D:\\Riot Games\\VALORANT\\live\\ShooterGame\\Binaries\\Win64\\VALORANT-Win64-Shipping.exe");
+                tryCandidate(L"E:\\Riot Games\\VALORANT\\live\\ShooterGame\\Binaries\\Win64\\VALORANT-Win64-Shipping.exe");
+                break;
+
+            case GameId::Fortnite:
+                tryCandidate(L"C:\\Program Files\\Epic Games\\Fortnite\\FortniteGame\\Binaries\\Win64\\FortniteClient-Win64-Shipping.exe");
+                tryCandidate(L"D:\\Epic Games\\Fortnite\\FortniteGame\\Binaries\\Win64\\FortniteClient-Win64-Shipping.exe");
+                tryCandidate(L"E:\\Epic Games\\Fortnite\\FortniteGame\\Binaries\\Win64\\FortniteClient-Win64-Shipping.exe");
+                break;
+
+            case GameId::CS2:
+                if (!pf86.empty()) {
+                    tryCandidate(pf86 + L"\\Steam\\steamapps\\common\\Counter-Strike Global Offensive\\game\\bin\\win64\\cs2.exe");
+                }
+                tryCandidate(L"D:\\SteamLibrary\\steamapps\\common\\Counter-Strike Global Offensive\\game\\bin\\win64\\cs2.exe");
+                tryCandidate(L"E:\\SteamLibrary\\steamapps\\common\\Counter-Strike Global Offensive\\game\\bin\\win64\\cs2.exe");
+                break;
+
+            case GameId::MinecraftJava:
+                if (!pf64.empty()) {
+                    ScanSubdirsForExe(pf64 + L"\\Java", L"bin\\javaw.exe", out);
+                }
+                if (!pf86.empty()) {
+                    tryCandidate(pf86 + L"\\Minecraft Launcher\\runtime\\java-runtime-delta\\windows-x64\\java-runtime-delta\\bin\\javaw.exe");
+                    tryCandidate(pf86 + L"\\Minecraft Launcher\\runtime\\java-runtime-gamma\\windows-x64\\java-runtime-gamma\\bin\\javaw.exe");
+                }
+                break;
+        }
+
+        if (!g.exeName.empty()) {
+            const auto appPath = WinRegistry::ReadString(
+                HKEY_LOCAL_MACHINE,
+                L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\" + g.exeName,
+                L"");
+            if (appPath.has_value()) {
+                tryCandidate(*appPath);
+            }
+        }
+    }
+    return out;
+}
+
 // Returns: 1 = active/matched, 0 = inactive, -1 = target absent, -2 = CLI-only (use cache in fast startup mode)
-int QuerySingleActionState(const TweakAction& a,
+int QuerySingleActionState(const std::string& tweakId,
+                           const TweakAction& a,
                            const HardwareSnapshot& hw,
                            const BatchQueryCache* cache) {
     const bool fastNoSubproc = (cache && cache->fastNoSubprocess);
@@ -4322,6 +4719,12 @@ int QuerySingleActionState(const TweakAction& a,
             if (!ParsePowerGuidOrAlias(a.powerSubgroupGuid, subG, subStr) ||
                 !ParsePowerGuidOrAlias(a.powerSettingGuid, setG, setStr)) {
                 return 0;
+            }
+            // Wave 53 A2.1: PROCTHROTTLEMIN=100 in adv_cpu_cstates_off is Desktop-only (skipped on Laptop)
+            if (tweakId == "adv_cpu_cstates_off" &&
+                ContainsAsciiNoCaseW(setStr, kGuidProcThrottleMinStr) &&
+                HardwareProfileDetector::GetCached().profile == HyperCoreMachineProfile::Laptop) {
+                return -1;
             }
             DWORD val = 0;
             const bool readOk = fastNoSubproc
@@ -5207,6 +5610,94 @@ int QuerySingleActionState(const TweakAction& a,
             }
             return 1;
         }
+
+        case ActionKind::PowerOverlayAdaptive: {
+            if (!IsPowerOverlayApiAvailable()) {
+                return -1;
+            }
+            GUID cur{};
+            if (!GetEffectivePowerOverlayGuid(cur)) {
+                return 0;
+            }
+            const GUID expected = ResolveAdaptiveOverlayTargetGuid();
+            return GuidsEqualExact(cur, expected) ? 1 : 0;
+        }
+
+        case ActionKind::AutoGameGpuPref: {
+            const auto paths = DiscoverInstalledGameExePaths(cache);
+            if (paths.empty()) {
+                return -1;
+            }
+            constexpr const wchar_t* kGpuPrefKey = L"Software\\Microsoft\\DirectX\\UserGpuPreferences";
+            for (const auto& exePath : paths) {
+                const auto val = WinRegistry::ReadString(HKEY_CURRENT_USER, kGpuPrefKey, exePath);
+                if (!val.has_value() || !ContainsAsciiNoCaseW(*val, L"GpuPreference=2")) {
+                    return 0;
+                }
+            }
+            return 1;
+        }
+
+        case ActionKind::IntelBloatServicesSafe: {
+            const auto svcs = DiscoverIntelBloatServices(cache);
+            if (svcs.empty()) {
+                return -1;
+            }
+            int checked = 0;
+            for (const auto& svc : svcs) {
+                const ServiceState st = QueryServiceStateFast(svc, cache);
+                if (!st.exists) {
+                    continue;
+                }
+                ++checked;
+                if (st.startType != SERVICE_DEMAND_START && st.startType != SERVICE_DISABLED) {
+                    return 0;
+                }
+                if (st.running) {
+                    return 0;
+                }
+            }
+            return (checked > 0) ? 1 : -1;
+        }
+
+        case ActionKind::ServiceDelayedAutoStart: {
+            bool exists = false;
+            DWORD startType = SERVICE_DISABLED;
+            bool delayed = false;
+            if (!QueryServiceDelayedAutoStartState(a.serviceName, exists, startType, delayed, cache)) {
+                return -1;
+            }
+            if (!exists || startType != SERVICE_AUTO_START) {
+                return -1;
+            }
+            return delayed ? 1 : 0;
+        }
+
+        case ActionKind::BrowserMemorySaver: {
+            bool hasChrome = false;
+            bool hasEdge = false;
+            DetectInstalledBrowsersCached(cache, hasChrome, hasEdge);
+            if (!hasChrome && !hasEdge) {
+                return -1;
+            }
+            if (hasChrome) {
+                const auto v = WinRegistry::ReadDword(
+                    HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Google\\Chrome", L"HighEfficiencyModeEnabled");
+                if (!v.has_value() || *v != 1u) {
+                    return 0;
+                }
+            }
+            if (hasEdge) {
+                const auto s = WinRegistry::ReadDword(
+                    HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Edge", L"SleepingTabsEnabled");
+                const auto e = WinRegistry::ReadDword(
+                    HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Edge", L"EfficiencyModeEnabled");
+                if (!s.has_value() || *s != 1u || !e.has_value() || *e != 1u) {
+                    return 0;
+                }
+            }
+            return 1;
+        }
     }
 
     return 0;
@@ -5226,7 +5717,7 @@ bool QueryTweakDefRealState(const TweakDef& def,
     int presentCount = 0;
     int cacheOnlyCount = 0;
     for (const auto& act : def.actions) {
-        const int st = QuerySingleActionState(act, hw, cache);
+        const int st = QuerySingleActionState(def.id, act, hw, cache);
         if (st == -1) {
             continue;
         }
@@ -5419,11 +5910,21 @@ OpResult ExecuteSingleAction(const std::string& id,
                 return {false, ERROR_ACCESS_DENIED, L"Bị chặn vĩnh viễn để bảo vệ nhiệt độ CPU và chống báo tải 100% ảo"};
             }
 
+            // Wave 53 A2.1: PROCTHROTTLEMIN=100 in adv_cpu_cstates_off is Desktop-only (skip on Laptop!)
+            if (id == "adv_cpu_cstates_off" &&
+                ContainsAsciiNoCaseW(setCanon, kGuidProcThrottleMinStr) &&
+                HardwareProfileDetector::GetCached().profile == HyperCoreMachineProfile::Laptop) {
+                return {true, ERROR_SUCCESS, L"OK"};
+            }
+
             const std::string origKey = "power_ac_" + WideToUtf8(subCanon) + "_" + WideToUtf8(setCanon);
             DWORD curVal = 0;
-            if (ReadAcPowerIndex(subG, setG, curVal)) {
-                backup.RecordCustomOriginalOnce(origKey, std::to_string(curVal));
+            if (!ReadAcPowerIndex(subG, setG, curVal)) {
+                backup.LogError(id, "PowerCfgAc(Probe)", ERROR_NOT_SUPPORTED,
+                                "Power GUID not supported on active scheme: " + WideToUtf8(subCanon + L"/" + setCanon));
+                return {false, ERROR_NOT_SUPPORTED, L"Máy không hỗ trợ thông số nguồn này"};
             }
+            backup.RecordCustomOriginalOnce(origKey, std::to_string(curVal));
 
             DWORD targetVal = a.dwordApply;
             if (!enable) {
@@ -5479,9 +5980,12 @@ OpResult ExecuteSingleAction(const std::string& id,
 
             const std::string origKey = "power_dc_" + WideToUtf8(subCanon) + "_" + WideToUtf8(setCanon);
             DWORD curVal = 0;
-            if (ReadDcPowerIndexWithFallback(subG, setG, subCanon, setCanon, curVal, nullptr)) {
-                backup.RecordCustomOriginalOnce(origKey, std::to_string(curVal));
+            if (!ReadDcPowerIndex(subG, setG, curVal)) {
+                backup.LogError(id, "PowerCfgDc(Probe)", ERROR_NOT_SUPPORTED,
+                                "DC Power GUID not supported on active scheme: " + WideToUtf8(subCanon + L"/" + setCanon));
+                return {false, ERROR_NOT_SUPPORTED, L"Máy không hỗ trợ thông số nguồn này"};
             }
+            backup.RecordCustomOriginalOnce(origKey, std::to_string(curVal));
 
             DWORD targetVal = a.dwordApply;
             if (!enable) {
@@ -7523,14 +8027,262 @@ OpResult ExecuteSingleAction(const std::string& id,
                 return {true, ERROR_SUCCESS, L"OK"};
             }
         }
+
+        case ActionKind::PowerOverlayAdaptive: {
+            if (!IsPowerOverlayApiAvailable()) {
+                return {false, ERROR_NOT_SUPPORTED, L"Hệ thống không hỗ trợ chuyển nhanh mức hiệu năng nguồn."};
+            }
+            if (enable) {
+                GUID origGuid{};
+                if (GetEffectivePowerOverlayGuid(origGuid)) {
+                    backup.RecordCustomOriginalOnce("power_overlay_orig", WideToUtf8(GuidToPlainString(origGuid)));
+                }
+                const GUID target = ResolveAdaptiveOverlayTargetGuid();
+                if (!SetActivePowerOverlayGuid(target)) {
+                    backup.LogError(id, "PowerSetActiveOverlayScheme", ERROR_GEN_FAILURE, "Failed to apply overlay");
+                    return {false, ERROR_GEN_FAILURE, L"Không thể áp dụng mức hiệu năng nguồn trên thiết bị này."};
+                }
+                backup.RecordChange(id, "power", "OVERLAY_ADAPTIVE=" + WideToUtf8(GuidToPlainString(target)), true);
+                return {true, ERROR_SUCCESS, L"OK"};
+            } else {
+                GUID restoreGuid = kGuidOverlayBalanced;
+                if (auto saved = backup.GetCustomOriginal("power_overlay_orig"); saved.has_value() && !saved->empty()) {
+                    GUID parsed{};
+                    std::wstring canon;
+                    if (ParsePowerGuidOrAlias(Utf8ToWide(*saved), parsed, canon)) {
+                        restoreGuid = parsed;
+                    }
+                }
+                if (!SetActivePowerOverlayGuid(restoreGuid)) {
+                    backup.LogError(id, "PowerSetActiveOverlayScheme(Revert)", ERROR_GEN_FAILURE, "Failed to revert overlay");
+                    return {false, ERROR_GEN_FAILURE, L"Không thể khôi phục mức hiệu năng nguồn gốc."};
+                }
+                backup.RecordChange(id, "power", "OVERLAY_RESTORED=" + WideToUtf8(GuidToPlainString(restoreGuid)), true);
+                return {true, ERROR_SUCCESS, L"OK"};
+            }
+        }
+
+        case ActionKind::AutoGameGpuPref: {
+            constexpr const wchar_t* kGpuPrefKey = L"Software\\Microsoft\\DirectX\\UserGpuPreferences";
+            std::vector<std::wstring> paths = DiscoverInstalledGameExePaths(nullptr);
+            if (enable) {
+                if (paths.empty()) {
+                    return {false, ERROR_NOT_FOUND, L"Không phát hiện trò chơi cài sẵn trên máy."};
+                }
+                backup.RecordCustomOriginalOnce("game_gpu_pref_paths", EncodeWideVecHex(paths));
+                for (const auto& exePath : paths) {
+                    const OpResult r = WinRegistry::WriteString(
+                        id, HKEY_CURRENT_USER, kGpuPrefKey, exePath, L"GpuPreference=2;", REG_SZ);
+                    if (!r.ok) {
+                        return r;
+                    }
+                }
+                backup.RecordChange(id, "apps", "GAME_GPU_PREF_HIGH count=" + std::to_string(paths.size()), true);
+                return {true, ERROR_SUCCESS, L"OK"};
+            } else {
+                if (auto saved = backup.GetCustomOriginal("game_gpu_pref_paths"); saved.has_value()) {
+                    std::vector<std::wstring> savedPaths;
+                    if (DecodeWideVecHex(*saved, savedPaths)) {
+                        for (const auto& p : savedPaths) {
+                            AppendUniqueWideNoCase(paths, p);
+                        }
+                    }
+                }
+                for (const auto& exePath : paths) {
+                    const std::string keyId = WinRegistry::MakeKeyId(HKEY_CURRENT_USER, kGpuPrefKey, exePath);
+                    if (backup.GetRegOriginal(keyId).has_value()) {
+                        (void)WinRegistry::RevertValue(id, HKEY_CURRENT_USER, kGpuPrefKey, exePath);
+                    } else {
+                        (void)WinRegistry::DeleteValue(id, HKEY_CURRENT_USER, kGpuPrefKey, exePath);
+                    }
+                }
+                backup.RecordChange(id, "apps", "GAME_GPU_PREF_RESTORED count=" + std::to_string(paths.size()), true);
+                return {true, ERROR_SUCCESS, L"OK"};
+            }
+        }
+
+        case ActionKind::IntelBloatServicesSafe: {
+            std::vector<std::wstring> svcs = DiscoverIntelBloatServices(nullptr);
+            if (enable) {
+                if (svcs.empty()) {
+                    return {false, ERROR_NOT_FOUND, L"Không tìm thấy dịch vụ cập nhật nền Intel trên máy."};
+                }
+                backup.RecordCustomOriginalOnce("intel_bloat_svcs", EncodeWideVecHex(svcs));
+                bool anyOk = false;
+                for (const auto& svc : svcs) {
+                    if (IsProtectedService(svc)) {
+                        continue;
+                    }
+                    const OpResult r = WinService::SetAndStop(id, svc, SERVICE_DEMAND_START, true, false);
+                    if (!r.ok) {
+                        return r;
+                    }
+                    anyOk = true;
+                }
+                if (!anyOk) {
+                    return {false, ERROR_NOT_FOUND, L"Không tìm thấy dịch vụ cập nhật nền Intel trên máy."};
+                }
+                backup.RecordChange(id, "service", "INTEL_BLOAT_MANUAL count=" + std::to_string(svcs.size()), true);
+                return {true, ERROR_SUCCESS, L"OK"};
+            } else {
+                if (auto saved = backup.GetCustomOriginal("intel_bloat_svcs"); saved.has_value()) {
+                    std::vector<std::wstring> savedSvcs;
+                    if (DecodeWideVecHex(*saved, savedSvcs)) {
+                        for (const auto& s : savedSvcs) {
+                            AppendUniqueWideNoCase(svcs, s);
+                        }
+                    }
+                }
+                for (const auto& svc : svcs) {
+                    if (IsProtectedService(svc)) {
+                        continue;
+                    }
+                    if (backup.GetServiceOriginal(WideToUtf8(svc)).has_value()) {
+                        (void)WinService::RestoreOriginal(id, svc);
+                    } else if (WinService::QueryState(svc).exists) {
+                        (void)WinService::SetStartType(id, svc, SERVICE_AUTO_START);
+                    }
+                }
+                backup.RecordChange(id, "service", "INTEL_BLOAT_RESTORED count=" + std::to_string(svcs.size()), true);
+                return {true, ERROR_SUCCESS, L"OK"};
+            }
+        }
+
+        case ActionKind::ServiceDelayedAutoStart: {
+            // ONLY mutates SERVICE_CONFIG_DELAYED_AUTO_START_INFO (NEVER stops/disables service, NEVER mutates Start!)
+            const bool allowedDelayed =
+                ::_wcsicmp(a.serviceName.c_str(), L"WSearch") == 0 ||
+                ::_wcsicmp(a.serviceName.c_str(), L"Spooler") == 0 ||
+                ::_wcsicmp(a.serviceName.c_str(), L"SCardSvr") == 0 ||
+                !IsProtectedServiceOrDriver(a.serviceName);
+            if (!allowedDelayed) {
+                backup.LogError(id, "SafetyWhitelist", ERROR_ACCESS_DENIED,
+                                "Blocked protected service for DelayedAutoStart: " + WideToUtf8(a.serviceName));
+                return {false, ERROR_ACCESS_DENIED, L"Dịch vụ nằm trong danh sách bảo vệ lõi hệ thống"};
+            }
+
+            bool exists = false;
+            DWORD startType = SERVICE_DISABLED;
+            bool curDelayed = false;
+            if (!QueryServiceDelayedAutoStartState(a.serviceName, exists, startType, curDelayed, nullptr) || !exists) {
+                return enable
+                           ? OpResult{false, ERROR_SERVICE_DOES_NOT_EXIST, L"Không tìm thấy dịch vụ trên máy."}
+                           : OpResult{true, ERROR_SUCCESS, L"OK"};
+            }
+            if (startType != SERVICE_AUTO_START) {
+                return enable
+                           ? OpResult{false, ERROR_NOT_SUPPORTED, L"Dịch vụ không ở chế độ khởi động tự động cùng Windows."}
+                           : OpResult{true, ERROR_SUCCESS, L"OK"};
+            }
+
+            const std::string origKey = "svc_delayed_orig_" + ToLowerAscii(WideToUtf8(a.serviceName));
+            backup.RecordCustomOriginalOnce(origKey, curDelayed ? "1" : "0");
+
+            BOOL targetDelayed = enable ? TRUE : FALSE;
+            if (!enable) {
+                if (auto orig = backup.GetCustomOriginal(origKey); orig.has_value() && *orig == "1") {
+                    targetDelayed = TRUE;
+                }
+            }
+
+            ScopedServiceHandle scm(::OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT));
+            if (!scm) {
+                const DWORD err = ::GetLastError();
+                backup.LogError(id, "OpenSCManagerW(DelayedAutoStart)", err, WideToUtf8(a.serviceName));
+                return {false, err, L"Không thể mở trình quản lý dịch vụ hệ thống."};
+            }
+            ScopedServiceHandle svc(::OpenServiceW(
+                scm.Get(), a.serviceName.c_str(), SERVICE_CHANGE_CONFIG | SERVICE_QUERY_CONFIG));
+            if (!svc) {
+                const DWORD err = ::GetLastError();
+                backup.LogError(id, "OpenServiceW(DelayedAutoStart)", err, WideToUtf8(a.serviceName));
+                return {false, err, L"Không đủ quyền cấu hình khởi động trễ cho dịch vụ."};
+            }
+
+            SERVICE_DELAYED_AUTO_START_INFO info{};
+            info.fDelayedAutostart = targetDelayed;
+            if (!::ChangeServiceConfig2W(svc.Get(), SERVICE_CONFIG_DELAYED_AUTO_START_INFO, &info)) {
+                const DWORD err = ::GetLastError();
+                backup.LogError(id, "ChangeServiceConfig2W(DelayedAutoStart)", err, WideToUtf8(a.serviceName));
+                return {false, err, L"Không thể cập nhật chế độ khởi động trễ cho dịch vụ."};
+            }
+
+            SERVICE_DELAYED_AUTO_START_INFO verifyInfo{};
+            DWORD needed = 0;
+            if (::QueryServiceConfig2W(
+                    svc.Get(),
+                    SERVICE_CONFIG_DELAYED_AUTO_START_INFO,
+                    reinterpret_cast<LPBYTE>(&verifyInfo),
+                    sizeof(verifyInfo),
+                    &needed) &&
+                ((verifyInfo.fDelayedAutostart != FALSE) != (targetDelayed != FALSE))) {
+                return {false, ERROR_INVALID_DATA, L"Xác minh trạng thái khởi động trễ không khớp."};
+            }
+
+            backup.RecordChange(id, "service",
+                                (targetDelayed ? "DELAYED_AUTO_ON " : "DELAYED_AUTO_OFF ") + WideToUtf8(a.serviceName),
+                                true);
+            return {true, ERROR_SUCCESS, L"OK"};
+        }
+
+        case ActionKind::BrowserMemorySaver: {
+            bool hasChrome = false;
+            bool hasEdge = false;
+            DetectInstalledBrowsersCached(nullptr, hasChrome, hasEdge);
+            if (enable && !hasChrome && !hasEdge) {
+                return {false, ERROR_NOT_FOUND, L"Không tìm thấy trình duyệt Chrome hoặc Edge trên máy."};
+            }
+            constexpr const wchar_t* kChromePol = L"SOFTWARE\\Policies\\Google\\Chrome";
+            constexpr const wchar_t* kEdgePol = L"SOFTWARE\\Policies\\Microsoft\\Edge";
+            if (enable) {
+                if (hasChrome) {
+                    const OpResult r = WinRegistry::WriteDword(
+                        id, HKEY_LOCAL_MACHINE, kChromePol, L"HighEfficiencyModeEnabled", 1u);
+                    if (!r.ok) {
+                        return r;
+                    }
+                }
+                if (hasEdge) {
+                    const OpResult r1 = WinRegistry::WriteDword(
+                        id, HKEY_LOCAL_MACHINE, kEdgePol, L"SleepingTabsEnabled", 1u);
+                    if (!r1.ok) {
+                        return r1;
+                    }
+                    const OpResult r2 = WinRegistry::WriteDword(
+                        id, HKEY_LOCAL_MACHINE, kEdgePol, L"EfficiencyModeEnabled", 1u);
+                    if (!r2.ok) {
+                        return r2;
+                    }
+                }
+                return {true, ERROR_SUCCESS, L"OK"};
+            } else {
+                if (hasChrome || backup.GetRegOriginal(WinRegistry::MakeKeyId(HKEY_LOCAL_MACHINE, kChromePol, L"HighEfficiencyModeEnabled")).has_value()) {
+                    const OpResult r = RevertRegDwordAction(id, HKEY_LOCAL_MACHINE, kChromePol, L"HighEfficiencyModeEnabled", false, 0u);
+                    if (!r.ok) {
+                        return r;
+                    }
+                }
+                if (hasEdge || backup.GetRegOriginal(WinRegistry::MakeKeyId(HKEY_LOCAL_MACHINE, kEdgePol, L"SleepingTabsEnabled")).has_value()) {
+                    const OpResult r1 = RevertRegDwordAction(id, HKEY_LOCAL_MACHINE, kEdgePol, L"SleepingTabsEnabled", false, 0u);
+                    if (!r1.ok) {
+                        return r1;
+                    }
+                    const OpResult r2 = RevertRegDwordAction(id, HKEY_LOCAL_MACHINE, kEdgePol, L"EfficiencyModeEnabled", false, 0u);
+                    if (!r2.ok) {
+                        return r2;
+                    }
+                }
+                return {true, ERROR_SUCCESS, L"OK"};
+            }
+        }
     }
 
     return {false, ERROR_NOT_SUPPORTED, L"Không hỗ trợ loại thao tác này"};
 }
 
 OpResult ExecuteTweakDef(const TweakDef& def, bool enable, const HardwareSnapshot& hw) {
+    const HardwareProfile hwProfile = HardwareProfileDetector::GetCached();
     if (enable && IsNetworkDriverRiskTweak(def)) {
-        const HardwareProfile hwProfile = HardwareProfileDetector::GetCached();
         if (hwProfile.isWifiDriverLocked()) {
             BackupManager::Instance().LogError(
                 def.id,
@@ -7542,14 +8294,52 @@ OpResult ExecuteTweakDef(const TweakDef& def, bool enable, const HardwareSnapsho
         }
     }
 
-    if (enable &&
-        (def.id == "hw_disk_ssd_trim_on" ||
-         def.id == "hw_disk_nvme_write_cache" ||
-         def.id == "hw_disk_storport_idle_off") &&
-        hw.storageTypeKnown && !hw.isSystemSsd) {
+    if (enable && def.minRamGbForAuto > 0 && hw.ramTotalGB > 0.1 &&
+        hw.ramTotalGB < static_cast<double>(def.minRamGbForAuto) - 0.5) {
         BackupManager::Instance().LogError(
-            def.id, "SsdOnlyGuard", ERROR_NOT_SUPPORTED, "Blocked SSD-only disk tweak on non-SSD system drive");
+            def.id, "RamHardGate", ERROR_NOT_SUPPORTED,
+            "Blocked RAM-gated tweak on insufficient RAM (min=" + std::to_string(def.minRamGbForAuto) + "GB)");
+        return {false, ERROR_NOT_SUPPORTED, L"Dung lượng RAM không đáp ứng yêu cầu tối thiểu của tinh chỉnh này."};
+    }
+
+    if (enable && IsSsdOnlyTweakId(def.id) && hw.storageTypeKnown && !hw.isSystemSsd) {
+        BackupManager::Instance().LogError(
+            def.id, "SsdOnlyGuard", ERROR_NOT_SUPPORTED, "Blocked SSD-only tweak on non-SSD system drive");
         return {false, ERROR_NOT_SUPPORTED, L"Ổ hệ thống không phải SSD — Đã chặn để bảo vệ an toàn dữ liệu ổ đĩa."};
+    }
+
+    if (enable && def.id == "hw_cpu_min_throttle" && hwProfile.profile == HyperCoreMachineProfile::Laptop) {
+        BackupManager::Instance().LogError(
+            def.id, "LaptopThermalGate", ERROR_NOT_SUPPORTED, "Blocked PROCTHROTTLEMIN=100 on Laptop");
+        return {false, ERROR_NOT_SUPPORTED, L"Chỉ dành cho máy bàn (PC) để tránh nóng máy và hao pin trên Laptop."};
+    }
+
+    if (enable &&
+        (def.id == "hw_cpu_hybrid_pcore" ||
+         def.id == "hw_cpu_hetero_policy" ||
+         def.id == "hw_cpu_hetero_effect_ac") &&
+        !DynamicPriorityEngine::IsHybridCpuSupported()) {
+        return {false, ERROR_NOT_SUPPORTED, L"Chỉ áp dụng cho bộ xử lý kiến trúc nhân lai (P/E)."};
+    }
+
+    if (enable && def.id == "hw_cpu_intel_speed_shift_ac" && !IsIntelCpuSnapshot(hw)) {
+        return {false, ERROR_NOT_SUPPORTED, L"Chỉ áp dụng cho bộ xử lý Intel."};
+    }
+
+    if (enable) {
+        const OsEditionInfo osInfo = QueryOsEditionInfoCached();
+        if (def.id == "hw_gpu_hags" && osInfo.buildNumber > 0u && osInfo.buildNumber < 19041u) {
+            return {false, ERROR_NOT_SUPPORTED, L"Yêu cầu Windows 10 phiên bản 2004 trở lên."};
+        }
+        if (def.id == "hw_gpu_dx_global_opt" && osInfo.buildNumber > 0u && osInfo.buildNumber < 22621u) {
+            return {false, ERROR_NOT_SUPPORTED, L"Yêu cầu Windows 11 phiên bản 22H2 trở lên."};
+        }
+        if (osInfo.isWindowsHome && IsProOnlyGroupPolicyTweakId(def.id)) {
+            return {false, ERROR_NOT_SUPPORTED, L"Không áp dụng cho phiên bản Windows này"};
+        }
+        if (def.id == "ov_apps_office_perf_opt" && !IsOffice16PresentCached(nullptr)) {
+            return {false, ERROR_NOT_SUPPORTED, L"Không phát hiện Microsoft Office trên máy tính này."};
+        }
     }
 
     bool anyExecuted = false;
@@ -7628,6 +8418,13 @@ TweakViewItem BuildViewItemForDef(const TweakDef& def,
     item.minRamGbForAuto = def.minRamGbForAuto;
     item.gpuFilter = def.gpuFilter;
     item.icon = def.icon;
+    item.affects = def.affects;
+    item.safeSet = def.safeSet;
+    item.expertOnly = def.expertOnly;
+    item.requiresConfirmRevert = def.requiresConfirmRevert;
+    item.requiresNetProbe = def.requiresNetProbe;
+    item.addedInVersion = def.addedInVersion;
+    item.activeOutsideGate = false;
     item.applicable = true;
     item.lockedOnCurrentHardware = false;
     item.pendingReboot = false;
@@ -7651,6 +8448,40 @@ TweakViewItem BuildViewItemForDef(const TweakDef& def,
                 break;
             }
         }
+    }
+
+    // 0c. Wave 53 A2.1 Desktop-only guard for PROCTHROTTLEMIN = 100% (never force 100% min clock on Laptop!)
+    if (item.applicable && def.id == "hw_cpu_min_throttle" &&
+        hwProfile.profile == HyperCoreMachineProfile::Laptop) {
+        item.applicable = false;
+        item.compatPill = L"Chỉ dành cho PC (máy bàn)";
+    }
+
+    // 0d. Wave 53 A5 Intel CPU gate for Intel Speed Shift
+    if (item.applicable && def.id == "hw_cpu_intel_speed_shift_ac" && !IsIntelCpuSnapshot(hw)) {
+        item.applicable = false;
+        item.compatPill = L"Chỉ dành cho CPU Intel";
+    }
+
+    // 0e. Wave 53 A2.2 OS Build & Windows Home Edition gates
+    if (item.applicable) {
+        const OsEditionInfo osInfo = QueryOsEditionInfoCached();
+        if (def.id == "hw_gpu_hags" && osInfo.buildNumber > 0u && osInfo.buildNumber < 19041u) {
+            item.applicable = false;
+            item.compatPill = L"Cần Windows 10 2004 trở lên";
+        } else if (def.id == "hw_gpu_dx_global_opt" && osInfo.buildNumber > 0u && osInfo.buildNumber < 22621u) {
+            item.applicable = false;
+            item.compatPill = L"Cần Windows 11 22H2 trở lên";
+        } else if (osInfo.isWindowsHome && IsProOnlyGroupPolicyTweakId(def.id)) {
+            item.applicable = false;
+            item.compatPill = L"Không áp dụng cho phiên bản Windows này";
+        }
+    }
+
+    // 0f. Wave 53 A5 Microsoft Office 16.0 presence gate
+    if (item.applicable && def.id == "ov_apps_office_perf_opt" && !IsOffice16PresentCached(cache)) {
+        item.applicable = false;
+        item.compatPill = L"Không cài Microsoft Office";
     }
 
     // 1. GPU vendor filter compatibility
@@ -7677,34 +8508,34 @@ TweakViewItem BuildViewItemForDef(const TweakDef& def,
         }
     }
 
-    // 2. RAM threshold guard & SSD/CPU hardware applicability checks
-    if (def.id == "adv_mmagent_all_off" && hw.ramTotalGB > 0.1 && hw.ramTotalGB < 15.5) {
+    // 2. Wave 53 A2.2 HARD RAM threshold guard & SSD/Hybrid-CPU hardware applicability checks
+    if (def.minRamGbForAuto > 0 && hw.ramTotalGB > 0.1 &&
+        hw.ramTotalGB < static_cast<double>(def.minRamGbForAuto) - 0.5) {
         item.warnLowRam = true;
-        item.risk = TweakRisk::Advanced;
-        if (item.compatPill.empty()) {
-            item.compatPill = L"Cảnh báo RAM < 16GB";
+        item.applicable = false;
+        item.active = false;
+        if (def.id == "adv_mmagent_all_off") {
+            item.risk = TweakRisk::Advanced;
         }
-        item.confirmPrompt =
-            L"Lợi ích: Giảm tải CPU khi nén và gộp trang bộ nhớ nền.\n"
-            L"Rủi ro đánh đổi: Máy hiện có dưới 16 GB RAM, tắt nén bộ nhớ dễ gây tràn RAM hoặc văng ứng dụng khi mở nhiều cửa sổ cùng lúc.\n"
-            L"Bạn có chắc chắn muốn bật \"" + def.title + L"\" không?";
-    } else if (def.minRamGbForAuto > 0 && hw.ramTotalGB < static_cast<double>(def.minRamGbForAuto) - 0.8) {
-        item.warnLowRam = true;
         if (item.compatPill.empty()) {
-            item.compatPill = L"Chỉ từ " + std::to_wstring(def.minRamGbForAuto) + L"GB";
+            item.compatPill = L"Chỉ từ " + std::to_wstring(def.minRamGbForAuto) + L"GB RAM";
         }
         item.confirmPrompt =
             L"Lợi ích: Giảm thao tác xử lý bộ nhớ nền giúp cải thiện độ ổn định khung hình.\n"
-            L"Rủi ro đánh đổi: Máy có RAM thấp hơn mức khuyến nghị (" +
-            std::to_wstring(def.minRamGbForAuto) +
-            L" GB), bật mục này có thể làm giảm RAM trống khi chạy đa nhiệm.\n"
-            L"Bạn vẫn muốn tiếp tục?";
+            L"Rủi ro đánh đổi: Máy hiện có dưới " + std::to_wstring(def.minRamGbForAuto) +
+            L" GB RAM, tinh chỉnh này bị khóa để tránh tràn RAM hoặc văng ứng dụng.";
     }
 
-    if (item.applicable && hw.storageTypeKnown && !hw.isSystemSsd &&
-        (def.id == "hw_disk_ssd_trim_on" || def.id == "hw_disk_nvme_write_cache" || def.id == "hw_ram_fixed_pagefile")) {
+    if (item.applicable && hw.storageTypeKnown && !hw.isSystemSsd && IsSsdOnlyTweakId(def.id)) {
         item.applicable = false;
         item.compatPill = L"Chỉ dành cho SSD";
+    }
+
+    if (item.applicable &&
+        (def.id == "hw_cpu_hetero_policy" || def.id == "hw_cpu_hetero_effect_ac") &&
+        !DynamicPriorityEngine::IsHybridCpuSupported()) {
+        item.applicable = false;
+        item.compatPill = L"Chỉ dành cho CPU nhân lai";
     }
 
     if (item.applicable) {
@@ -7763,7 +8594,6 @@ TweakViewItem BuildViewItemForDef(const TweakDef& def,
     }
 
     if (!skipLiveProbes && item.applicable) {
-        const bool fastNoSubproc = (cache && cache->fastNoSubprocess);
         for (const auto& act : def.actions) {
             if (act.kind == ActionKind::GpuMsiMode) {
                 const bool hasPci = (cache && cache->valid)
@@ -7988,21 +8818,63 @@ TweakViewItem BuildViewItemForDef(const TweakDef& def,
                     item.compatPill = L"Không áp dụng cho máy này";
                     break;
                 }
-            } else if (act.kind == ActionKind::PowerCfgAc && def.gpuFilter == GpuVendorFilter::IntelOnly) {
-                GUID subG{};
-                GUID setG{};
-                std::wstring s1;
-                std::wstring s2;
-                DWORD probe = 0;
-                const bool readOk =
-                    ParsePowerGuidOrAlias(act.powerSubgroupGuid, subG, s1) &&
-                    ParsePowerGuidOrAlias(act.powerSettingGuid, setG, s2) &&
-                    (fastNoSubproc
-                         ? ReadAcPowerIndex(subG, setG, probe, cache)
-                         : ReadAcPowerIndexWithFallback(subG, setG, s1, s2, probe, cache));
-                if (!readOk) {
+            } else if (act.kind == ActionKind::PowerCfgAc || act.kind == ActionKind::PowerCfgDc) {
+                // Wave 53 A2.1: Probe EVERY PowerCfgAc/PowerCfgDc GUID live against the active scheme!
+                const bool isLaptop = (hwProfile.profile == HyperCoreMachineProfile::Laptop);
+                if (def.id == "adv_cpu_cstates_off" && isLaptop &&
+                    ContainsAsciiNoCaseW(act.powerSettingGuid, kGuidProcThrottleMinStr)) {
+                    continue; // PROCTHROTTLEMIN=100 is intentionally skipped on Laptop
+                }
+                const bool isDc = (act.kind == ActionKind::PowerCfgDc);
+                if (!ProbePowerCfgGuidExists(isDc, act.powerSubgroupGuid, act.powerSettingGuid, cache)) {
                     item.applicable = false;
-                    item.compatPill = L"Không hỗ trợ";
+                    item.compatPill = L"Máy không hỗ trợ thông số nguồn này";
+                    break;
+                }
+            } else if (act.kind == ActionKind::PowerOverlayAdaptive) {
+                if (!IsPowerOverlayApiAvailable()) {
+                    item.applicable = false;
+                    item.compatPill = L"Máy không hỗ trợ thông số nguồn này";
+                    break;
+                }
+            } else if (act.kind == ActionKind::AutoGameGpuPref) {
+                const bool hasSaved =
+                    !BackupManager::Instance().GetCustomOriginal("game_gpu_pref_paths").value_or("").empty();
+                if (DiscoverInstalledGameExePaths(cache).empty() && !hasSaved) {
+                    item.applicable = false;
+                    item.compatPill = L"Không phát hiện trò chơi cài sẵn";
+                    break;
+                }
+            } else if (act.kind == ActionKind::IntelBloatServicesSafe) {
+                const bool hasSaved =
+                    !BackupManager::Instance().GetCustomOriginal("intel_bloat_svcs").value_or("").empty();
+                if (DiscoverIntelBloatServices(cache).empty() && !hasSaved) {
+                    item.applicable = false;
+                    item.compatPill = L"Không cài trên máy";
+                    break;
+                }
+            } else if (act.kind == ActionKind::ServiceDelayedAutoStart) {
+                bool exists = false;
+                DWORD startType = SERVICE_DISABLED;
+                bool delayed = false;
+                (void)QueryServiceDelayedAutoStartState(act.serviceName, exists, startType, delayed, cache);
+                if (!exists) {
+                    item.applicable = false;
+                    item.compatPill = L"Không cài trên máy";
+                    break;
+                }
+                if (startType != SERVICE_AUTO_START) {
+                    item.applicable = false;
+                    item.compatPill = L"Dịch vụ đang chạy thủ công";
+                    break;
+                }
+            } else if (act.kind == ActionKind::BrowserMemorySaver) {
+                bool hasChrome = false;
+                bool hasEdge = false;
+                DetectInstalledBrowsersCached(cache, hasChrome, hasEdge);
+                if (!hasChrome && !hasEdge) {
+                    item.applicable = false;
+                    item.compatPill = L"Không cài Chrome / Edge";
                     break;
                 }
             }
@@ -8046,6 +8918,14 @@ TweakViewItem BuildViewItemForDef(const TweakDef& def,
         item.confirmPrompt =
             L"Lợi ích: Chuyển từ ngủ chờ hiện đại sang ngủ sâu truyền thống để tránh máy tự thức chạy nền.\n"
             L"Rủi ro đánh đổi: Cần khởi động lại máy để có hiệu lực và có thể thay đổi thời gian thức dậy từ chế độ ngủ.";
+    } else if (def.id == "hw_gpu_dx_global_opt") {
+        item.confirmPrompt =
+            L"Lợi ích: Bật tối ưu hiển thị cửa sổ và tần số quét biến thiên cho trò chơi hiện đại.\n"
+            L"Rủi ro đánh đổi: Lưu ý: có thể gây nhấp nháy ở một số game cũ; hệ thống sẽ hỏi xác nhận sau khi áp dụng để hoàn tác nhanh nếu cần.";
+    } else if (def.requiresConfirmRevert) {
+        item.confirmPrompt =
+            L"Lợi ích: " + def.description + L"\n"
+            L"Rủi ro đánh đổi: Tinh chỉnh hiển thị nâng cao có thể ảnh hưởng ổn định màn hình; hệ thống hỗ trợ đếm ngược xác nhận và tự hoàn tác nếu màn hình bất thường.";
     }
 
     if (item.confirmPrompt.empty()) {
@@ -8207,7 +9087,7 @@ void TweakEngine::InitializeInstant(const HardwareSnapshot& fastSnap) {
 
     for (const auto& def : defs_) {
         TweakViewItem item = BuildViewItemForDef(def, hw_, hwProfile, nullptr, true);
-        if (item.lockedOnCurrentHardware) {
+        if (item.lockedOnCurrentHardware || !item.applicable) {
             item.active = false;
             item.pendingReboot = false;
             items_.push_back(std::move(item));
@@ -8319,6 +9199,14 @@ bool TweakEngine::VerifyAllStatesFast() {
         fastCache.hasBgUpdaters = true;
         DiscoverSteamOverlayTargets(&fastCache, fastCache.steamInstalled, fastCache.steamLocalConfigPaths);
         fastCache.hasSteamOverlay = true;
+        fastCache.intelBloatSvcs = DiscoverIntelBloatServices(&fastCache);
+        fastCache.hasIntelBloatSvcs = true;
+        DetectInstalledBrowsersCached(nullptr, fastCache.hasChrome, fastCache.hasEdge);
+        fastCache.hasBrowserDetect = true;
+        fastCache.office16Present = IsOffice16PresentCached(nullptr);
+        fastCache.hasOffice16 = true;
+        fastCache.gameGpuExePaths = DiscoverInstalledGameExePaths(nullptr);
+        fastCache.hasGameGpuTargets = true;
     }
 
     std::vector<TweakViewItem> refreshed;
@@ -8332,15 +9220,27 @@ bool TweakEngine::VerifyAllStatesFast() {
         if (item.lockedOnCurrentHardware) {
             item.active = false;
             item.pendingReboot = false;
+            item.activeOutsideGate = false;
+            updatedCache.emplace(item.id, false);
+            refreshed.push_back(std::move(item));
+            continue;
+        }
+
+        if (!item.applicable) {
+            // Wave 53 A2.2: NEVER mark !applicable tweaks active or userEnabled;
+            // instead detect if the OS currently has it enabled outside its hardware/edition gate!
+            item.active = false;
+            item.pendingReboot = false;
+            bool outUsedCacheOnly = false;
+            const bool outRealState = QueryTweakDefRealState(def, hwCopy, &fastCache, &outUsedCacheOnly);
+            item.activeOutsideGate = (!outUsedCacheOnly && outRealState);
             updatedCache.emplace(item.id, false);
             refreshed.push_back(std::move(item));
             continue;
         }
 
         bool usedCacheOnly = false;
-        const bool realState = item.applicable
-                                   ? QueryTweakDefRealState(def, hwCopy, &fastCache, &usedCacheOnly)
-                                   : false;
+        const bool realState = QueryTweakDefRealState(def, hwCopy, &fastCache, &usedCacheOnly);
         const auto itEn = enabledMap.find(def.id);
 
         if (itEn != enabledMap.end()) {
@@ -8406,6 +9306,7 @@ bool TweakEngine::VerifyAllStatesFast() {
             for (size_t i = 0; i < refreshed.size(); ++i) {
                 if (items_[i].active != refreshed[i].active ||
                     items_[i].applicable != refreshed[i].applicable ||
+                    items_[i].activeOutsideGate != refreshed[i].activeOutsideGate ||
                     items_[i].lockedOnCurrentHardware != refreshed[i].lockedOnCurrentHardware ||
                     items_[i].pendingReboot != refreshed[i].pendingReboot ||
                     items_[i].risk != refreshed[i].risk ||
@@ -8505,7 +9406,8 @@ TweakOpSummary TweakEngine::SetTweakEnabled(const std::string& id, bool enable) 
         return summary;
     }
 
-    if (!item.applicable) {
+    auto& backup = BackupManager::Instance();
+    if (!item.applicable && (enable || (!item.activeOutsideGate && !backup.IsTweakUserEnabled(id)))) {
         summary.ok = false;
         summary.skippedCount = 1;
         summary.toastMessage = item.compatPill.empty()
@@ -8517,7 +9419,6 @@ TweakOpSummary TweakEngine::SetTweakEnabled(const std::string& id, bool enable) 
         return summary;
     }
 
-    auto& backup = BackupManager::Instance();
     const OpResult res = ExecuteTweakDef(def, enable, hw_);
 
     if (!res.ok) {
@@ -8558,6 +9459,7 @@ TweakOpSummary TweakEngine::SetTweakEnabled(const std::string& id, bool enable) 
     } else {
         backup.UnmarkTweakUserEnabled(id);
         item.active = false;
+        item.activeOutsideGate = false;
         item.pendingReboot = false;
     }
     SaveCurrentStateCacheLocked();
@@ -8587,14 +9489,15 @@ TweakOpSummary TweakEngine::ApplySafeProfile(ProgressCallback progress) {
     TweakOpSummary summary{};
     summary.totalCount = static_cast<int>(items_.size());
 
-    // STRICTLY ADDITIVE: never disable any already-enabled tweak regardless of risk/category/opt-in
+    // STRICTLY ADDITIVE: Wave 53 A1.1 — ONLY ever applies def.safeSet && def.affects == None!
     int targetTotal = 0;
     for (size_t i = 0; i < items_.size(); ++i) {
         const auto& item = items_[i];
         const auto& def = defs_[i];
         const bool hwLocked = item.lockedOnCurrentHardware ||
                               (IsNetworkDriverRiskTweak(def) && hwProfile.isWifiDriverLocked());
-        if (item.risk == TweakRisk::Safe && !item.optInOnly && item.applicable &&
+        if (def.safeSet && def.affects == TweakAffects::None && !def.expertOnly &&
+            item.risk == TweakRisk::Safe && !item.optInOnly && item.applicable &&
             !hwLocked && !item.warnLowRam && !item.active) {
             ++targetTotal;
         }
@@ -8606,7 +9509,8 @@ TweakOpSummary TweakEngine::ApplySafeProfile(ProgressCallback progress) {
         const auto& def = defs_[i];
         const bool hwLocked = item.lockedOnCurrentHardware ||
                               (IsNetworkDriverRiskTweak(def) && hwProfile.isWifiDriverLocked());
-        if (item.risk != TweakRisk::Safe || item.optInOnly || !item.applicable ||
+        if (!def.safeSet || def.affects != TweakAffects::None || def.expertOnly ||
+            item.risk != TweakRisk::Safe || item.optInOnly || !item.applicable ||
             hwLocked || item.warnLowRam) {
             continue;
         }
@@ -8856,7 +9760,7 @@ bool TweakEngine::WriteAuditLog() const {
 
     const HardwareProfile hwProfile = HardwareProfileDetector::GetCached();
     std::ostringstream oss;
-    oss << "=== VOLT v3.0 TweakEngine Audit Log (Phase 37) ===\n";
+    oss << "=== VOLT v3.1 TweakEngine Audit Log (Wave 53) ===\n";
     oss << "Hardware Profile : " << WideToUtf8(hw_.adaptiveSummary) << "\n";
     oss << "Machine Profile  : " << HardwareProfileDetector::ProfileAuditName(hwProfile.profile)
         << " (" << WideToUtf8(hwProfile.chassisLabel)
@@ -8900,9 +9804,14 @@ bool TweakEngine::WriteAuditLog() const {
             << " | applicable=" << (item.applicable ? "true" : "false")
             << " | hwLocked=" << (item.lockedOnCurrentHardware ? "true" : "false")
             << " | active=" << (item.active ? "true" : "false")
+            << " | activeOutsideGate=" << (item.activeOutsideGate ? "true" : "false")
             << " | risk=" << static_cast<int>(item.risk)
             << " | optIn=" << (item.optInOnly ? "1" : "0")
             << " | minRam=" << item.minRamGbForAuto
+            << " | affects=" << FormatTweakAffects(item.affects)
+            << " | safeSet=" << (item.safeSet ? "true" : "false")
+            << " | expertOnly=" << (item.expertOnly ? "true" : "false")
+            << " | addedInVersion=" << item.addedInVersion
             << "\n";
     }
 
@@ -8998,6 +9907,371 @@ OpResult TweakEngine::RestartActiveWifiAdapterSync() {
     }
 
     return {true, ERROR_SUCCESS, L"Đã khởi động lại bộ điều hợp Wi-Fi và áp dụng cấu hình mới."};
+}
+
+// ============================================================================
+// Wave 53 Part A: Authoritative Classification, PowerCfg Audit & Baseline IDs
+// ============================================================================
+
+void ApplyWave53ClassificationToList(std::vector<TweakDef>& list) {
+    static const std::unordered_set<std::string> kBootOnlyIds = {
+        "adv_aux_drivers_start4",
+        "adv_ai_aux_drivers_deep_start4",
+        "adv_modern_standby_off",
+        "ov_lat_dynamictick",
+        "adv_bcd_tsc_enhanced",
+        "adv_bcd_lowlat_clean",
+        "adv_hyperv_off",
+        "adv_vbs_hvci",
+        "adv_sec_vbs_hvci_off",
+        "adv_spectre_mitigation",
+        "adv_cfg_sehop_off",
+        "adv_credential_guard_off",
+        "adv_dma_guard_off",
+        "adv_fast_startup",
+        "adv_verbose_boot",
+    };
+
+    static const std::unordered_set<std::string> kStorageOnlyIds = {
+        "hw_disk_storage_msi",
+        "adv_nvme_extreme_io",
+        "hw_disk_nvme_ahci_ac",
+        "hw_disk_write_cache_flush_off",
+        "hw_disk_storport_idle_off",
+        "adv_ai_nvme_pcie_ac_deep",
+        "adv_ai_kernel_io_fast",
+        "hw_disk_nvme_write_cache",
+        "adv_pagefile_disable",
+        "hw_ram_fixed_pagefile",
+        "hw_ram_paging_exec",
+        "hw_ram_compression",
+        "adv_mmagent_all_off",
+        "hw_disk_hibernate",
+        "hw_disk_lastaccess",
+        "hw_disk_8dot3",
+        "hw_disk_memusage",
+        "hw_disk_ntfs_mft_nocomp",
+        "hw_disk_ssd_trim_on",
+        "hw_ram_boottrace_ssd",
+    };
+
+    static const std::unordered_set<std::string> kDisplayIds = {
+        "hw_gpu_mpo",
+        "hw_gpu_hags",
+        "hw_gpu_tdr",
+        "hw_gpu_intel_psr_dpst",
+        "adv_dwm_flip_latency",
+        "adv_gpu_preemption_global",
+        "adv_gpu_interrupt_affinity",
+        "hw_gpu_dxgkrnl_lowlat",
+        "adv_ai_dxg_sched_lowlat",
+        "hw_gpu_dx_global_opt",
+        "hw_gpu_intel_perf",
+        "hw_gpu_nv_dpc",
+        "hw_gpu_nv_telemetry",
+        "hw_gpu_nv_powermizer",
+        "hw_gpu_nv_pstate",
+        "hw_gpu_nv_lowlat_deep",
+        "hw_gpu_nv_shader_cache",
+        "hw_gpu_nv_drs_profile",
+        "hw_gpu_amd_ulps",
+        "hw_gpu_amd_deepsleep",
+        "hw_gpu_amd_stutter",
+        "hw_gpu_amd_telemetry",
+        "hw_gpu_amd_delag_deep",
+    };
+
+    static const std::unordered_set<std::string> kSafeSetAllowlist = {
+        // Overview — Core (safe performance/bloat/gaming UX only; never alters user taskbar/snap layout)
+        "ov_core_tips",
+        "ov_core_start_rec",
+        "ov_core_start_web",
+        "ov_core_win_anim",
+        "ov_core_menu_delay",
+        "ov_core_feeds",
+        "ov_core_transparency",
+        "ov_core_autoplay",
+        "ov_core_game_mode",
+        "ov_core_dwm_light",
+        "ov_audio_ducking_off",
+        // Overview — Privacy (safe non-breaking telemetry/ads/sync cleanup)
+        "ov_priv_telemetry",
+        "ov_priv_ad_id",
+        "ov_priv_activity",
+        "ov_priv_typing",
+        "ov_priv_feedback",
+        "ov_priv_settingsync",
+        "ov_priv_lockscreen",
+        "ov_priv_tailored",
+        "ov_priv_cloud_search",
+        "ov_priv_track_progs",
+        "ov_priv_online_speech",
+        "ov_priv_copilot_recall_lock",
+        "ov_priv_diag_policy_hard",
+        // Overview — Apps (never disables OneDrive sync in SafeSet)
+        "ov_apps_bg",
+        "ov_apps_silent_install",
+        "ov_apps_gamedvr",
+        "ov_apps_edge_startup",
+        "ov_apps_edge_bg",
+        "ov_apps_scoobe",
+        "ov_apps_assistant",
+        "ov_apps_widgets",
+        "ov_apps_settings_ads",
+        "ov_apps_store_auto_dl",
+        "ov_apps_browser_bg_off",
+        "ov_gpu_overlays_off",
+        "ov_apps_game_gpu_pref_auto",
+        "ov_apps_office_perf_opt",
+        "ov_apps_browser_memory_saver",
+        // Overview — Latency (A5.2 explicitly includes ov_lat_fso_off & ov_lat_sys_resp=10!)
+        "ov_lat_mouse_accel",
+        "ov_lat_accessibility",
+        "ov_lat_win32_prio",
+        "ov_lat_sys_resp",
+        "ov_lat_kill_timeout",
+        "ov_lat_touchpad",
+        "ov_lat_fso_off",
+        "ov_lat_raw_input_curve",
+        "ov_lat_kbd_repeat_fast",
+        // Overview — Services (safe reversible non-Office services + v3.1 SafeSet)
+        "ov_svc_diag_wer",
+        "ov_svc_vmware",
+        "ov_svc_intel",
+        "ov_svc_maps_loc",
+        "ov_svc_fax_demo",
+        "ov_svc_remote_media",
+        "ov_svc_intel_bloat_safe",
+        "ov_svc_wsearch_delayed",
+        // Hardware — CPU (safe AC-only reversible tuning + v3.1 SafeSet)
+        "hw_cpu_power_throttle",
+        "hw_cpu_boost_mode",
+        "hw_cpu_int_steer",
+        "hw_cpu_cooling_active",
+        "hw_cpu_perf_inc_dec",
+        "hw_cpu_games_mmcss",
+        "hw_cpu_idle_check",
+        "hw_cpu_boost_pol",
+        "hw_cpu_hetero_policy",
+        "hw_cpu_epp",
+        "hw_cpu_tstate_off",
+        "hw_cpu_load_threshold",
+        "hw_cpu_energy_est_off",
+        "hw_cpu_hetero_effect_ac",
+        "hw_cpu_intel_speed_shift_ac",
+        "hw_cpu_power_overlay_adaptive",
+        // Hardware — GPU non-display MMCSS only
+        "hw_gpu_mmcss_games_deep",
+        // Hardware — RAM safe cache/policy tweaks
+        "hw_ram_large_cache",
+        "hw_ram_clear_pagefile",
+        "hw_ram_unload_dll",
+        "hw_ram_io_lock",
+        "hw_ram_icon_cache",
+        "hw_ram_mmcss_alwayson",
+        // Hardware — Disk safe non-storage-driver tweaks
+        "hw_disk_idle_off",
+        "hw_disk_defrag_task",
+        // Advanced — Safe instant reversible non-boot/non-net/non-display/non-audio tweaks
+        "adv_end_task",
+        "adv_device_meta",
+        "adv_crash_dump",
+        "adv_sensors",
+        "adv_insider_lock",
+        "adv_wer_reg",
+        "adv_telemetry_tasks",
+        "adv_appcompat",
+        "adv_cloud_clipboard",
+        "adv_remote_assist",
+        "adv_cloud_content",
+        "adv_logon_acrylic",
+        "adv_kill_svc_timeout",
+        "adv_low_disk_warn",
+        "adv_rtc_wake",
+        "adv_uwp_away_delay",
+        "adv_dwm_compose_lowlat",
+        "adv_csrss_input_resp",
+        "adv_startup_delay_zero",
+        "adv_sched_tasks_ultra",
+        "adv_ai_prelaunch_search_strip",
+    };
+
+    for (auto& def : list) {
+        if (def.addedInVersion.empty()) {
+            def.addedInVersion = "baseline";
+        }
+        def.affects = TweakAffects::None;
+        def.safeSet = false;
+        def.expertOnly = false;
+        def.requiresConfirmRevert = false;
+        def.requiresNetProbe = false;
+
+        if (def.id == "hw_gpu_msi") {
+            def.affects = TweakAffects::Boot | TweakAffects::Display;
+            def.expertOnly = true;
+            def.requiresConfirmRevert = true;
+        } else if (def.id == "adv_nic_msi_mode" || def.id == "adv_usb_hub_ac_lan_only") {
+            def.affects = TweakAffects::Boot | TweakAffects::Network;
+            def.expertOnly = true;
+            def.requiresNetProbe = true;
+        } else if (kBootOnlyIds.count(def.id) > 0u) {
+            def.affects = TweakAffects::Boot;
+            def.expertOnly = true;
+        } else if (kStorageOnlyIds.count(def.id) > 0u) {
+            def.affects = TweakAffects::Storage;
+            def.expertOnly = true;
+        } else if (def.id == "ov_svc_spooler" || def.id == "ov_svc_smartcard") {
+            // Wave 53 A6: Office-protected services converted to safe DelayedAutoStart, Expert-only
+            def.affects = TweakAffects::None;
+            def.expertOnly = true;
+        } else if (kDisplayIds.count(def.id) > 0u) {
+            def.affects = TweakAffects::Display;
+            def.requiresConfirmRevert = true;
+        } else if (def.id == "ov_audio_enhance_spatial_off" || def.id == "net_sys_resp_zero") {
+            def.affects = TweakAffects::Audio;
+        } else if ((def.id.rfind("net_", 0) == 0 && def.id != "net_sys_resp_zero") ||
+                   def.id == "adv_mmcss_net_unthrottle" ||
+                   def.id == "adv_sec_firewall_off" ||
+                   def.id == "ov_svc_ssdp_off") {
+            def.affects = TweakAffects::Network;
+            def.requiresNetProbe = true;
+        }
+
+        if (kSafeSetAllowlist.count(def.id) > 0u) {
+            def.safeSet = true;
+        }
+
+        // Fail-safe invariant: NEVER allow safeSet on any Boot/Storage/Display/Network/Audio/expertOnly/reboot/optIn/non-Safe tweak!
+        if (def.affects != TweakAffects::None ||
+            def.expertOnly ||
+            def.requiresReboot ||
+            def.optInOnly ||
+            def.risk != TweakRisk::Safe) {
+            def.safeSet = false;
+        }
+    }
+}
+
+std::vector<PowerCfgGuidAuditEntry> TweakEngine::AuditAllPowerCfgGuidsSync() const {
+    std::vector<TweakDef> defsCopy;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        defsCopy = defs_;
+    }
+
+    BatchQueryCache cache{};
+    cache.valid = true;
+    cache.fastNoSubprocess = true;
+    cache.hasActiveScheme = ReadActivePowerSchemeGuid(cache.activeScheme, nullptr);
+
+    std::vector<PowerCfgGuidAuditEntry> entries;
+    for (const auto& def : defsCopy) {
+        for (const auto& act : def.actions) {
+            if (act.kind != ActionKind::PowerCfgAc && act.kind != ActionKind::PowerCfgDc) {
+                continue;
+            }
+            GUID subG{};
+            GUID setG{};
+            std::wstring subCanon;
+            std::wstring setCanon;
+            PowerCfgGuidAuditEntry e{};
+            e.tweakId = def.id;
+            if (ParsePowerGuidOrAlias(act.powerSubgroupGuid, subG, subCanon) &&
+                ParsePowerGuidOrAlias(act.powerSettingGuid, setG, setCanon)) {
+                e.subgroupGuid = subCanon;
+                e.settingGuid = setCanon;
+                e.existsOnActiveScheme = ProbePowerCfgGuidExists(
+                    act.kind == ActionKind::PowerCfgDc, act.powerSubgroupGuid, act.powerSettingGuid, &cache);
+            } else {
+                e.subgroupGuid = act.powerSubgroupGuid;
+                e.settingGuid = act.powerSettingGuid;
+                e.existsOnActiveScheme = false;
+            }
+            entries.push_back(std::move(e));
+        }
+    }
+    return entries;
+}
+
+const std::vector<std::string>& TweakEngine::GetBaseline267TweakIds() {
+    static const std::vector<std::string> kBaseline267 = {
+        // Overview (88)
+        "ov_core_tips", "ov_core_start_rec", "ov_core_start_web", "ov_core_notif_center",
+        "ov_core_win_anim", "ov_core_menu_delay", "ov_core_taskbar_left", "ov_core_snap_assist",
+        "ov_core_show_ext", "ov_core_feeds", "ov_core_transparency", "ov_core_autoplay",
+        "ov_core_game_mode", "ov_core_dwm_light", "ov_audio_enhance_spatial_off", "ov_audio_ducking_off",
+        "ov_priv_telemetry", "ov_priv_ad_id", "ov_priv_activity", "ov_priv_location",
+        "ov_priv_typing", "ov_priv_feedback", "ov_priv_settingsync", "ov_priv_lockscreen",
+        "ov_priv_tailored", "ov_priv_cloud_search", "ov_priv_track_progs", "ov_priv_online_speech",
+        "ov_priv_copilot_recall_lock", "ov_priv_diag_policy_hard",
+        "ov_apps_bg", "ov_apps_silent_install", "ov_apps_gamedvr", "ov_apps_edge_startup",
+        "ov_apps_edge_bg", "ov_apps_onedrive", "ov_apps_scoobe", "ov_apps_assistant",
+        "ov_apps_widgets", "ov_apps_settings_ads", "ov_apps_store_auto_dl", "ov_apps_browser_bg_off",
+        "ov_apps_hw_accel_off", "ov_gpu_overlays_off", "ov_apps_bg_updaters_off", "ov_apps_steam_overlay_off",
+        "ov_lat_timer", "ov_lat_dynamictick", "ov_lat_mouse_accel", "ov_lat_mouse_queue",
+        "ov_lat_kbd_queue", "ov_lat_accessibility", "ov_lat_win32_prio", "ov_lat_sys_resp",
+        "ov_lat_kill_timeout", "ov_lat_touchpad", "ov_lat_fso_off", "ov_lat_raw_input_curve",
+        "ov_lat_kbd_repeat_fast",
+        "ov_svc_svchost", "ov_svc_diag_wer", "ov_svc_sysmain", "ov_svc_vmware",
+        "ov_svc_intel", "ov_svc_maps_loc", "ov_svc_fax_demo", "ov_svc_remote_media",
+        "ov_svc_pcasvc", "ov_svc_dps", "ov_svc_spooler", "ov_svc_smartcard",
+        "ov_svc_xbox", "ov_svc_peruser_lock", "ov_svc_aux_bg_cut", "ov_svc_wsearch_off",
+        "ov_oem_dell_bloat", "ov_oem_hp_bloat", "ov_oem_lenovo_bloat", "ov_oem_asus_bloat",
+        "ov_oem_other_bloat", "ov_svc_inventory_off", "ov_svc_whesvc_off", "ov_svc_ssdp_off",
+        "ov_svc_smphost_off", "ov_svc_nvagent_off", "ov_svc_install_manual", "ov_oem_intel_gfx_app",
+        "ov_shell_crossdevice_off",
+        // Hardware (73)
+        "hw_cpu_power_throttle", "hw_cpu_unpark", "hw_cpu_boost_mode", "hw_cpu_int_steer",
+        "hw_cpu_cooling_active", "hw_cpu_min_throttle", "hw_cpu_perf_inc_dec", "hw_cpu_cp_inc_dec",
+        "hw_cpu_ultimate_plan", "hw_cpu_games_mmcss", "hw_cpu_idle_check", "hw_cpu_boost_pol",
+        "hw_cpu_hetero_policy", "hw_cpu_epp", "hw_cpu_tstate_off", "hw_cpu_load_threshold",
+        "hw_cpu_battery_saver_30", "hw_cpu_energy_est_off", "hw_cpu_boost_policy_rocket",
+        "hw_cpu_cp_concurrency_ac", "hw_cpu_hetero_effect_ac", "hw_cpu_hybrid_pcore", "hw_cpu_latency_hints_deep",
+        "hw_gpu_hags", "hw_gpu_mpo", "hw_gpu_tdr", "hw_gpu_msi",
+        "hw_gpu_pcie_aspm", "hw_gpu_intel_perf", "hw_gpu_nv_dpc", "hw_gpu_nv_telemetry",
+        "hw_gpu_nv_powermizer", "hw_gpu_nv_pstate", "hw_gpu_amd_ulps", "hw_gpu_amd_deepsleep",
+        "hw_gpu_amd_stutter", "hw_gpu_amd_telemetry", "hw_gpu_mmcss_games_deep", "hw_gpu_dxgkrnl_lowlat",
+        "hw_gpu_intel_psr_dpst", "hw_gpu_nv_lowlat_deep", "hw_gpu_amd_delag_deep", "hw_gpu_nv_shader_cache",
+        "hw_gpu_dx_global_opt", "hw_gpu_nv_drs_profile",
+        "hw_ram_compression", "hw_ram_paging_exec", "hw_ram_large_cache", "hw_ram_clear_pagefile",
+        "hw_ram_unload_dll", "hw_ram_prefetch", "hw_ram_io_lock", "hw_ram_icon_cache",
+        "hw_ram_paging_combine", "hw_ram_mmcss_alwayson", "hw_ram_boottrace_ssd", "hw_ram_fixed_pagefile",
+        "hw_disk_lastaccess", "hw_disk_8dot3", "hw_disk_memusage", "hw_disk_hibernate",
+        "hw_disk_wsearch", "hw_disk_usb_suspend", "hw_disk_idle_off", "hw_disk_defrag_task",
+        "hw_disk_storage_msi", "hw_disk_nvme_ahci_ac", "hw_disk_ntfs_mft_nocomp", "hw_disk_ssd_trim_on",
+        "hw_disk_nvme_write_cache", "hw_usb_epm_off", "hw_disk_storport_idle_off", "hw_disk_write_cache_flush_off",
+        // Network (33)
+        "net_qos", "net_netbios", "net_llmnr", "net_wpad",
+        "net_smbv1", "net_max_user_port", "net_timed_wait", "net_ipv4_teredo",
+        "net_ncsi", "net_no_crawling", "net_pmtu_wol", "net_mdns",
+        "net_webclient_limit", "net_nagle", "net_throttling_idx", "net_wifi_power_ac",
+        "net_p2p_do", "net_tcp_heuristics", "net_tcp_autotune", "net_tcp_rss",
+        "net_tcp_rsc", "net_tcp_ts_ecn", "net_dns_cache", "net_lanman_buf",
+        "net_afd_buf", "net_tcp_sack_fast_rec", "net_tcp_tcb_hash_scale", "net_sys_resp_zero",
+        "net_lan_eee_intmod_flow_off", "net_ipv6_tunnels_off", "net_wifi_adv_opt", "net_lan_lso_green_off",
+        "net_virtual_adapters_off",
+        // Advanced (73)
+        "adv_end_task", "adv_fast_startup", "adv_device_meta", "adv_maint_wake",
+        "adv_crash_dump", "adv_wu_drivers", "adv_wu_no_reboot", "adv_sensors",
+        "adv_insider_lock", "adv_wer_reg", "adv_telemetry_tasks", "adv_appcompat",
+        "adv_cloud_clipboard", "adv_remote_assist", "adv_autologger_diag", "adv_cloud_content",
+        "adv_logon_acrylic", "adv_kill_svc_timeout", "adv_verbose_boot", "adv_low_disk_warn",
+        "adv_biometric", "adv_rtc_wake", "adv_uwp_away_delay", "adv_hyperv_off",
+        "adv_vbs_hvci", "adv_spectre_mitigation", "adv_cfg_sehop_off", "adv_smartscreen_off",
+        "adv_uac_minimal", "adv_defender_realtime_policy", "adv_exploit_guard_off", "adv_credential_guard_off",
+        "adv_dma_guard_off", "adv_pagefile_disable", "adv_mmagent_all_off", "adv_kernel_pool_opt",
+        "adv_worker_threads_opt", "adv_bcd_tsc_enhanced", "adv_cpu_cstates_off", "adv_nic_msi_mode",
+        "adv_dpc_distribute_timers", "adv_win32_prio_extreme", "adv_mmcss_net_unthrottle", "adv_gpu_preemption_global",
+        "adv_dwm_flip_latency", "adv_nvme_extreme_io", "adv_timer_coalesce_off", "adv_etw_autologger_deep",
+        "adv_sched_tasks_ultra", "adv_aux_drivers_start4", "adv_usb_hub_ac_lan_only", "adv_dwm_compose_lowlat",
+        "adv_csrss_input_resp", "adv_bcd_lowlat_clean", "adv_sec_vbs_hvci_off", "adv_sec_defender_rt_off",
+        "adv_sec_wu_services_off", "adv_sec_firewall_off", "adv_gpu_interrupt_affinity", "adv_startup_delay_zero",
+        "adv_ai_process_strip_deep", "adv_ai_etw_trace_ultra", "adv_ai_cpu_throttling_hidden", "adv_ai_dxg_sched_lowlat",
+        "adv_ai_mmcss_games_ultra", "adv_ai_nvme_pcie_ac_deep", "adv_ai_kernel_io_fast", "adv_ai_defender_tasks_off",
+        "adv_ai_aux_drivers_deep_start4", "adv_ai_prelaunch_search_strip", "adv_ifeo_game_prio", "adv_fth_off",
+        "adv_modern_standby_off",
+    };
+    return kBaseline267;
 }
 
 } // namespace volt

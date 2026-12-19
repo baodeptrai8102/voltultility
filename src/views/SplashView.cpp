@@ -281,7 +281,7 @@ void SplashView::StartBootSequence() noexcept {
         bundleProgress_.phase = BundlePhase::Scanning;
         bundleProgress_.hadBundleDir = false;
         bundleProgress_.doneAndCleanedUp = false;
-        bundleProgress_.statusText = L"Đang khởi tạo VOLT Engine v3.0...";
+        bundleProgress_.statusText = std::wstring(L"Đang khởi tạo ") + kAppFullTitle + L"...";
 
         msProgress_ = MicrosoftBootstrapProgress{};
         msProgress_.currentPhase = MsBootstrapPhase::Checking;
@@ -681,7 +681,7 @@ void SplashView::Render(const UiResources& ui, const D2D1_RECT_F& bounds) {
         BrandAssets::DrawLogo(ui, logoRect, 10.0f);
     }
 
-    // 5. Brand Lockup (y = 398): VOLT (28px Bold) + Engine (28px SemiBold) + v3.0 pill + wide-tracked subtitle
+    // 5. Brand Lockup (y = 398): VOLT (28px Bold) + Engine (28px SemiBold) + kAppVersion pill + wide-tracked subtitle
     {
         constexpr float kWordGap = 7.0f;
         constexpr float kPillGap = 10.0f;
@@ -796,7 +796,7 @@ void SplashView::Render(const UiResources& ui, const D2D1_RECT_F& bounds) {
             } else {
                 // Launch 2+ clean startup after setup_deps\ deleted (ZERO missing-folder / network warnings)
                 if (displayProgress_ < 0.35f) {
-                    statusLine = L"Đang khởi tạo VOLT Engine v3.0...";
+                    statusLine = std::wstring(L"Đang khởi tạo ") + kAppFullTitle + L"...";
                 } else if (displayProgress_ < 0.85f) {
                     statusLine = L"Đang xác minh môi trường hệ thống...";
                 } else {

@@ -111,3 +111,47 @@
 | **Tiến độ áp dụng (Nét đứt -> Nét liền)** | Theo từng bước thực thi thật từ Worker | `EaseInOutCubic` (`220ms`/bước) | Phản ánh đúng bước hoàn tất thực tế, không chạy giả |
 | **Chấm tiến trình tan dần** | `700ms` (so le `stagger` theo chỉ số) | `EaseOutCubic` | Hết `700ms` toàn bộ vùng ngủ hẳn, `0.0% CPU Idle` |
 - **Bắt buộc kỹ thuật:** Cache 1 lần toàn bộ `ID2D1PathGeometry` (đường sơ đồ, 9 glyph, vòng cung) và tạo lại khi `OnDiscardDeviceResources()`; chỉ vẽ lại khi có sự kiện hover / chọn / animation; chữ trong vùng cuộn dùng `D2D1_DRAW_TEXT_OPTIONS_NO_SNAP` (`>= 12px`); cuộn dùng `SmoothScrollController::OnWheelNotches`; mọi đo đạc Win32 / I/O chạy trên Worker Thread; **0 timer poll nền, 0 animation lặp vô hạn, 0 `PushLayer(`**.
+
+---
+
+## 7. Chẩn đoán — Sức khỏe máy & Linh kiện (Wave 53 v3.1)
+
+### 7.1 Vị trí điều hướng (Giữ nguyên 8 tab Bottom Dock)
+- **KHÔNG thêm tab mới trên Floating Bottom Dock** (giữ nguyên đúng **8 tab** hiện có).
+- Thêm nhóm sidebar **`Chẩn đoán`** ở cuối thanh bên của `TweaksView` với **2 mục sub-view**:
+  1. **`Sức khỏe máy`** (`HealthCheckSubView` — ID `page_health_check`, gắn chip **`Mới`** theo `AppStateManager` trên bản nâng cấp v3.0 -> v3.1).
+  2. **`Linh kiện`** (`InventorySubView` — ID `page_hardware_inventory`, gắn chip **`Mới`**).
+- Toàn bộ thao tác quét WMI / SMART / NVMe / Event Log / ICMP / I/O đều chạy trên Worker Thread có hủy (`std::atomic<bool> cancelFlag`) và **100% chỉ đọc** ở chế độ kiểm tra mặc định.
+
+### 7.2 Bố cục `HealthCheckSubView` — Kiểm tra Sức khỏe máy (Blueprint 2 cột)
+- **TUYỆT ĐỐI KHÔNG chấm điểm số ảo** (cấm vòng tròn `92/100`, cấm xếp hạng sao/A+, cấm số liệu bịa đặt; cảm biến không đọc được phải ghi rõ lý do bằng tiếng Việt tự nhiên).
+- **Hàng trên (Top Summary Strip):**
+  - Câu tóm tắt đời thường theo dữ liệu thật (ví dụ: `"Máy ổn định, có 1 mục cần chú ý về dung lượng ổ đĩa"`), kèm dòng xu hướng so với các lần quét trước (`config/health_history.json`, tối đa 10 bản ghi, so sánh mốc thời gian — không dùng timer nền).
+  - Nút hành động: **`Kiểm tra lại`** (hỗ trợ **`Hủy`** khi đang chạy) và **`Xuất báo cáo chẩn đoán`** (`.html` nền sáng + `.txt` đã lọc sạch PII).
+- **Cột trái (~36% rộng): Danh sách 9 thành phần hệ thống** (`Ổ đĩa`, `Pin`, `Bộ nhớ RAM`, `Nhiệt độ`, `Độ ổn định`, `Trình điều khiển`, `Khởi động`, `Mạng`, `Bảo mật`).
+  - Mỗi hàng dùng **glyph vector Direct2D cache sẵn** (0 biểu tượng tia sét) và **mã hóa 4 trạng thái bằng NÉT VẼ + NHÃN CHỮ** (không phụ thuộc màu đơn thuần):
+    | Trạng thái (`HealthState`) | Biểu đạt nét vẽ | Token màu (`W53_HEALTH_*`) | Nhãn chữ bắt buộc |
+    |---|---|---|---|
+    | `Good` | Vòng liền `2.0px` + dấu kiểm | `W53_HEALTH_OK` | `Ổn định` |
+    | `Attention` | Cung liền bán phần `2.0px` | `W53_HEALTH_WARN` | `Cần chú ý` |
+    | `ActionNeeded` | Vòng nét đứt `2.0px` + chấm cảnh báo | `W53_HEALTH_CRIT` | `Nên xử lý` |
+    | `Unreadable` | Nét mảnh `1.0px` mờ | `W53_HEALTH_UNKNOWN` | `Không đọc được` |
+- **Cột phải (~64% rộng): Ngăn chi tiết thành phần đang chọn** (trượt ngang mượt `<= 300ms` theo `EaseOutCubic`, dùng `PushAxisAlignedClip` + `D2D1_DRAW_TEXT_OPTIONS_NO_SNAP`):
+  - **Giải thích đời thường** (tiếng Việt dễ hiểu, không lộ mã lỗi thô hoặc khóa Registry) hoặc lý do trung thực nếu `Unreadable`.
+  - **Bảng bằng chứng đo thật (`HealthEvidenceRow`):** 3 cột (`Thông số` | `Đo được` | `Ngưỡng tham chiếu`) với kẻ ngang mảnh `W53_SPEC_DIVIDER`.
+  - **Cụm chip gợi ý hành động (C3):** chỉ mở đúng công cụ liên quan (`Mở Dọn rác`, `Mở Khởi động`, `Mở Sửa lỗi`) hoặc nhãn `Lời khuyên` — **không tự ý sửa máy khi người dùng chưa yêu cầu**.
+
+### 7.3 Bố cục `InventorySubView` — Chi tiết Linh kiện & Bài kiểm tra nhanh (Typography Spec-Sheet)
+- **Phong cách Spec-Sheet kỹ thuật nền sáng** (dùng token `W53_SPEC_KEY_TEXT`, `W53_SPEC_DIVIDER`, `W53_SPEC_GROUP_BG`, nền trắng–xanh băng, **KHÔNG lưới thẻ iOS**, **KHÔNG `PushLayer`**):
+  - **Hàng trên:** Tiêu đề, nút **`Quét lại`** (có `Hủy`), **`Sao chép thông số`** (đã lọc sạch PII qua `SafetyNetEngine::ScrubPiiText`: ẩn Serial, MAC, tên máy, tên người dùng, đường dẫn người dùng) và **`Xuất báo cáo`**.
+  - **Thân Spec-Sheet cuộn mượt (`SmoothScrollController::OnWheelNotches`):** hiển thị tối đa **11 nhóm thông số thật** (`CPU`, `RAM` — giải mã JEDEC & cảnh báo XMP, `GPU` — tất cả GPU thật gồm dual-GPU, `Ổ cứng & Phân vùng`, `Pin` — **chỉ hiện khi máy có pin**, `Màn hình`, `Bo mạch & BIOS`, `Mạng` — không lộ MAC, `Âm thanh & Thiết bị ngoại vi`, `Windows`, `Trình điều khiển lõi`).
+  - **Dải Bài kiểm tra nhanh (C4 — gọn ở cuối hoặc thanh thao tác chuyên biệt, chỉ chạy khi bấm):**
+    1. **Loa Trái / Phải:** phát âm thanh nhẹ kênh đơn (`waveOutOpen`, dừng tức thì khi bấm hủy).
+    2. **Điểm chết màn hình:** mở modal toàn màn hình chu kỳ màu cơ bản (`Đen / Trắng / Đỏ / Xanh lá / Xanh dương`), bấm chuột hoặc `Space`/`→` đổi màu, **`Esc`** thoát ngay.
+    3. **Tốc độ ổ đĩa (256 MB):** từ chối nếu ổ trống `< 2 GB`, xóa tệp tạm bằng RAII ở mọi nhánh kể cả khi bấm Hủy.
+    4. **Tải nhiệt ngắn (`<= 60s`):** chỉ bật khi cắm sạc AC và đọc được cảm biến nhiệt thật; tự dừng ngay nếu `>= 92°C`, tụt xung `> 25%`, hoặc bấm Hủy.
+
+### 7.4 Điều hướng bàn phím, Hoạt ảnh & Quy tắc hiệu năng (`0.0% CPU Idle`)
+- **Bàn phím:** `↑`/`↓` duyệt danh sách 9 mục Sức khỏe hoặc cuộn Spec-Sheet; `Tab` chuyển focus vùng; `Enter` kích hoạt nút đang chọn; `Esc` đóng modal điểm chết / hủy bài kiểm tra đang chạy. Viền focus `2.0px` `HC52_FOCUS_RING`.
+- **Hoạt ảnh:** mọi chuyển cảnh ngăn chi tiết `<= 300ms` theo `EaseOutCubic`, kết thúc dứt khoát -> `NeedsAnimation() = false` -> **`0.0% CPU Idle`**.
+- **Ràng buộc kỹ thuật bắt buộc:** chữ vùng cuộn dùng `D2D1_DRAW_TEXT_OPTIONS_NO_SNAP`, cuộn dùng `SmoothScrollController::OnWheelNotches`, cache toàn bộ `ID2D1PathGeometry` / `IDWriteTextFormat` / brush và giải phóng trong `OnDiscardDeviceResources()`, **0 `PushLayer(`**, **0 hardcoded hex ngoài `Theme.h`**, **0 `SetTimer` poll nền**, **0 biểu tượng tia sét**, chừa khoảng đệm đáy `>= 96px` trên Floating Bottom Dock.

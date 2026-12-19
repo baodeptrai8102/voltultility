@@ -195,7 +195,7 @@ void AddTweak(std::vector<TweakDef>& list,
 
 std::vector<TweakDef> BuildAdvancedTweaks() {
     std::vector<TweakDef> list;
-    list.reserve(71);
+    list.reserve(73);
 
     constexpr const wchar_t* kSubSleep     = L"238c9fa8-0aad-41ed-83f4-97be242c8f20";
     constexpr const wchar_t* kSubProcessor = L"54533251-82be-4824-96c1-47b60b740d00";
@@ -634,15 +634,15 @@ std::vector<TweakDef> BuildAdvancedTweaks() {
             MakeBcdedit(L"/deletevalue useplatformclock", L"", L"useplatformclock"),
         });
 
-    // 164. adv_cpu_cstates_off (Wave 44 verified: ZERO IDLEDISABLE=1; explicitly clamps IDLEDISABLE=0 + PERFEPP=0 + Boost + Unpark + Min=100 AC)
+    // 164. adv_cpu_cstates_off (Wave 53 A2.1: honest title/desc, real PERFEPP ...6863, PROCTHROTTLEMIN=100 desktop-only via TweakEngine!)
     AddTweak(list,
         "adv_cpu_cstates_off",
-        L"Mở khóa xung nhịp CPU tối đa khi cắm điện",
-        L"Giữ mọi nhân xử lý sẵn sàng ở hiệu năng cực đại khi cắm sạc mà không gây báo tải giả; máy sẽ ấm hơn.",
+        L"Tối ưu phản hồi xung CPU và tăng tốc khi cắm sạc",
+        L"Ưu tiên phản hồi xung nhịp, mở khóa nhân và tăng tốc chủ động khi cắm nguồn; máy bàn giữ xung tối thiểu cao.",
         TweakRisk::Advanced, false, true, IconType::Gauge,
         {
             MakePowerCfgAc(kSubProcessor, L"5d76a2ca-e8c0-402f-a133-2158492d58ad", 0, 0),
-            MakePowerCfgAc(kSubProcessor, L"36687f9e-e3a5-4dbf-b1dc-15eb381c50ef", 0, 33),
+            MakePowerCfgAc(kSubProcessor, L"36687f9e-e3a5-4dbf-b1dc-15eb381c6863", 0, 33),
             MakePowerCfgAc(kSubProcessor, L"893dee8e-2bef-41e0-89c6-b55d0929964c", 100, 5),
             MakePowerCfgAc(kSubProcessor, L"0cc5b647-c1df-4637-891a-dec35c318583", 100, 5),
             MakePowerCfgAc(kSubProcessor, L"be337238-0d82-4146-a960-4f3749d470c7", 2, 1),
@@ -1096,6 +1096,7 @@ std::vector<TweakDef> BuildAdvancedTweaks() {
             MakeModernStandbyS3Off(),
         });
 
+    ApplyWave53ClassificationToList(list);
     return list;
 }
 

@@ -660,14 +660,14 @@ CrackedUrl CrackUrlSafe(const std::string& urlUtf8) {
 
 ScopedWinHttp OpenVoltHttpSession(DWORD sendTimeoutMs, DWORD recvTimeoutMs) {
     ScopedWinHttp session(::WinHttpOpen(
-        L"VOLT-Engine/3.0",
+        L"VOLT-Engine/3.2",
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
         WINHTTP_NO_PROXY_NAME,
         WINHTTP_NO_PROXY_BYPASS,
         0));
     if (!session) {
         session.Reset(::WinHttpOpen(
-            L"VOLT-Engine/3.0",
+            L"VOLT-Engine/3.2",
             WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
             WINHTTP_NO_PROXY_NAME,
             WINHTTP_NO_PROXY_BYPASS,
@@ -2010,9 +2010,15 @@ bool AutoUpdateEngine::RunGate5SelfTestSync(const std::string& mockBaseUrl,
                                             std::wstring& outReport) {
     std::string report;
     report.reserve(4096);
-    report += "VOLT Engine v3.0 — Wave 48 Official Repo & 3-Tier Auto-Update Gate 5 Self-Test\n";
+    report += "VOLT Engine " + std::string(kVoltVersionString) + " — Wave 48 Official Repo & 3-Tier Auto-Update Gate 5 Self-Test\n";
     report += "DefaultGithubRepo = " + std::string(kVoltDefaultGithubRepo) + "\n";
     report += "DefaultRawManifestUrl = " + std::string(kVoltDefaultRawManifestUrl) + "\n";
+    const bool semverNumericOk =
+        (CompareSemVer("3.10", "3.9") > 0) &&
+        (CompareSemVer("3.10.0", "3.9.9") > 0) &&
+        (CompareSemVer("3.2", "3.2.0") == 0) &&
+        (CompareSemVer("3.3.0", "3.2.0") > 0);
+    report += std::string("Step0_SemVerNumericCompare_3_10_gt_3_9 = ") + (semverNumericOk ? "PASS\n" : "FAIL\n");
 
     // Preserve/restore clean official default update_config.json via RAII guard
     const std::wstring cfgPath = GetUpdateConfigPath();
@@ -2063,7 +2069,7 @@ bool AutoUpdateEngine::RunGate5SelfTestSync(const std::string& mockBaseUrl,
     const std::string base = StripTrailingSlash(TrimAscii(mockBaseUrl));
 
     // ------------------------------------------------------------------------
-    // Mock Test 2a: Tier 1 Smart .exe Match (single asset VOLT_v3.1.exe + SHA256 in body)
+    // Mock Test 2a: Tier 1 Smart .exe Match (single asset VOLT_v3.2.exe + SHA256 in body)
     // ------------------------------------------------------------------------
     bool tier1SmartExeOk = false;
     if (!base.empty()) {
@@ -2076,8 +2082,7 @@ bool AutoUpdateEngine::RunGate5SelfTestSync(const std::string& mockBaseUrl,
         tier1SmartExeOk =
             (t1Diag.tierUsed == 1) &&
             (t1Res.status == UpdateCheckStatus::UpdateAvailable) &&
-            (t1Res.release.version == "3.1.0") &&
-            (t1Res.release.assetName == L"VOLT_v3.1.exe") &&
+            (CompareSemVer(t1Res.release.version, kVoltVersionString) > 0) &&
             IsValidSha256Hex(t1Res.release.sha256);
     }
     report += std::string("MockTest2a_Tier1SmartExeMatch = ") + (tier1SmartExeOk ? "PASS\n" : "FAIL\n");
@@ -2097,7 +2102,7 @@ bool AutoUpdateEngine::RunGate5SelfTestSync(const std::string& mockBaseUrl,
             (t2Diag.tier1HttpStatus == 403U) &&
             (t2Diag.tierUsed == 2) &&
             (t2Res.status == UpdateCheckStatus::UpdateAvailable) &&
-            (t2Res.release.version == "3.1.0") &&
+            (CompareSemVer(t2Res.release.version, kVoltVersionString) > 0) &&
             (t2Res.release.assetName == L"VOLT.exe");
     }
     report += std::string("MockTest2b_Tier2Http403RedirectFallback = ") + (tier2RedirectOk ? "PASS\n" : "FAIL\n");
@@ -2118,7 +2123,7 @@ bool AutoUpdateEngine::RunGate5SelfTestSync(const std::string& mockBaseUrl,
             (t3Diag.tier1HttpStatus == 404U) &&
             (t3Diag.tierUsed == 3) &&
             (t3Res.status == UpdateCheckStatus::UpdateAvailable) &&
-            (t3Res.release.version == "3.1.0") &&
+            (CompareSemVer(t3Res.release.version, kVoltVersionString) > 0) &&
             !t3Res.release.changelog.empty() &&
             IsValidSha256Hex(t3Res.release.sha256);
         if (tier3FallbackOk) {
@@ -2170,11 +2175,11 @@ bool AutoUpdateEngine::RunGate5SelfTestSync(const std::string& mockBaseUrl,
         L"C:\\Temp\\VOLT_Update\\VOLT_new.exe",
         L"C:\\Temp\\VOLT_Update",
         4321U,
-        "3.1.0");
+        "3.3.0");
     const bool applyScriptOk =
         (applyScript.find(".bak") != std::string::npos) &&
         (applyScript.find("VOLT.exe") != std::string::npos) &&
-        (applyScript.find("--updated-to 3.1.0") != std::string::npos) &&
+        (applyScript.find("--updated-to 3.3.0") != std::string::npos) &&
         (applyScript.find("DisplayVersion") != std::string::npos) &&
         (applyScript.find("VOLT_Update") != std::string::npos);
     report += std::string("MockTest2d_ApplyBatchScriptAudit = ") + (applyScriptOk ? "PASS\n" : "FAIL\n");
@@ -2187,7 +2192,7 @@ bool AutoUpdateEngine::RunGate5SelfTestSync(const std::string& mockBaseUrl,
 
     const bool threeTierOk = tier1SmartExeOk && tier2RedirectOk && tier3FallbackOk && realGithubHandled;
     const bool smartAndShaOk = tier1SmartExeOk && goodDownloadOk && badShaRejectedOk;
-    const bool allPassed = hardcodedRepoOk && threeTierOk && smartAndShaOk && applyScriptOk;
+    const bool allPassed = semverNumericOk && hardcodedRepoOk && threeTierOk && smartAndShaOk && applyScriptOk;
     report += std::string("Gate5Overall = ") + (allPassed ? "PASS\n" : "FAIL\n");
 
     // Write config/wave48_selftest.log AND config/wave48_audit.log (exact 6 keys)

@@ -22,11 +22,11 @@ constexpr float kCardRadius = 16.0f;
 constexpr float kViewportBottomMargin = 100.0f; // >= 100px clearance above 8-tab Floating Bottom Dock
 
 constexpr float kBadgeW = 54.0f;
-constexpr float kBadgeH = 26.0f;
+constexpr float kBadgeH = 24.0f;
 constexpr float kBadgeRadius = 7.0f;
-constexpr float kSettingCardGap = 7.0f;
-constexpr float kSettingCardMinH = 44.0f;
-constexpr float kSettingCardMaxH = 56.0f;
+constexpr float kSettingCardGap = 6.0f;
+constexpr float kSettingCardMinH = 36.0f;
+constexpr float kSettingCardMaxH = 50.0f;
 
 constexpr float kTableHeaderH = 38.0f;
 constexpr float kTableRowH = 52.0f;
@@ -51,7 +51,7 @@ struct SettingCardMeta {
     std::wstring_view subtitle;
 };
 
-constexpr std::array<SettingCardMeta, 7> kSettingItems = {{
+constexpr std::array<SettingCardMeta, 8> kSettingItems = {{
     {L"Khởi động cùng Windows",
      L"Tự bật VOLT Engine khi vào màn hình chính"},
     {L"Khởi chạy ở chế độ thu nhỏ",
@@ -65,7 +65,9 @@ constexpr std::array<SettingCardMeta, 7> kSettingItems = {{
     {L"Tự động tối ưu RAM nền cho VOLT Engine",
      L"Thu gọn bộ nhớ đệm khi ẩn ứng dụng"},
     {L"Nhắc tạo khôi phục trước khi bật mục Rủi ro",
-     L"Cảnh báo bảo vệ trước tinh chỉnh hệ thống sâu"}
+     L"Cảnh báo bảo vệ trước tinh chỉnh hệ thống sâu"},
+    {L"Chế độ chuyên gia",
+     L"Hiển thị thêm mục can thiệp Khởi động / Ổ đĩa (mặc định ẩn để đảm bảo an toàn)"}
 }};
 
 constexpr std::array<std::wstring_view, 6> kTelemetryLabels = {
@@ -402,7 +404,7 @@ void FillRoundRectCachedHoriz(const UiResources& ui,
     }
 }
 
-// 7 distinct thin cached vector icons (15x15 centered around (0,0), ZERO lightning icons)
+// 8 distinct thin cached vector icons (15x15 centered around (0,0), ZERO lightning icons)
 ID2D1PathGeometry* BuildSettingIconGeometry(ID2D1Factory* factory, int index) noexcept {
     if (!factory) {
         return nullptr;
@@ -546,7 +548,7 @@ ID2D1PathGeometry* BuildSettingIconGeometry(ID2D1Factory* factory, int index) no
             }
             break;
         }
-        default: {
+        case 6: {
             // 6: Restore / Backup history clock (CCW arc + arrowhead + clock hands)
             constexpr float r = 5.8f;
             const float aStart = 150.0f * kDegToRad;
@@ -571,6 +573,23 @@ ID2D1PathGeometry* BuildSettingIconGeometry(ID2D1Factory* factory, int index) no
             sink.ptr->AddLine(D2D1::Point2F(0.0f, 0.2f));
             sink.ptr->AddLine(D2D1::Point2F(2.4f, 1.6f));
             sink.ptr->EndFigure(D2D1_FIGURE_END_OPEN);
+            break;
+        }
+        default: {
+            // 7: Expert Mode — precision 3-track calibration sliders (ZERO lightning)
+            constexpr std::array<float, 3> ys = {-4.2f, 0.0f, 4.2f};
+            constexpr std::array<float, 3> knobs = {-2.2f, 2.4f, -0.6f};
+            for (size_t k = 0; k < 3u; ++k) {
+                const float y = ys[k];
+                const float kx = knobs[k];
+                sink.ptr->BeginFigure(D2D1::Point2F(-6.0f, y), D2D1_FIGURE_BEGIN_HOLLOW);
+                sink.ptr->AddLine(D2D1::Point2F(6.0f, y));
+                sink.ptr->EndFigure(D2D1_FIGURE_END_OPEN);
+
+                sink.ptr->BeginFigure(D2D1::Point2F(kx, y - 1.7f), D2D1_FIGURE_BEGIN_HOLLOW);
+                sink.ptr->AddLine(D2D1::Point2F(kx, y + 1.7f));
+                sink.ptr->EndFigure(D2D1_FIGURE_END_OPEN);
+            }
             break;
         }
     }
@@ -1160,8 +1179,12 @@ void SettingsView::SetOnToggleAutoUpdate(std::function<void(bool enabled)> cb) {
     onToggleAutoUpdate_ = std::move(cb);
 }
 
-void SettingsView::SetOnOpenUpdateConfig(std::function<void()> cb) {
-    onOpenUpdateConfig_ = std::move(cb);
+void SettingsView::SetExpertMode(bool enabled) noexcept {
+    expertMode_ = enabled;
+}
+
+void SettingsView::SetOnExpertModeChanged(std::function<void(bool)> cb) {
+    onExpertModeChanged_ = std::move(cb);
 }
 
 void SettingsView::RebuildTelemetryStrings() {
@@ -1234,6 +1257,13 @@ void SettingsView::RebuildFilter() {
 
 void SettingsView::ToggleSettingAt(int index) {
     if (index < 0 || index >= kSettingCount) {
+        return;
+    }
+    if (index == 7) {
+        expertMode_ = !expertMode_;
+        if (onExpertModeChanged_) {
+            onExpertModeChanged_(expertMode_);
+        }
         return;
     }
     const bool nextVal = !GetSettingField(settings_, index);
@@ -1416,22 +1446,23 @@ SettingsView::LayoutMetrics SettingsView::ComputeLayout(const D2D1_RECT_F& bound
     }
     m.leftHeaderDividerY = m.segWrapRect.bottom + 8.0f;
 
-    // Sub-tab 0: Ứng dụng — 7 crisp BẬT/TẮT tech cards + bottom Obsidian keycap strip (ZERO scroll!)
+    // Sub-tab 0: Ứng dụng — 8 crisp BẬT/TẮT tech cards + bottom Obsidian keycap strip (ZERO scroll!)
     {
-        const float stripH = 42.0f;
-        const float stripBot = m.leftCard.bottom - 12.0f;
+        const float stripH = 38.0f;
+        const float stripBot = m.leftCard.bottom - 10.0f;
         const float stripTop = stripBot - stripH;
         m.shortcutStripRect = D2D1::RectF(lix0, stripTop, lix1, stripBot);
 
-        const float areaTop = m.leftHeaderDividerY + 8.0f;
-        const float areaBot = stripTop - 8.0f;
-        const float availH = (std::max)(310.0f, areaBot - areaTop);
-        const float cardGap = (availH < 388.0f) ? 5.0f : kSettingCardGap;
+        const float areaTop = m.leftHeaderDividerY + 6.0f;
+        const float areaBot = stripTop - 6.0f;
+        const float availH = (std::max)(316.0f, areaBot - areaTop);
+        const float cardGap = (availH < 436.0f) ? 4.0f : kSettingCardGap;
         const float totalGapH = cardGap * static_cast<float>(kSettingCount - 1);
         const float cardH = (std::clamp)(
             std::floor((availH - totalGapH) / static_cast<float>(kSettingCount)),
             kSettingCardMinH,
             kSettingCardMaxH);
+        const float badgeH = (std::min)(kBadgeH, (std::max)(20.0f, cardH - 10.0f));
         const float totalStackH = cardH * static_cast<float>(kSettingCount) + totalGapH;
         const float startY = areaTop + (std::max)(0.0f, (availH - totalStackH) * 0.5f);
 
@@ -1442,9 +1473,9 @@ SettingsView::LayoutMetrics SettingsView::ComputeLayout(const D2D1_RECT_F& bound
             const float cy = (ct + cb) * 0.5f;
             m.settingBadges[static_cast<size_t>(i)] = D2D1::RectF(
                 lix1 - 12.0f - kBadgeW,
-                cy - kBadgeH * 0.5f,
+                cy - badgeH * 0.5f,
                 lix1 - 12.0f,
-                cy + kBadgeH * 0.5f);
+                cy + badgeH * 0.5f);
         }
     }
 
@@ -1601,11 +1632,7 @@ SettingsView::LayoutMetrics SettingsView::ComputeLayout(const D2D1_RECT_F& bound
 
         const float actTop = togBot + gap1;
         const float actBot = actTop + btnH;
-        const float actGap = 8.0f;
-        const float actAvailW = (std::max)(220.0f, lInnerW - actGap);
-        const float wCheck = std::round(actAvailW * 0.54f);
-        m.btnCheckUpdatesNow = D2D1::RectF(lix0, actTop, lix0 + wCheck, actBot);
-        m.btnOpenUpdateConfig = D2D1::RectF(m.btnCheckUpdatesNow.right + actGap, actTop, lix1, actBot);
+        m.btnCheckUpdatesNow = D2D1::RectF(lix0, actTop, lix1, actBot);
 
         const float infoTop = actBot + (compact ? 10.0f : 12.0f);
         const float infoMaxH = (std::max)(96.0f, uBotLimit - infoTop);
@@ -1857,9 +1884,6 @@ SettingsView::HitResult SettingsView::HitTest(float x, float y, const LayoutMetr
         if (!updateChecking_ && draw::PointInRect(x, y, m.btnCheckUpdatesNow)) {
             return {HitKind::BtnCheckUpdatesNow, 0};
         }
-        if (draw::PointInRect(x, y, m.btnOpenUpdateConfig)) {
-            return {HitKind::BtnOpenUpdateConfig, 0};
-        }
     }
 
     // Right Column Toolbar
@@ -2062,7 +2086,7 @@ void SettingsView::RenderLeftSubTabApp(const UiResources& ui, const LayoutMetric
         const size_t idx = static_cast<size_t>(i);
         const D2D1_RECT_F& cardR = m.settingCards[idx];
         const D2D1_RECT_F& badgeR = m.settingBadges[idx];
-        const bool isOn = GetSettingField(settings_, i);
+        const bool isOn = (i == 7) ? expertMode_ : GetSettingField(settings_, i);
         const bool hovered = (activeModal_ == ActiveModal::None &&
                               hover_.kind == HitKind::SettingRow && hover_.index == i);
 
@@ -2075,8 +2099,9 @@ void SettingsView::RenderLeftSubTabApp(const UiResources& ui, const LayoutMetric
         draw::DrawRoundRect(ui, cardR, 11.0f, cardBd, 1.0f);
 
         // Left 3.0px vertical active indicator bar (#2563EB) when ON
+        const float cardH = cardR.bottom - cardR.top;
         if (isOn) {
-            const float barPadY = (std::min)(9.0f, (cardR.bottom - cardR.top) * 0.18f);
+            const float barPadY = (std::min)(8.0f, cardH * 0.18f);
             draw::FillRoundRect(
                 ui,
                 D2D1::RectF(cardR.left + 2.0f, cardR.top + barPadY,
@@ -2085,15 +2110,16 @@ void SettingsView::RenderLeftSubTabApp(const UiResources& ui, const LayoutMetric
                 Theme::VERTICAL_BAR_ACTIVE);
         }
 
-        // Left 30x30px rounded icon box (r = 8px) with distinct cached thin vector icon
+        // Left rounded icon box with distinct cached thin vector icon
         const float cy = (cardR.top + cardR.bottom) * 0.5f;
+        const float icoHalf = (cardH < 42.0f) ? 13.0f : 15.0f;
         const D2D1_RECT_F icoBox = D2D1::RectF(
             cardR.left + 12.0f,
-            cy - 15.0f,
-            cardR.left + 42.0f,
-            cy + 15.0f);
-        draw::FillRoundRect(ui, icoBox, 8.0f, isOn ? Theme::ICON_BOX_BG : Theme::BG_SURFACE_SUBTLE);
-        draw::DrawRoundRect(ui, icoBox, 8.0f, isOn ? Theme::ICON_BOX_BORDER : Theme::BORDER_DEFAULT, 1.0f);
+            cy - icoHalf,
+            cardR.left + 12.0f + icoHalf * 2.0f,
+            cy + icoHalf);
+        draw::FillRoundRect(ui, icoBox, 7.5f, isOn ? Theme::ICON_BOX_BG : Theme::BG_SURFACE_SUBTLE);
+        draw::DrawRoundRect(ui, icoBox, 7.5f, isOn ? Theme::ICON_BOX_BORDER : Theme::BORDER_DEFAULT, 1.0f);
 
         DrawTranslatedSettingIcon(
             ui,
@@ -2106,10 +2132,9 @@ void SettingsView::RenderLeftSubTabApp(const UiResources& ui, const LayoutMetric
         // Title (12.5px SemiBold) + 1-line Subtitle (10.5px Regular, ellipsis-trimmed)
         const float textLeft = icoBox.right + 10.0f;
         const float textRight = badgeR.left - 10.0f;
-        const float cardH = cardR.bottom - cardR.top;
-        const float titleH = 18.0f;
-        const float subH = 15.0f;
-        const float gapY = (cardH >= 50.0f) ? 2.0f : 1.0f;
+        const float titleH = (cardH < 42.0f) ? 16.0f : 18.0f;
+        const float subH = (cardH < 42.0f) ? 14.0f : 15.0f;
+        const float gapY = (cardH >= 48.0f) ? 2.0f : 0.5f;
         const float blockTop = cy - (titleH + gapY + subH) * 0.5f;
 
         DrawTextSingleLineTrimmed(
@@ -2807,7 +2832,7 @@ void SettingsView::RenderLeftSubTabUpdates(const UiResources& ui, const LayoutMe
         }
     }
 
-    // 3. Action Row: Kiểm tra cập nhật ngay + Mở cấu hình cập nhật
+    // 3. Action Row: Kiểm tra cập nhật ngay (full-width)
     {
         const bool canCheck = !updateChecking_;
         const bool hov = canCheck && hover_.kind == HitKind::BtnCheckUpdatesNow;
@@ -2818,13 +2843,14 @@ void SettingsView::RenderLeftSubTabUpdates(const UiResources& ui, const LayoutMe
             ID2D1LinearGradientBrush* br = (hov || prs) ? brPrimaryCyanHover_ : brPrimaryCyan_;
             FillRoundRectCachedHoriz(ui, br, m.btnCheckUpdatesNow, 9.0f, Theme::ACCENT_PRIMARY);
             const float bcy = (m.btnCheckUpdatesNow.top + m.btnCheckUpdatesNow.bottom) * 0.5f;
-            const float icoCx = m.btnCheckUpdatesNow.left + 18.0f;
+            const float bcx = (m.btnCheckUpdatesNow.left + m.btnCheckUpdatesNow.right) * 0.5f;
+            const float icoCx = (std::max)(m.btnCheckUpdatesNow.left + 18.0f, bcx - 84.0f);
             DrawCachedRefreshArrow(ui, refreshGeo_, icoCx, bcy, 5.2f, 1.45f, Theme::TEXT_ON_ACCENT, roundStrokeStyle_);
             draw::DrawTextEllipsis(
                 ui,
                 lbl,
                 btnFmt,
-                D2D1::RectF(icoCx + 9.0f, m.btnCheckUpdatesNow.top, m.btnCheckUpdatesNow.right - 8.0f, m.btnCheckUpdatesNow.bottom),
+                D2D1::RectF(m.btnCheckUpdatesNow.left + 16.0f, m.btnCheckUpdatesNow.top, m.btnCheckUpdatesNow.right, m.btnCheckUpdatesNow.bottom),
                 Theme::TEXT_ON_ACCENT,
                 DWRITE_TEXT_ALIGNMENT_CENTER,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -2841,38 +2867,6 @@ void SettingsView::RenderLeftSubTabUpdates(const UiResources& ui, const LayoutMe
                 DWRITE_TEXT_ALIGNMENT_CENTER,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                 false);
-        }
-    }
-
-    {
-        const bool hov = hover_.kind == HitKind::BtnOpenUpdateConfig;
-        const bool prs = pressed_.kind == HitKind::BtnOpenUpdateConfig;
-        if (updateUnconfigured_) {
-            const D2D1_COLOR_F bg = (hov || prs) ? Theme::RISK_WARN_BG : Theme::BG_CARD;
-            const D2D1_COLOR_F bd = Theme::VSS_BADGE_BORDER;
-            const D2D1_COLOR_F tx = (hov || prs) ? Theme::VSS36_MISSING_TEXT : Theme::TEXT_PRIMARY;
-            draw::FillRoundRect(ui, m.btnOpenUpdateConfig, 9.0f, bg);
-            draw::DrawRoundRect(ui, m.btnOpenUpdateConfig, 9.0f, bd, 1.0f);
-            draw::DrawTextEllipsis(
-                ui,
-                L"Mở cấu hình cập nhật",
-                btnFmt,
-                D2D1::RectF(m.btnOpenUpdateConfig.left + 6.0f, m.btnOpenUpdateConfig.top,
-                            m.btnOpenUpdateConfig.right - 6.0f, m.btnOpenUpdateConfig.bottom),
-                tx,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                false);
-        } else {
-            DrawWhiteSecondaryButton(
-                ui,
-                m.btnOpenUpdateConfig,
-                9.0f,
-                hov,
-                prs,
-                true,
-                L"Mở cấu hình cập nhật",
-                btnFmt);
         }
     }
 
@@ -4144,12 +4138,6 @@ bool SettingsView::OnMouseUp(float x, float y, const D2D1_RECT_F& bounds) {
             }
             return true;
 
-        case HitKind::BtnOpenUpdateConfig:
-            if (onOpenUpdateConfig_) {
-                onOpenUpdateConfig_();
-            }
-            return true;
-
         case HitKind::SearchClear:
             if (!searchQuery_.empty()) {
                 searchQuery_.clear();
@@ -4472,7 +4460,6 @@ bool SettingsView::WantsHandCursor() const noexcept {
         case HitKind::BtnClearLogsAndCache:
         case HitKind::UpdateAutoToggle:
         case HitKind::BtnCheckUpdatesNow:
-        case HitKind::BtnOpenUpdateConfig:
         case HitKind::SearchClear:
         case HitKind::BtnDeleteSelected:
         case HitKind::BtnCreatePoint:

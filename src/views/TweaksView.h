@@ -16,7 +16,9 @@
 #include "views/AppManagerSubView.h"
 #include "views/CleanerSubView.h"
 #include "views/GameConfigSubView.h"
+#include "views/HealthCheckSubView.h"
 #include "views/HyperCoreSubView.h"
+#include "views/InventorySubView.h"
 #include "views/PowerSubView.h"
 #include "views/ProToolsSubView.h"
 #include "views/SpeedTestSubView.h"
@@ -27,7 +29,7 @@ namespace volt {
 
 class TweaksView final : public ViewBase {
 public:
-    static constexpr int kSidebarCount           = 13;
+    static constexpr int kSidebarCount           = 15;
     static constexpr int kSidebarHyperCoreIndex  = 0;
     static constexpr int kSidebarOverviewIndex   = 1;
     static constexpr int kSidebarHardwareIndex   = 2;
@@ -41,6 +43,8 @@ public:
     static constexpr int kSidebarPowerIndex      = 10;
     static constexpr int kSidebarProToolsIndex   = 11;
     static constexpr int kSidebarGameConfigIndex = 12;
+    static constexpr int kSidebarHealthIndex     = 13;
+    static constexpr int kSidebarInventoryIndex  = 14;
 
     TweaksView();
     ~TweaksView() override;
@@ -88,11 +92,29 @@ public:
     void SetHyperCoreCallbacks(HyperCoreSubViewCallbacks cb);
     void SetProToolsCallbacks(ProToolsSubViewCallbacks cb);
     void SetGameConfigCallbacks(GameConfigSubViewCallbacks cb);
+    void SetHealthCheckCallbacks(HealthCheckSubViewCallbacks cb);
+    void SetInventoryCallbacks(InventorySubViewCallbacks cb);
     void SetRamChannelBadge(const std::wstring& badge);
     void SetProcessBreakdown(const ProcessBreakdownSnapshot& snap);
     void SetOnRefreshProcessBreakdown(std::function<void()> cb);
     void SetOnRestartWifiAdapter(std::function<void()> cb);
     bool IsServicesSubTabActive() const noexcept;
+
+    // Wave 53 Part A SafetyNet (Expert Mode filter, Affects chips, Corporate & Legacy Risky notices)
+    void SetExpertMode(bool enabled) noexcept;
+    void SetCorporateManagedBanner(bool managed) noexcept;
+    void SetLegacyRiskyNotice(int count) noexcept;
+    void SetOnReviewLegacyRisky(std::function<void()> cb);
+
+    // Wave 53 Part B "Mới" Badges & Non-Blocking What's New Banner
+    void SetNewBadgeState(std::unordered_set<std::string> newIds,
+                          bool showWhatsNewBanner,
+                          int totalNewCount,
+                          const std::wstring& bannerTitle,
+                          const std::wstring& bannerDetail);
+    void SetOnMarkItemSeen(std::function<void(const std::string&)> cb);
+    void SetOnMarkAllNewSeen(std::function<void()> cb);
+    void SetOnDismissWhatsNewBanner(std::function<void()> cb);
 
     // Phase 27/49 Unified 12-Section Sidebar & Hosted SubViews API
     void SelectSidebarSection(int sidebarIdx);
@@ -108,6 +130,11 @@ public:
     PowerSubView& PowerView() noexcept { return powerSubView_; }
     ProToolsSubView& ProToolsView() noexcept { return proToolsSubView_; }
     GameConfigSubView& GameConfigView() noexcept { return gameConfigSubView_; }
+    HealthCheckSubView& HealthCheckView() noexcept { return healthCheckSubView_; }
+    InventorySubView& InventoryView() noexcept { return inventorySubView_; }
+    bool IsInventoryFullscreenOverlayActive() const noexcept;
+    void CloseInventoryFullscreenOverlay() noexcept;
+    void RenderInventoryFullscreenOverlay(const UiResources& ui, const D2D1_RECT_F& fullBounds) const;
     IconBitmapCache& IconCache() noexcept { return iconCache_; }
     void ClearIconBitmaps() noexcept;
 
@@ -142,6 +169,11 @@ private:
         RevertGroupBtn,
         SubTab,
         ProcRefreshBtn,
+        SafetyNoticeActionBtn,
+        BannerViewNewBtn,
+        BannerDismissBtn,
+        NewOnlyFilterBtn,
+        MarkAllNewSeenBtn,
         WifiApplyNowBtn,
         CardBody,
         CardRiskPill,
@@ -240,13 +272,15 @@ private:
     };
 
     struct LayoutMetrics {
-        // Full-height Left Sidebar (184/192px, 2 groups, 11 navigation items + compact status progress)
+        // Full-height Left Sidebar (208px fixed, 3 groups, 15 navigation items + compact status progress)
         D2D1_RECT_F sidebarCard{};
         std::array<D2D1_RECT_F, kSidebarCount> sidebarGroupRects{};
         float sidebarItemH = 34.0f;
         float sidebarItemGap = 3.0f;
         float sidebarGroup2DividerY = 0.0f;
         float sidebarGroup2LabelY = 0.0f;
+        float sidebarGroup3DividerY = 0.0f;
+        float sidebarGroup3LabelY = 0.0f;
         float sidebarDividerY = 0.0f;
         D2D1_RECT_F sidebarProgressTrack{};
 
@@ -271,6 +305,22 @@ private:
         bool hasProcessStrip = false;
         D2D1_RECT_F processStripRect{};
         D2D1_RECT_F procRefreshBtnRect{};
+
+        // Wave 53 Part A Non-Blocking Safety Notice Bar (Corporate Managed / Legacy Risky)
+        bool hasSafetyNoticeBar = false;
+        D2D1_RECT_F safetyNoticeBarRect{};
+        D2D1_RECT_F safetyNoticeActionRect{};
+
+        // Wave 53 Part B Non-Blocking What's New Banner & "Chỉ hiện mục Mới" Filter Strip
+        bool hasWhatsNewBanner = false;
+        D2D1_RECT_F whatsNewBannerRect{};
+        D2D1_RECT_F bannerViewNewBtnRect{};
+        D2D1_RECT_F bannerDismissBtnRect{};
+
+        bool hasNewFilterStrip = false;
+        D2D1_RECT_F newFilterStripRect{};
+        D2D1_RECT_F newOnlyFilterBtnRect{};
+        D2D1_RECT_F markAllNewSeenBtnRect{};
 
         // DNS Panel Layout
         D2D1_RECT_F dnsHeaderRect{};
@@ -327,6 +377,9 @@ private:
     TweakSubGroup GetActiveSubGroup() const noexcept;
 
     void RebuildFilter();
+    void RecomputeNewCounts() noexcept;
+    bool IsItemNewQualifying(const TweakViewItem& item) const noexcept;
+    void MarkLocalItemSeen(const std::string& id);
     void InvalidateCardLayoutCache() noexcept;
     void EnsureCachedBrushes(const UiResources& ui) const noexcept;
     void ReleaseCachedBrushes() noexcept;
@@ -356,6 +409,9 @@ private:
     void RenderRightHeader(const UiResources& ui, const LayoutMetrics& m) const;
     void RenderToolbar(const UiResources& ui, const LayoutMetrics& m) const;
     void RenderProcessStrip(const UiResources& ui, const LayoutMetrics& m) const;
+    void RenderWhatsNewBanner(const UiResources& ui, const LayoutMetrics& m) const;
+    void RenderNewFilterStrip(const UiResources& ui, const LayoutMetrics& m) const;
+    void RenderSafetyNoticeBar(const UiResources& ui, const LayoutMetrics& m) const;
     void RenderCardGrid(const UiResources& ui, const LayoutMetrics& m) const;
     void RenderDnsPanel(const UiResources& ui, const LayoutMetrics& m) const;
     void RenderBottomFade(const UiResources& ui, const LayoutMetrics& m) const;
@@ -484,6 +540,8 @@ private:
     PowerSubView powerSubView_;
     ProToolsSubView proToolsSubView_;
     GameConfigSubView gameConfigSubView_;
+    HealthCheckSubView healthCheckSubView_;
+    InventorySubView inventorySubView_;
 
     // Phase 27 Custom DNS Modal state
     bool customDnsModalOpen_ = false;
@@ -519,6 +577,25 @@ private:
     std::function<void(int)> onSectionChanged_;
     std::function<void()> onRefreshProcessBreakdown_;
     std::function<void()> onRestartWifiAdapter_;
+    std::function<void()> onReviewLegacyRisky_;
+    std::function<void(const std::string&)> onMarkItemSeen_;
+    std::function<void()> onMarkAllNewSeen_;
+    std::function<void()> onDismissWhatsNewBanner_;
+
+    // Wave 53 Part A SafetyNet state (Expert Mode default OFF)
+    bool expertMode_ = false;
+    bool corporateManagedBanner_ = false;
+    int legacyRiskyCount_ = 0;
+
+    // Wave 53 Part B "Mới" Badges & What's New Banner state
+    std::unordered_set<std::string> newItemIds_;
+    std::array<int, kGroupCount> groupNewCounts_{0, 0, 0, 0};
+    int visibleNewTweakCount_ = 0;
+    int totalNewCount_ = 0;
+    bool newOnlyFilter_ = false;
+    bool showWhatsNewBanner_ = false;
+    std::wstring whatsNewBannerTitle_;
+    std::wstring whatsNewBannerDetail_;
 };
 
 } // namespace volt

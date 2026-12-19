@@ -7,6 +7,7 @@
 
 #include "engine/ProToolsEngine.h"
 
+#include "core/AppBrand.h"
 #include "core/BackupManager.h"
 #include "core/CommandRunner.h"
 #include "core/SafetyWhitelist.h"
@@ -1639,9 +1640,12 @@ bool ProToolsEngine::RebootToBiosUefiSync(std::wstring& outMsg) {
     outMsg.clear();
     (void)EnableProcessPrivilege(SE_SHUTDOWN_NAME);
 
+    const std::wstring fwArgs =
+        L"/r /fw /t 5 /c \"" + std::wstring(kAppFullTitle) +
+        L" — Khoi dong vao BIOS UEFI sau 5 giay.\"";
     const CommandResult cmd = RunHidden(
         GetSystem32Tool(L"shutdown.exe"),
-        L"/r /fw /t 5 /c \"VOLT Engine v3.0 — Khoi dong vao BIOS UEFI sau 5 giay.\"",
+        fwArgs,
         10000);
     if (!cmd.launched || cmd.timedOut || cmd.exitCode != 0U) {
         BackupManager::Instance().LogError(
@@ -1881,7 +1885,7 @@ bool ProToolsEngine::RunWave49SelfTestSync(std::wstring& outReport) {
 
     std::string report;
     report.reserve(4096);
-    report += "VOLT Engine v3.0 — Wave 49 ProToolsEngine & 3 Red Lines Gate 5 Self-Test\n";
+    report += WideToUtf8(kAppFullTitle) + " — Wave 49 ProToolsEngine & 3 Red Lines Gate 5 Self-Test\n";
 
     // 1. RAM Channel Detail
     const RamChannelDetail ram = QueryRamChannelDetail();

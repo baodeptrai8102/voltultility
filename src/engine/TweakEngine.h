@@ -12,6 +12,13 @@
 
 namespace volt {
 
+struct PowerCfgGuidAuditEntry {
+    std::string tweakId;
+    std::wstring subgroupGuid;
+    std::wstring settingGuid;
+    bool existsOnActiveScheme = false;
+};
+
 class TweakEngine {
 public:
     using ProgressCallback = std::function<void(int current, int total, const std::wstring& itemTitle)>;
@@ -41,6 +48,8 @@ public:
     std::wstring GetAdaptiveSummary() const;
     double GetLastFastVerifyMs() const noexcept;
     bool WriteAuditLog() const;
+    std::vector<PowerCfgGuidAuditEntry> AuditAllPowerCfgGuidsSync() const;
+    static const std::vector<std::string>& GetBaseline267TweakIds();
 
 private:
     void RegisterAllCatalogTweaksLocked();

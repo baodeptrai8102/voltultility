@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "core/AppBrand.h"
+#include "core/AppStateManager.h"
 #include "core/AppVersion.h"
 #include "core/BackupManager.h"
 #include "core/HardwareProfileDetector.h"
@@ -35,6 +36,7 @@
 #include "engine/AutoUpdateEngine.h"
 #include "engine/BoostEngine.h"
 #include "engine/BundledSilentInstallerEngine.h"
+#include "engine/CompatProfileEngine.h"
 #include "engine/DeepCleanerEngine.h"
 #include "engine/DeepSystemKernelEngine.h"
 #include "engine/DisplayEngine.h"
@@ -42,7 +44,9 @@
 #include "engine/DynamicPriorityEngine.h"
 #include "engine/EmulatorManager.h"
 #include "engine/GameConfigEngine.h"
+#include "engine/HardwareInventoryEngine.h"
 #include "engine/HardwareProbe.h"
+#include "engine/HealthCheckEngine.h"
 #include "engine/HomeTelemetry.h"
 #include "engine/HyperCoreBenchmark.h"
 #include "engine/HyperCoreEngine.h"
@@ -53,6 +57,7 @@
 #include "engine/ProToolsEngine.h"
 #include "engine/ProfileManager.h"
 #include "engine/RestorePointManager.h"
+#include "engine/SafetyNetEngine.h"
 #include "engine/SpeedTestEngine.h"
 #include "engine/StartupManagerEngine.h"
 #include "engine/SystemRepairer.h"
@@ -61,6 +66,7 @@
 #include "engine/VoltHybridVssEngine.h"
 #include "ui/BottomDock.h"
 #include "ui/BrandAssets.h"
+#include "ui/ConfirmRevertModal.h"
 #include "ui/DeepCleanerModal.h"
 #include "ui/LegalModal.h"
 #include "ui/ToastManager.h"
@@ -125,6 +131,9 @@ public:
     static constexpr UINT_PTR kSplashMinTimerId        = 10;
     static constexpr UINT_PTR kTimerProToolsCorePoll   = 11;
     static constexpr UINT_PTR kHyperCoreCaptureTimerId = 12;
+    static constexpr UINT_PTR kWave53CaptureTimerId    = 13;
+    static constexpr UINT_PTR kTurboLiveTimerId        = 14;
+    static constexpr UINT_PTR kWave54CaptureTimerId    = 15;
 
     static constexpr UINT kWmProbeDone               = WM_APP + 1;
     static constexpr UINT kWmShellRestored           = WM_APP + 4;
@@ -145,6 +154,7 @@ public:
     static constexpr UINT kWmUpdateDownloadProgress  = WM_APP + 26;
     static constexpr UINT kWmUpdateDownloadDone      = WM_APP + 27;
     static constexpr UINT kWmHyperCoreProgress       = WM_APP + 28;
+    static constexpr UINT kWmDiagProgress            = WM_APP + 29;
 
     enum class AppStage : int {
         Splash  = 0,
@@ -183,7 +193,9 @@ public:
                 bool startMinimized = false,
                 bool forceAuth = false,
                 std::wstring updatedToVersion = L"",
-                std::wstring openHyperCoreCapturePng = L"");
+                std::wstring openHyperCoreCapturePng = L"",
+                std::wstring captureWave53Dir = L"");
+    void SetWave54CaptureDir(std::wstring dir);
     int RunMessageLoop();
 
     void ShowToast(std::wstring message, ToastTone tone = ToastTone::Ok, std::wstring subtitle = L"");
@@ -225,6 +237,10 @@ private:
         std::wstring               adaptiveSummary;
         std::array<int, 4>         groupActive{0, 0, 0, 0};
         std::array<int, 4>         groupTotal{57, 45, 25, 46};
+        // Wave 53 Part A SafetyNet Display ConfirmRevert & Network Auto-Revert flags
+        bool                       needsDisplayConfirmRevert = false;
+        bool                       autoRevertedNetwork       = false;
+        std::wstring               netProbeFailDetail;
     };
 
     enum class EmuRequestKind : int {
@@ -294,11 +310,15 @@ private:
     };
 
     enum class TurboRequestKind : int {
-        CollectMetrics  = 0,
-        PurgeRam        = 1,
-        ActivateTurbo   = 2,
-        DeactivateTurbo = 3,
-        BoostGamePid    = 4
+        CollectMetrics     = 0,
+        PurgeRam           = 1,
+        ActivateTurbo      = 2,
+        DeactivateTurbo    = 3,
+        BoostGamePid       = 4,
+        CollectLiveTick    = 5,
+        ScanFreezableApps  = 6,
+        SaveSessionReport  = 7,
+        PowerSourceChanged = 8
     };
 
     struct TurboRequest {
@@ -309,18 +329,25 @@ private:
         bool             isAutoTrigger    = false;
         std::wstring     autoTriggerGame;
         DWORD            triggerGamePid   = 0;
+        bool             onBattery        = false;
     };
 
     struct TurboDoneEvent {
-        uint64_t         requestId        = 0;
-        TurboRequestKind kind             = TurboRequestKind::CollectMetrics;
-        bool             showRefreshToast = false;
-        bool             isAutoTrigger    = false;
-        std::wstring     autoTriggerGame;
-        TurboLiveMetrics liveMetrics{};
-        bool             hasLiveMetrics   = false;
-        RamPurgeResult   purgeResult{};
-        TurboStatus      turboStatus{};
+        uint64_t                         requestId        = 0;
+        TurboRequestKind                 kind             = TurboRequestKind::CollectMetrics;
+        bool                             showRefreshToast = false;
+        bool                             isAutoTrigger    = false;
+        std::wstring                     autoTriggerGame;
+        TurboLiveMetrics                 liveMetrics{};
+        bool                             hasLiveMetrics   = false;
+        RamPurgeResult                   purgeResult{};
+        TurboStatus                      turboStatus{};
+        std::vector<FreezableAppEntry>   freezableApps;
+        bool                             hasFreezableApps = false;
+        bool                             reportSaved      = false;
+        std::wstring                     reportPath;
+        TurboSessionReport               sessionReport{};
+        bool                             hasSessionReport = false;
     };
 
     enum class UtilityRequestKind : int {
@@ -411,7 +438,11 @@ private:
         HyperCoreRunBenchmark       = 84,
         HyperCoreRunFps30s          = 85,
         HyperCoreExportReport       = 86,
-        HyperCoreRestartNow         = 87
+        HyperCoreRestartNow         = 87,
+        ExportSupportReport         = 88,
+        DiagScanInventory           = 89,
+        DiagRunHealthCheck          = 90,
+        DiagExportReport            = 91
     };
 
     struct UtilityRequest {
@@ -479,6 +510,10 @@ private:
         uint64_t                        hcForecastGen       = 0;
         bool                            hcAnimateOnboarding = false;
         HyperCoreReportRequest          hcReportReq{};
+        // Wave 53 Part C Diagnostics payloads
+        bool                            diagHasCachedInv    = false;
+        HardwareInventoryReport         diagCachedInv{};
+        HealthCheckReport               diagCachedHealth{};
     };
 
     struct UtilityDoneEvent {
@@ -629,6 +664,26 @@ private:
         bool                            hasHcReportResult      = false;
         bool                            hcRestartBannerOk      = false;
         std::wstring                    hcRestartBannerDetail;
+        // Wave 53 Part A SafetyNet, CompatProfile, CrashGuard, LegacyRisky & Support Report payloads
+        CompatProfile                   compatProfile{};
+        bool                            hasCompatProfile       = false;
+        CrashGuardReport                crashGuardReport{};
+        bool                            hasCrashGuardReport    = false;
+        LegacyRiskyNotice               legacyRiskyNotice{};
+        bool                            hasLegacyRiskyNotice   = false;
+        bool                            expertModeEnabled      = false;
+        bool                            hasExpertModeEnabled   = false;
+        bool                            hcNeedsConfirmRevert   = false;
+        std::wstring                    hcConfirmRevertTitle;
+        SupportReportExportResult       supportReportResult{};
+        bool                            hasSupportReportResult = false;
+        // Wave 53 Part C Diagnostics payloads
+        HardwareInventoryReport         diagInvReport{};
+        bool                            hasDiagInvReport       = false;
+        HealthCheckReport               diagHealthReport{};
+        bool                            hasDiagHealthReport    = false;
+        DiagnosticsExportResult         diagExportResult{};
+        bool                            hasDiagExportResult    = false;
     };
 
     static LRESULT CALLBACK StaticWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -772,6 +827,14 @@ private:
         DWORD triggerGamePid = 0);
     void EnqueueTurboDeactivate();
     void EnqueueTurboBoostGamePid(DWORD pid);
+    void EnqueueTurboLiveTick();
+    void EnqueueTurboScanFreezableApps();
+    void EnqueueTurboSaveSessionReport();
+    void EnqueueTurboPowerSourceChanged(bool onBattery);
+    bool ShouldRunTurboLiveTimer() const noexcept;
+    void SyncTurboLiveTimerState() noexcept;
+    void SyncTurboHardwareContextToView();
+    void RefreshTurboNewBadges();
     void OnTurboDone();
     void RefreshOverviewLiveRam() noexcept;
     void RegisterTurboRestoreHotkey() noexcept;
@@ -911,6 +974,33 @@ private:
     void OnHyperCoreProgress();
     void HandleHyperCoreCaptureTimer();
 
+    // Wave 53 Part A SafetyNet orchestration (ConfirmRevert, Safe Mode Rescue, Expert Mode, Support Report)
+    void EnqueueExportSupportReport();
+    void OpenSafeModeRescueIfNeeded();
+    void CheckPendingDisplayConfirmAfterReboot();
+    void SyncExpertModeToViews(bool enabled);
+    void HandleReviewLegacyRisky();
+
+    // Wave 53 Part B "Mới" Badges & Non-Blocking What's New Banner wiring
+    void InitializeAndSyncNewBadges();
+    void RefreshNewBadgesToViews();
+
+    // Wave 53 Part C Diagnostics (Hardware Inventory, Health Check, C4 Quick Tests, Export) & Multi-View Capture
+    void EnqueueDiagInventoryScan(bool showToast = false);
+    void EnqueueDiagHealthCheck(bool showToast = false);
+    void EnqueueDiagExportReport();
+    void OpenDiagReportsFolder();
+    void CopyDiagSpecsToClipboard();
+    void StartDiagSpeakerTest(bool leftChannel);
+    void StopDiagSpeakerTest() noexcept;
+    void StartDiagDiskSpeedTest();
+    void StopDiagDiskSpeedTest() noexcept;
+    void StartDiagThermalLoadTest();
+    void StopDiagThermalLoadTest() noexcept;
+    void OnDiagProgress();
+    void HandleWave53CaptureTimer();
+    void HandleWave54CaptureTimer();
+
     // System Tray & Toast-setting helpers
     std::wstring BuildTrayTooltipText() const;
     void MinimizeToTray() noexcept;
@@ -984,8 +1074,9 @@ private:
     ComRef<IDWriteTextFormat>         fontHeroNum_;
     ComRef<IDWriteTextFormat>         fontBrand_;
     ComRef<IDWriteTextFormat>         fontBrandAccent_;
-    float                             brandShortW_  = 40.0f;
-    float                             brandAccentW_ = 48.0f;
+    float                             brandShortW_   = 40.0f;
+    float                             brandAccentW_  = 48.0f;
+    float                             brandVerPillW_ = 42.0f;
 
     // Navigation, custom 2-button titlebar controls (0=min, 1=close), crystal-white floating dock, and top-right spinner toast
     int                        activeTab_        = 0;
@@ -1129,7 +1220,9 @@ private:
     std::mutex                      turboEventsMutex_;
     std::deque<TurboDoneEvent>      turboDoneEvents_;
     bool                            turboBusy_          = false;
-    bool                            turboMetricsLoaded_ = false;
+    bool                            turboMetricsLoaded_    = false;
+    bool                            turboLiveTimerRunning_ = false;
+    std::atomic<bool>               turboLiveTickInFlight_{false};
 
     // Persistent event-driven UtilityWorker (DNS, Repair, VSS Restore Points, Quick Clean — 0% CPU idle)
     std::thread                     utilityWorkerThread_;
@@ -1265,6 +1358,75 @@ private:
     ULONGLONG                       hcCaptureIdleStartTick_   = 0;
     FILETIME                        hcCaptureKernelStart_{};
     FILETIME                        hcCaptureUserStart_{};
+
+    // Wave 53 Part A SafetyNet UI & cached state (0.0% CPU idle when closed)
+    ConfirmRevertModal              confirmRevertModal_;
+    bool                            expertModeEnabled_        = false;
+    CompatProfile                   lastCompatProfile_{};
+    CrashGuardReport                lastCrashGuard_{};
+    LegacyRiskyNotice               lastLegacyRisky_{};
+    bool                            appStateLoaded_           = false;
+
+    // Wave 53 Part C Diagnostics worker state (ZERO polling timers; 0.0% CPU idle when settled)
+    enum class DiagUpdateKind : int {
+        InvProgress     = 0,
+        HealthProgress  = 1,
+        SpeakerDone     = 2,
+        DiskProgress    = 3,
+        DiskDone        = 4,
+        ThermalSample   = 5,
+        ThermalDone     = 6
+    };
+    struct DiagUiUpdate {
+        DiagUpdateKind    kind         = DiagUpdateKind::InvProgress;
+        int               step         = 0;
+        int               total        = 0;
+        int               pct          = 0;
+        std::wstring      label;
+        DiskSpeedResult   diskResult{};
+        ThermalTestSample thermalSample{};
+    };
+    std::mutex                      diagUiMutex_;
+    std::deque<DiagUiUpdate>        pendingDiagUpdates_;
+    HardwareInventoryReport         cachedInvReport_{};
+    HealthCheckReport               cachedHealthReport_{};
+    bool                            diagInvScanned_           = false;
+    bool                            diagInvBusy_              = false;
+    bool                            diagHealthScanned_        = false;
+    bool                            diagHealthBusy_           = false;
+    bool                            diagExportBusy_           = false;
+    std::atomic<bool>               diagInvCancel_{false};
+    std::atomic<bool>               diagHealthCancel_{false};
+    std::atomic<bool>               diagSpeakerCancel_{false};
+    std::atomic<bool>               diagDiskCancel_{false};
+    std::atomic<bool>               diagThermalCancel_{false};
+    std::thread                     diagSpeakerThread_;
+    std::thread                     diagDiskThread_;
+    std::thread                     diagThermalThread_;
+
+    // Wave 53 Multi-View Visual Verification Capture Mode (--capture-wave53-views=<dir> ONLY)
+    std::wstring                    wave53CaptureDir_;
+    int                             wave53CapturePhase_       = 0;
+    ULONGLONG                       wave53CaptureStartTick_   = 0;
+    ULONGLONG                       wave53CapturePhaseTick_   = 0;
+    ULONGLONG                       wave53CaptureIdleStartTick_ = 0;
+    FILETIME                        wave53CaptureKernelStart_{};
+    FILETIME                        wave53CaptureUserStart_{};
+    std::vector<std::string>        wave53CaptureLogLines_;
+
+    // Wave 54 6-View Live Direct2D Capture Mode (--capture-wave54-views=<dir> ONLY)
+    std::wstring                    wave54CaptureDir_;
+    int                             wave54CapturePhase_         = 0;
+    ULONGLONG                       wave54CaptureStartTick_     = 0;
+    ULONGLONG                       wave54CapturePhaseTick_     = 0;
+    ULONGLONG                       wave54CaptureIdleStartTick_ = 0;
+    FILETIME                        wave54CaptureKernelStart_{};
+    FILETIME                        wave54CaptureUserStart_{};
+    double                          wave54IdleCpuPct_           = 0.0;
+    bool                            wave54NeedsAnimAtIdle_      = false;
+    bool                            wave54ThermalStopped_       = false;
+    bool                            wave54EtwStopped_           = false;
+    std::vector<std::string>        wave54CaptureLogLines_;
 
     // Hotkey shell restore worker
     std::atomic<bool> shellRestoreRunning_{false};

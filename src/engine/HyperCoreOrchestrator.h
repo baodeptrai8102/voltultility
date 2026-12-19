@@ -163,14 +163,22 @@ struct HealthGateReport {
 };
 
 struct DriftReport {
+    struct DriftedItemDisplay {
+        std::string id;
+        std::wstring viName;
+        HyperCoreZoneId zone = HyperCoreZoneId::WindowsCore;
+    };
+
     bool checked = false;
     bool windowsBuildChanged = false;
     std::string recordedBuild;
     std::string currentBuild;
     std::vector<std::string> driftedItemIds;
+    std::vector<DriftedItemDisplay> driftedItems;
     std::array<bool, kHyperCoreZoneCount> driftedZones{};
     std::wstring summary;
 };
+using DriftedItemDisplay = DriftReport::DriftedItemDisplay;
 
 struct CompatEntry {
     std::string category; // "virtualization", "anticheat", "optimizer", "vpn_security"
@@ -204,6 +212,8 @@ struct HyperCoreApplyResult {
     int succeeded = 0;
     int skipped = 0;
     int failed = 0;
+    int driftedTotal = 0;
+    int driftedRestored = 0;
     bool needsReboot = false;
     bool tamperProtectionNotice = false;
     std::wstring summary;
@@ -454,7 +464,7 @@ public:
     static bool RunLayeredOwnershipSelfTestSync(std::wstring& outReport);
     Stage2CatalogAudit BuildStage2VerificationSummarySync(TweakEngine& tweakEngine);
     static std::vector<EnginePowerGuidAuditEntry> AuditEnginePowerCfgGuidsSync();
-    LegacyRiskyNotice DetectLegacyRiskyEnabledItemsSync(TweakEngine& tweakEngine) const;
+    LegacyRiskyNotice DetectLegacyRiskyEnabledItemsSync(TweakEngine& tweakEngine);
     OfflineRecoverySnapshot ExportOfflineRecoverySnapshot() const;
     bool EnsureSessionVssBeforeApplySync(std::wstring* outStatusVi = nullptr);
     void ResetSessionVssFlagForTest() noexcept;

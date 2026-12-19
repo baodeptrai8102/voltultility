@@ -81,3 +81,25 @@ Tiếp nối bảng màu sáng Trắng – Xanh băng nhạt, tương phản ch�
 - **Chẩn đoán & Thông số Phần cứng 4 trạng thái (Phần C):**
   - `W53_HEALTH_OK` `#15803D` · `W53_HEALTH_WARN` `#B45309` · `W53_HEALTH_CRIT` `#B91C1C` · `W53_HEALTH_UNKNOWN` `#64748B`
   - `W53_SPEC_KEY_TEXT` `#5A728E` · `W53_SPEC_DIVIDER` `#E3EFFB` · `W53_SPEC_GROUP_BG` `#F3F8FE`
+
+## 9. Bộ Token v3.2 — Overdrive 20 Mô-đun & HyperCore 3 Tầng (`W54_*`, Wave 54)
+Giữ vững hệ màu sáng Trắng Băng – Xanh Da Trời Nhạt (`Ice White – Soft Sky Blue`), tương phản chữ `>= 4.5:1`, KHÔNG neon / glassmorphism / `PushLayer`, công tắc giữ đồng nhất xanh thương hiệu (chỉ tô màu rủi ro lên nhãn badge):
+- **Nhãn "Mới" màu xanh ngọc (`W54_NEW_*`):**
+  - `W54_NEW_BG` `#E6FAF5` · `W54_NEW_BORDER` `#6EE7B7` · `W54_NEW_TEXT` `#047857` *(tương phản `~5.2:1`, luôn đi kèm chữ `"Mới"`)* · `W54_NEW_DOT` `#10B981`
+- **Mũi tên biến thiên Overdrive (`W54_DELTA_*`) & Dải bảo vệ nhiệt (`W54_THERMAL_*`):**
+  - `W54_DELTA_GOOD` `#15803D` · `W54_DELTA_NEUTRAL` `#64748B` · `W54_DELTA_WARN` `#D97706`
+  - Bình thường: `W54_THERMAL_OK_BG` `#E8F8F0` · `W54_THERMAL_OK_BORDER` `#A7F3D0` · `W54_THERMAL_OK_TEXT` `#15803D`
+  - Cảnh báo nhiệt: `W54_THERMAL_WARN_BG` `#FEF6E7` · `W54_THERMAL_WARN_BORDER` `#FCD99B` · `W54_THERMAL_WARN_TEXT` `#B45309`
+- **Thanh chọn phân đoạn, Cường độ 3 mức, Thanh phiên chạy, Thẻ báo cáo & Mờ đáy (`NO PushLayer`):**
+  - `W54_SEG_TRACK_BG` `#EEF4FB` · `W54_SEG_TRACK_BORDER` `#D4E6FA` · `W54_SEG_ACTIVE_BG` `#FFFFFF` · `W54_SEG_ACTIVE_BORDER` `#8EC3FA` · `W54_SEG_ACTIVE_TEXT` `#1D64D8`
+  - `W54_SESSION_BAR_BG` `#F0F7FF` · `W54_SESSION_BAR_BORDER` `#93C5FD` · `W54_SESSION_BAR_TEXT` `#13263E`
+  - `W54_REPORT_CARD_BG` `#F6FBFF` · `W54_REPORT_CARD_BORDER` `#B8D8FA`
+  - `W54_GROUP_DIVIDER` `#DCEAF9` · `W54_GROUP_LABEL` `#526B87`
+  - `W54_FADE_TOP` `#E8F3FF` (alpha `0.00`) · `W54_FADE_BOT` `#E4F1FF` (alpha `0.96`)
+- **Nhãn mức độ rủi ro (`W54_RISK_*`):**
+  - An toàn: `W54_RISK_SAFE_BG` `#E8F8F0` · `W54_RISK_SAFE_BORDER` `#A7F3D0` · `W54_RISK_SAFE_TEXT` `#15803D`
+  - Cảnh báo: `W54_RISK_WARN_BG` `#FEF6E7` · `W54_RISK_WARN_BORDER` `#FCD99B` · `W54_RISK_WARN_TEXT` `#B45309`
+  - Cao / Rủi ro: `W54_RISK_HIGH_BG` `#FEF2F2` · `W54_RISK_HIGH_BORDER` `#FECACA` · `W54_RISK_HIGH_TEXT` `#B91C1C`
+- **Trình đơn phụ `⋯`, Lý do khóa & Dải cảnh báo trôi cấu hình (`W54_MENU_*`, `W54_DRIFT_*`):**
+  - `W54_MENU_BG` `#FFFFFF` · `W54_MENU_BORDER` `#C5DDF8` · `W54_MENU_HOVER` `#EBF4FE` · `W54_DISABLED_REASON` `#64748B`
+  - `W54_DRIFT_BG` `#FFFBEB` · `W54_DRIFT_BORDER` `#FCD34D` · `W54_DRIFT_TEXT` `#92400E` · `W54_DRIFT_BTN_BG` `#FEF3C7` · `W54_DRIFT_BTN_HOVER` `#FDE68A`

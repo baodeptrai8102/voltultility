@@ -21,6 +21,7 @@
 
 #include "engine/VoltHybridVssEngine.h"
 
+#include "core/AppBrand.h"
 #include "core/AtomicFile.h"
 #include "core/BackupManager.h"
 #include "core/CommandRunner.h"
@@ -4078,7 +4079,7 @@ bool VoltHybridVssEngine::TriggerWindowsBlueRestartBanner10s(std::wstring* outDe
     (void)EnableShutdownPrivilege();
 
     std::wstring msg =
-        L"VOLT Engine v3.0 — Đã khôi phục hệ thống về nguyên trạng 100% thành công.\r\n"
+        std::wstring(kAppFullTitle) + L" — Đã khôi phục hệ thống về nguyên trạng 100% thành công.\r\n"
         L"Máy tính sẽ tự động khởi động lại sau 10 giây để áp dụng đầy đủ thay đổi.";
 
     const BOOL ok = ::InitiateSystemShutdownExW(
@@ -4101,9 +4102,12 @@ bool VoltHybridVssEngine::TriggerWindowsBlueRestartBanner10s(std::wstring* outDe
     BackupManager::Instance().LogError(
         "VoltHybridVss", "InitiateSystemShutdownExW", err, "Falling back to silent shutdown.exe /r /f /t 10");
 
+    const std::wstring shutdownArgs =
+        L"/r /f /t 10 /c \"" + std::wstring(kAppFullTitle) +
+        L" — Đã khôi phục hệ thống 100%. Máy tính sẽ tự động khởi động lại sau 10 giây.\"";
     const bool fbOk = ToolRunner::RunSilent(
         GetSystem32Tool(L"shutdown.exe"),
-        L"/r /f /t 10 /c \"VOLT Engine v3.0 — Đã khôi phục hệ thống 100%. Máy tính sẽ tự động khởi động lại sau 10 giây.\"",
+        shutdownArgs,
         6000);
     if (fbOk) {
         gRestartPending.store(true, std::memory_order_release);
@@ -4151,7 +4155,7 @@ bool VoltHybridVssEngine::LaunchWindowsRstrui() {
 bool VoltHybridVssEngine::RunGate5SelfTestSync(std::wstring& outReport) {
     std::string report;
     report.reserve(4096);
-    report += "VOLT Engine v3.0 — Wave 45 Gate 5 Self-Test\n";
+    report += WideToUtf8(kAppFullTitle) + " — Wave 45 Gate 5 Self-Test\n";
     report += "Timestamp = " + WideToUtf8(FormatCurrentLocalDisplayTime()) + "\n";
 
     bool step1WriteOk = false;

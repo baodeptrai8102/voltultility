@@ -4,6 +4,7 @@
 #include "engine/DeepSystemKernelEngine.h"
 #include "engine/HyperCoreBenchmark.h"
 #include "engine/HyperCoreOrchestrator.h"
+#include "engine/TweakTypes.h"
 #include "ui/SmoothScrollController.h"
 #include "views/ViewBase.h"
 
@@ -11,6 +12,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace volt {
@@ -31,6 +33,14 @@ struct HyperCoreSubViewCallbacks {
     std::function<void()> onRebootToBios;
     std::function<void()> onRestartNow;
 
+    // Wave 53 Part A7 safety & support callbacks
+    std::function<void()> onExportSupportReport;
+    std::function<void()> onReviewLegacyRisky;
+    std::function<void()> onRestoreLastLayerFromCrash;
+
+    // Wave 53 Part B "Mới" badge callback
+    std::function<void(const std::string& itemId)> onMarkItemSeen;
+
     // Legacy compat callbacks (kept optional for clean incremental wiring)
     std::function<void()> onCreateVssBefore;
     std::function<void(const DeepKernelSelection& sel)> onApplySelection;
@@ -38,13 +48,14 @@ struct HyperCoreSubViewCallbacks {
     std::function<void(const std::wstring& reason)> onLockedNotice;
 };
 
-// Wave 52 HyperCore – "Bản đồ máy" (Direct2D Technical Blueprint UI):
-// - Asymmetric 4-region layout: Top Intensity Slider (~86px) + 4 Purpose Chips + Live Forecast,
-//   Left Machine Map (~60%, 9 real-hardware vector nodes with cached D2D geometries),
-//   Right Dual-Mode Sliding Drawer (~40%, Detail rows OR Process Field + Before/After Clip Wipe + Telemetry/Report),
-//   Bottom Time Machine Layer Stack (~64px, Gốc -> HyperCore -> Overdrive + 0.9s Hold-to-Confirm + Apply/Cancel).
-// - ZERO iOS toggle card grids, ZERO popup dialogs for risky items (inline 900ms Hold-to-Confirm),
-//   ZERO PushLayer, ZERO lightning icons, ZERO hardcoded hex, 0.0% CPU Idle when settled.
+// Wave 54 (v3.2) HyperCore — Clean 3-Tier Redesign (Direct2D Aero-Tech Light UI):
+// - Tầng 1 (48px): HYPERCORE + Machine Summary + Layer Chip | Segmented 4-Tier (Gốc/Cơ bản/Trung bình/Cao) + Purpose Dropdown + Dùng gợi ý + Overflow ⋯
+// - Optional Collapsible Drift Banner ("Windows vừa đổi N mục" + Xem / Áp dụng lại / Bỏ qua lần này) + high-priority Safety Alert strip
+// - Tầng 2 (2 sub-tabs: Kế hoạch | Kết quả & Đo):
+//     * Kế hoạch: Left (~40%) Compact 9-Zone Blueprint Map + Right (~60%) Scrollable Item List with uniform brand-blue switches, W54_RISK_* badges, W54_NEW_* emerald-teal pills, hover tooltip, 28px bottom fade (ZERO PushLayer)
+//     * Kết quả & Đo: Real Before/After comparison table + Process Field clip wipe + Đo lại ngay / Xuất báo cáo / Báo cáo hỗ trợ
+// - Tầng 3 (54px sticky): Draft summary / explicit disabled reason + [✓] Tạo điểm khôi phục trước + Áp dụng / Hủy
+// - ZERO PushLayer, ZERO lightning icons, ZERO hardcoded hex, 0.0% CPU Idle when settled.
 class HyperCoreSubView final : public ViewBase {
 public:
     HyperCoreSubView();
@@ -55,7 +66,7 @@ public:
 
     void SetCallbacks(HyperCoreSubViewCallbacks cb);
 
-    // Wave 52 Stage 3 data setters
+    // Wave 52 Stage 3 data setters (100% backward compatible)
     void SetCatalogData(std::vector<HyperCorePlanItem> items,
                         const std::wstring& machineRecommendation,
                         HyperCorePreset recommendedPreset = HyperCorePreset::None);
@@ -79,6 +90,20 @@ public:
                       const GameFpsMeasurementResult& afterFps);
     void StartOnboardingScanAnimation() noexcept;
 
+    // Wave 53 Part A7 & Part B setters
+    void SetExpertMode(bool enabled) noexcept;
+    void SetCorporateManagedBanner(bool managed, const std::wstring& text = L"");
+    void SetLegacyRiskyNotice(int count, const std::wstring& summary = L"");
+    void SetCrashGuardNotice(bool show, const std::wstring& text = L"");
+    void SetNewItemIds(std::unordered_set<std::string> newIds);
+
+    // Wave 54 (v3.2) 3-tier UI & Drift Banner accessors/controls
+    bool HasUnsavedDraftChanges() const noexcept;
+    void SetActiveBodyTab(int tabIdx) noexcept;
+    void SetDriftBannerExpanded(bool expanded) noexcept;
+    bool IsDriftBannerVisible() const noexcept;
+    std::wstring GetApplyDisabledReason() const;
+
     // Draft / state accessors
     const std::vector<HyperCorePlanItem>& GetDraftItems() const noexcept { return items_; }
     HyperCoreLevel GetCurrentDraftLevel() const noexcept { return currentLevel_; }
@@ -101,47 +126,69 @@ public:
     void OnDiscardDeviceResources() noexcept override;
     bool WantsHandCursor() const noexcept override;
     UiCursor GetDesiredCursor() const noexcept override;
+    bool HasOpenDropdown() const noexcept override;
+    bool CloseOpenDropdown() noexcept override;
     bool UpdateAnimation(float dtSeconds) override;
     bool NeedsAnimation() const noexcept override;
 
 private:
-    enum class RightPaneMode : int {
-        ZoneDetail = 0,
-        ResultsAndTelemetry = 1,
+    static constexpr int kPurposeOptionCount = 6;
+    static constexpr int kOverflowItemCount  = 3;
+
+    enum class AlertKind : int {
+        None = 0,
+        VssFailed,
+        CrashGuard,
+        HealthGate,
+        LegacyRisky,
+        CorporateManaged,
+    };
+
+    enum class BodyTab : int {
+        Plan = 0,
+        Results = 1,
+    };
+
+    enum class PopupKind : int {
+        None = 0,
+        PurposeDropdown,
+        OverflowMenu,
     };
 
     enum class HoldTargetKind : int {
         None = 0,
         RiskyItemRow,
-        PeelHyperCore,
-        RestoreAllOriginal,
     };
 
     enum class HitKind : int {
         None = 0,
-        SliderTrack,
-        SliderSnap,
-        PresetChip,
-        BtnRescan,
-        BtnToggleResults,
-        BtnUseRecommendation,
+        TierSegment,
+        PurposeDropdownBtn,
+        UseRecBtn,
+        OverflowBtn,
+        PurposeMenuItem,
+        OverflowMenuItem,
+        PopupBackdrop,
         AlertPrimaryBtn,
         AlertSecondaryBtn,
+        DriftExpandBtn,
+        DriftReapplyBtn,
+        DriftDismissBtn,
+        BodyTabBtn,
         MapNode,
-        DrawerRow,
-        DrawerRowHoldBtn,
-        DrawerBiosRebootBtn,
-        DrawerBackToDetailBtn,
+        ItemRow,
+        ItemToggle,
+        ItemHoldBtn,
+        BiosRebootBtn,
         WipeDivider,
         BtnRunBenchmark,
         BtnRunFps30s,
         BtnExportReport,
+        BtnExportSupportReport,
         BtnRestartNow,
-        DrawerScrollbarThumb,
-        DrawerScrollbarTrack,
-        BtnPeelHyperCore,
-        BtnRestoreAllOriginal,
-        VssAutoToggle,
+        ScrollbarThumb,
+        ScrollbarTrack,
+        VssCheckbox,
         BtnApplyPlan,
         BtnCancelApply,
     };
@@ -155,79 +202,96 @@ private:
 
     struct MapNodeGeometry {
         D2D1_POINT_2F center{};
-        float radius = 24.0f;
-        D2D1_RECT_F hitRect{};
+        float radius = 21.0f;
+        D2D1_RECT_F cellRect{};
         D2D1_RECT_F labelRect{};
+        D2D1_RECT_F countRect{};
     };
 
-    struct DrawerRowLayout {
+    struct ItemRowLayout {
         int itemIndex = -1;
         D2D1_RECT_F rect{};
-        D2D1_RECT_F holdBtnRect{};
+        D2D1_RECT_F controlRect{};
         bool isRiskyHold = false;
+        bool isLocked = false;
     };
 
     struct LayoutMetrics {
-        // Region 1: Top bar (+ optional alert strip)
+        // Tầng 1: Single-row Top Header (48px)
         D2D1_RECT_F topBarRect{};
-        D2D1_RECT_F sliderTrackRect{};
-        std::array<D2D1_RECT_F, 4> sliderSnapHitRects{};
-        std::array<D2D1_POINT_2F, 4> sliderSnapPoints{};
-        D2D1_POINT_2F sliderGhostPoint{};
-        std::array<D2D1_RECT_F, 4> presetChipRects{};
-        D2D1_RECT_F btnRescanRect{};
-        D2D1_RECT_F btnResultsRect{};
-        D2D1_RECT_F summaryLineRect{};
+        D2D1_RECT_F titleRect{};
+        D2D1_RECT_F layerChipRect{};
+        D2D1_RECT_F machineSummaryRect{};
+        D2D1_RECT_F segTrackRect{};
+        std::array<D2D1_RECT_F, 4> segRects{};
+        D2D1_RECT_F btnPurposeRect{};
         D2D1_RECT_F btnUseRecRect{};
+        D2D1_RECT_F btnOverflowRect{};
 
+        // Floating Popups (anchored to Tầng 1 triggers)
+        D2D1_RECT_F purposeMenuRect{};
+        std::array<D2D1_RECT_F, kPurposeOptionCount> purposeMenuItemRects{};
+        D2D1_RECT_F overflowMenuRect{};
+        std::array<D2D1_RECT_F, kOverflowItemCount> overflowMenuItemRects{};
+
+        // Optional High-Priority Safety Strip
         bool hasAlertBar = false;
         D2D1_RECT_F alertBarRect{};
         D2D1_RECT_F alertPrimaryBtnRect{};
         D2D1_RECT_F alertSecondaryBtnRect{};
 
-        // Region 2: Left Machine Map (~60%)
+        // Optional Collapsible Drift Banner
+        bool hasDriftBanner = false;
+        D2D1_RECT_F driftBarRect{};
+        D2D1_RECT_F driftExpandBtnRect{};
+        D2D1_RECT_F driftReapplyBtnRect{};
+        D2D1_RECT_F driftDismissBtnRect{};
+        bool hasDriftExpandedList = false;
+        D2D1_RECT_F driftExpandedRect{};
+
+        // Tầng 2: Sub-tab Bar (34px) + Body Frame
+        D2D1_RECT_F tabBarRect{};
+        std::array<D2D1_RECT_F, 2> tabRects{};
+        D2D1_RECT_F tabRightHintRect{};
+
+        // Sub-tab 0: Kế hoạch (Left ~40% Map + Right ~60% Scrollable List)
         D2D1_RECT_F mapRect{};
-        D2D1_POINT_2F mapCenter{};
-        float coreRingRadius = 90.0f;
-        float securityRingRadius = 150.0f;
-        float powerRailY = 0.0f;
         std::array<MapNodeGeometry, kHyperCoreZoneCount> nodes{};
         D2D1_RECT_F mapCaptionRect{};
 
-        // Region 3: Right Dual-Mode Sliding Drawer (~40%)
-        D2D1_RECT_F drawerRect{};
-        D2D1_RECT_F drawerHeaderRect{};
-        D2D1_RECT_F drawerViewportRect{};
-        D2D1_RECT_F drawerScrollTrack{};
-        D2D1_RECT_F drawerScrollThumb{};
-        float drawerContentHeight = 0.0f;
-        float drawerMaxScroll = 0.0f;
+        D2D1_RECT_F listCardRect{};
+        D2D1_RECT_F listHeaderRect{};
+        D2D1_RECT_F listViewportRect{};
+        D2D1_RECT_F listFadeRect{};
+        D2D1_RECT_F contextCardRect{};
+        D2D1_RECT_F biosBtnRect{};
+        std::vector<ItemRowLayout> itemRows;
 
-        // Detail mode dynamic sub-rects (in viewport coordinates, scrolled)
-        D2D1_RECT_F detailContextCardRect{};
-        D2D1_RECT_F detailBiosBtnRect{};
-        std::vector<DrawerRowLayout> detailRows;
-
-        // Results / Process Field mode rects (in viewport coordinates, scrolled)
-        D2D1_RECT_F resultsBackBtnRect{};
-        D2D1_RECT_F resultCardRect{};
+        // Sub-tab 1: Kết quả & Đo (Full-width scrollable)
+        D2D1_RECT_F resultsCardRect{};
+        D2D1_RECT_F resultsViewportRect{};
+        D2D1_RECT_F resultsFadeRect{};
+        D2D1_RECT_F resultBannerRect{};
         D2D1_RECT_F resultRestartBtnRect{};
-        D2D1_RECT_F resultExportBtnRect{};
-        D2D1_RECT_F processFieldRect{};
-        D2D1_RECT_F wipeHandleRect{};
-        D2D1_RECT_F telemetryTableRect{};
         D2D1_RECT_F btnRunBenchmarkRect{};
         D2D1_RECT_F btnRunFpsRect{};
-        D2D1_RECT_F btnExportBottomRect{};
+        D2D1_RECT_F btnExportReportRect{};
+        D2D1_RECT_F btnSupportReportRect{};
+        D2D1_RECT_F telemetryTableRect{};
+        D2D1_RECT_F processFieldRect{};
+        D2D1_RECT_F wipeHandleRect{};
+        D2D1_RECT_F recoveryHintRect{};
 
-        // Region 4: Bottom Time Machine + Action Bar (~64px)
+        // Shared active scrollbar metrics
+        D2D1_RECT_F scrollTrackRect{};
+        D2D1_RECT_F scrollThumbRect{};
+        float contentHeight = 0.0f;
+        float maxScroll = 0.0f;
+
+        // Tầng 3: Sticky Action Bar (54px)
         D2D1_RECT_F bottomBarRect{};
-        D2D1_RECT_F layerBaseRect{};
-        D2D1_RECT_F layerHcRect{};
-        D2D1_RECT_F layerOdRect{};
-        D2D1_RECT_F btnPeelHcRect{};
-        D2D1_RECT_F btnRestoreAllRect{};
-        D2D1_RECT_F vssToggleRect{};
+        D2D1_RECT_F bottomSummaryRect{};
+        D2D1_RECT_F vssCheckboxRect{};
         D2D1_RECT_F btnApplyRect{};
         D2D1_RECT_F btnCancelRect{};
     };
@@ -240,13 +304,16 @@ private:
     void BuildZoneGlyphGeometries(ID2D1Factory* factory) noexcept;
 
     // State & draft helpers
+    AlertKind ActiveAlertKind() const noexcept;
+    bool IsPlanItemNew(const HyperCorePlanItem& item) const noexcept;
+    void MarkPlanItemSeenIfNew(const HyperCorePlanItem& item);
+    void ClampHiddenExpertDraftItems() noexcept;
     void RecomputeZonesAndSummary();
-    void ApplySliderLevel(HyperCoreLevel level, bool notifyDraft);
+    void ApplyTierLevel(HyperCoreLevel level, bool notifyDraft);
     void ApplyPurposePreset(HyperCorePreset preset);
     void ToggleItemInDraft(int itemIndex);
     void SelectZone(HyperCoreZoneId zone, bool animateSlide);
-    void SwitchRightMode(RightPaneMode mode, bool animateSlide);
-    void StartHold(HoldTargetKind kind, int itemIndex, bool fromKeyboard) noexcept;
+    void StartHold(int itemIndex, bool fromKeyboard) noexcept;
     void CancelHold() noexcept;
     void ConfirmHoldAction();
     void RebuildZoneFilteredIndices();
@@ -255,19 +322,21 @@ private:
     // Layout & hit testing
     LayoutMetrics ComputeLayout(const D2D1_RECT_F& bounds) const;
     HitTarget HitTest(float x, float y, const LayoutMetrics& m) const;
-    int SliderSnapFromX(float x, const LayoutMetrics& m) const noexcept;
-    SmoothScrollController& ActiveRightScroll() noexcept;
-    const SmoothScrollController& ActiveRightScroll() const noexcept;
+    SmoothScrollController& ActiveScroll() noexcept;
+    const SmoothScrollController& ActiveScroll() const noexcept;
 
     // Rendering helpers
-    void RenderTopBar(const UiResources& ui, const LayoutMetrics& m) const;
+    void RenderTopHeader(const UiResources& ui, const LayoutMetrics& m) const;
     void RenderAlertBar(const UiResources& ui, const LayoutMetrics& m) const;
-    void RenderMachineMap(const UiResources& ui, const LayoutMetrics& m) const;
-    void RenderRightDrawer(const UiResources& ui, const LayoutMetrics& m) const;
-    void RenderDetailMode(const UiResources& ui, const LayoutMetrics& m, float slideX) const;
-    void RenderResultsMode(const UiResources& ui, const LayoutMetrics& m, float slideX) const;
-    void RenderProcessField(const UiResources& ui, const D2D1_RECT_F& fieldRect, const LayoutMetrics& m) const;
+    void RenderDriftBanner(const UiResources& ui, const LayoutMetrics& m) const;
+    void RenderSubTabBar(const UiResources& ui, const LayoutMetrics& m) const;
+    void RenderPlanMap(const UiResources& ui, const LayoutMetrics& m) const;
+    void RenderPlanItemList(const UiResources& ui, const LayoutMetrics& m, float slideX) const;
+    void RenderResultsTab(const UiResources& ui, const LayoutMetrics& m, float slideX) const;
+    void RenderProcessField(const UiResources& ui, const D2D1_RECT_F& fieldRect) const;
     void RenderBottomBar(const UiResources& ui, const LayoutMetrics& m) const;
+    void RenderPopups(const UiResources& ui, const LayoutMetrics& m) const;
+    void RenderHoverTooltip(const UiResources& ui, const D2D1_RECT_F& bounds, const LayoutMetrics& m) const;
 
     void DrawArcSegment(const UiResources& ui,
                         float cx,
@@ -285,12 +354,11 @@ private:
                       bool hovered,
                       bool enabled,
                       bool isDanger) const noexcept;
-    void DrawItemStateGlyph(const UiResources& ui,
-                            float cx,
-                            float cy,
-                            HyperCoreItemLiveState state,
-                            bool draftDiff,
-                            bool locked) const noexcept;
+    void DrawBrandToggleSwitch(const UiResources& ui,
+                               const D2D1_RECT_F& rect,
+                               bool isOn,
+                               bool hovered,
+                               bool enabled) const noexcept;
     void DrawTextNoSnap(const UiResources& ui,
                         std::wstring_view text,
                         IDWriteTextFormat* fmt,
@@ -307,9 +375,9 @@ private:
     std::vector<int> selectedZoneItemIndices_;
 
     HyperCoreZoneId selectedZone_ = HyperCoreZoneId::Cpu;
-    int focusedZoneIdx_ = -1;     // Keyboard focus on map node (0..8, -1 = none)
-    int focusedRowIdx_ = -1;      // Keyboard focus inside detail drawer
-    RightPaneMode rightMode_ = RightPaneMode::ZoneDetail;
+    int focusedZoneIdx_ = -1;
+    int focusedRowIdx_ = -1;
+    BodyTab bodyTab_ = BodyTab::Plan;
 
     HyperCoreLevel currentLevel_ = HyperCoreLevel::Original;
     HyperCorePreset activePreset_ = HyperCorePreset::None;
@@ -321,6 +389,8 @@ private:
     LayerStackInfo layerStack_{};
     HealthGateReport healthGate_{};
     DriftReport drift_{};
+    bool driftExpanded_ = false;
+    bool driftDismissedForSession_ = false;
     CompatReport compat_{};
 
     HardwareSnapshot hwSnapshot_{};
@@ -330,7 +400,7 @@ private:
 
     HyperCoreTelemetrySnapshot beforeTelemetry_{};
     HyperCoreTelemetrySnapshot afterTelemetry_{};
-    std::vector<uint8_t> dotStoppedFlags_; // 1 if beforeTelemetry_.processDots[i] stopped in afterTelemetry_
+    std::vector<uint8_t> dotStoppedFlags_;
 
     bool presentMonAvailable_ = false;
     GameFpsMeasurementResult beforeFps_{};
@@ -346,38 +416,55 @@ private:
     std::wstring vssFailedReason_;
     bool autoCreateVss_ = true;
 
+    // Wave 53 Part A7 & Part B state
+    bool expertMode_ = false;
+    bool corporateManaged_ = false;
+    std::wstring corporateBannerText_;
+    int legacyRiskyCount_ = 0;
+    std::wstring legacyRiskySummary_;
+    bool crashGuardNoticeOpen_ = false;
+    std::wstring crashGuardNoticeText_;
+    std::unordered_set<std::string> newItemIds_;
+
     bool busy_ = false;
     std::wstring busyText_;
     bool hasHybridBaseline_ = false;
     DeepKernelStatus legacyStatus_{};
 
+    // Floating popups & 2-click safety confirm inside overflow menu
+    PopupKind openPopup_ = PopupKind::None;
+    int overflowConfirmArmedIdx_ = -1; // 1 = PeelHyperCore, 2 = RestoreAllOriginal
+
     // Interaction state
     D2D1_RECT_F lastBounds_{};
     bool hasLastBounds_ = false;
+    float lastMouseX_ = -1.0f;
+    float lastMouseY_ = -1.0f;
     HitTarget hover_{};
     HitTarget pressed_{};
 
-    bool draggingSlider_ = false;
-    float sliderVisualPos_ = 0.0f; // 0.0..3.0
-    float sliderAnimStart_ = 0.0f;
-    float sliderAnimTarget_ = 0.0f;
-    float sliderAnimElapsed_ = 1.0f;
-    bool sliderAnimating_ = false;
+    // Segmented tier pill smooth slide (180ms EaseOutCubic -> 0% idle CPU)
+    float segVisualPos_ = 0.0f;
+    float segAnimStart_ = 0.0f;
+    float segAnimTarget_ = 0.0f;
+    float segAnimElapsed_ = 1.0f;
+    bool segAnimating_ = false;
 
     bool draggingWipe_ = false;
-    float wipeRatio_ = 0.5f; // 0.08..0.92
+    float wipeRatio_ = 0.5f;
 
     bool draggingScrollbar_ = false;
     float dragGrabOffsetY_ = 0.0f;
-    SmoothScrollController detailScroll_{};
+    SmoothScrollController planScroll_{};
     SmoothScrollController resultsScroll_{};
 
     // Finite animations (strictly sleep when settled -> 0.0% CPU Idle!)
     bool onboardingAnimActive_ = false;
     float onboardingElapsed_ = 0.0f;
+    uint64_t onboardingStartTickMs_ = 0ULL;
 
-    bool drawerSlideActive_ = false;
-    float drawerSlideElapsed_ = 0.0f;
+    bool slideAnimActive_ = false;
+    float slideAnimElapsed_ = 0.0f;
 
     bool applyStepAnimActive_ = false;
     float applyStepElapsed_ = 0.0f;
@@ -386,12 +473,12 @@ private:
     bool dotFadeActive_ = false;
     float dotFadeElapsed_ = 0.0f;
 
-    // Inline 900ms Hold-to-Confirm state (mouse or Enter key)
+    // Inline 900ms Hold-to-Confirm state for Risky items (mouse or Enter key)
     HoldTargetKind holdKind_ = HoldTargetKind::None;
     int holdItemIndex_ = -1;
     bool holdActive_ = false;
     bool holdFromKeyboard_ = false;
-    float holdProgress_ = 0.0f; // 0..1
+    float holdProgress_ = 0.0f;
 
     // Cached device-independent D2D / DWrite resources
     ID2D1Factory* cachedFactory_ = nullptr;
@@ -405,11 +492,14 @@ private:
     IDWriteTextFormat* fmtBodyBold_ = nullptr;   // 13px SemiBold
     IDWriteTextFormat* fmtSmall_ = nullptr;      // 12px Regular
     IDWriteTextFormat* fmtSmallBold_ = nullptr;  // 12px SemiBold
+    IDWriteTextFormat* fmtBadge_ = nullptr;      // 11px SemiBold
 
-    // Cached device-dependent brushes
+    // Cached device-dependent brushes (ZERO per-frame brush creation!)
     ID2D1HwndRenderTarget* cachedRt_ = nullptr;
     ID2D1LinearGradientBrush* brApplyPrimary_ = nullptr;
     ID2D1LinearGradientBrush* brApplyPrimaryHover_ = nullptr;
+    ID2D1LinearGradientBrush* brToggleOn_ = nullptr;
+    ID2D1LinearGradientBrush* brBottomFade_ = nullptr;
 };
 
 } // namespace volt

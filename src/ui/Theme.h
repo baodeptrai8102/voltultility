@@ -1100,6 +1100,65 @@ inline constexpr D2D1_COLOR_F W53_SPEC_KEY_TEXT              = HexColor(0x5A728E
 inline constexpr D2D1_COLOR_F W53_SPEC_DIVIDER               = HexColor(0xE3EFFB);
 inline constexpr D2D1_COLOR_F W53_SPEC_GROUP_BG              = HexColor(0xF3F8FE);
 
+// ---------------------------------------------------------------------------
+// Wave 54 (v3.2): Overdrive 20-Module & HyperCore 3-Tier Redesign Tokens
+// Strict Ice White - Soft Sky Blue Light Palette (ZERO neon, ZERO PushLayer, >= 4.5:1 contrast)
+// ---------------------------------------------------------------------------
+// Emerald-teal "Mới" badge
+inline constexpr D2D1_COLOR_F W54_NEW_BG                     = HexColor(0xE6FAF5);
+inline constexpr D2D1_COLOR_F W54_NEW_BORDER                 = HexColor(0x6EE7B7);
+inline constexpr D2D1_COLOR_F W54_NEW_TEXT                   = HexColor(0x047857);
+inline constexpr D2D1_COLOR_F W54_NEW_DOT                    = HexColor(0x10B981);
+
+// Overdrive Delta Arrows & Thermal Guard Strip
+inline constexpr D2D1_COLOR_F W54_DELTA_GOOD                 = HexColor(0x15803D);
+inline constexpr D2D1_COLOR_F W54_DELTA_NEUTRAL              = HexColor(0x64748B);
+inline constexpr D2D1_COLOR_F W54_DELTA_WARN                 = HexColor(0xD97706);
+inline constexpr D2D1_COLOR_F W54_THERMAL_OK_BG              = HexColor(0xE8F8F0);
+inline constexpr D2D1_COLOR_F W54_THERMAL_OK_BORDER          = HexColor(0xA7F3D0);
+inline constexpr D2D1_COLOR_F W54_THERMAL_OK_TEXT            = HexColor(0x15803D);
+inline constexpr D2D1_COLOR_F W54_THERMAL_WARN_BG            = HexColor(0xFEF6E7);
+inline constexpr D2D1_COLOR_F W54_THERMAL_WARN_BORDER        = HexColor(0xFCD99B);
+inline constexpr D2D1_COLOR_F W54_THERMAL_WARN_TEXT          = HexColor(0xB45309);
+
+// Segmented Controls, 3-Step Intensity, Session Bar, Report Card & Bottom Fade (NO PushLayer)
+inline constexpr D2D1_COLOR_F W54_SEG_TRACK_BG               = HexColor(0xEEF4FB);
+inline constexpr D2D1_COLOR_F W54_SEG_TRACK_BORDER           = HexColor(0xD4E6FA);
+inline constexpr D2D1_COLOR_F W54_SEG_ACTIVE_BG              = HexColor(0xFFFFFF);
+inline constexpr D2D1_COLOR_F W54_SEG_ACTIVE_BORDER          = HexColor(0x8EC3FA);
+inline constexpr D2D1_COLOR_F W54_SEG_ACTIVE_TEXT            = HexColor(0x1D64D8);
+inline constexpr D2D1_COLOR_F W54_SESSION_BAR_BG             = HexColor(0xF0F7FF);
+inline constexpr D2D1_COLOR_F W54_SESSION_BAR_BORDER         = HexColor(0x93C5FD);
+inline constexpr D2D1_COLOR_F W54_SESSION_BAR_TEXT           = HexColor(0x13263E);
+inline constexpr D2D1_COLOR_F W54_REPORT_CARD_BG             = HexColor(0xF6FBFF);
+inline constexpr D2D1_COLOR_F W54_REPORT_CARD_BORDER         = HexColor(0xB8D8FA);
+inline constexpr D2D1_COLOR_F W54_GROUP_DIVIDER              = HexColor(0xDCEAF9);
+inline constexpr D2D1_COLOR_F W54_GROUP_LABEL                = HexColor(0x526B87);
+inline constexpr D2D1_COLOR_F W54_FADE_TOP                   = HexColor(0xE8F3FF, 0.0f);
+inline constexpr D2D1_COLOR_F W54_FADE_BOT                   = HexColor(0xE4F1FF, 0.96f);
+
+// Risk Badges (color ONLY on badge; switches remain uniform brand blue)
+inline constexpr D2D1_COLOR_F W54_RISK_SAFE_BG               = HexColor(0xE8F8F0);
+inline constexpr D2D1_COLOR_F W54_RISK_SAFE_BORDER           = HexColor(0xA7F3D0);
+inline constexpr D2D1_COLOR_F W54_RISK_SAFE_TEXT             = HexColor(0x15803D);
+inline constexpr D2D1_COLOR_F W54_RISK_WARN_BG               = HexColor(0xFEF6E7);
+inline constexpr D2D1_COLOR_F W54_RISK_WARN_BORDER           = HexColor(0xFCD99B);
+inline constexpr D2D1_COLOR_F W54_RISK_WARN_TEXT             = HexColor(0xB45309);
+inline constexpr D2D1_COLOR_F W54_RISK_HIGH_BG               = HexColor(0xFEF2F2);
+inline constexpr D2D1_COLOR_F W54_RISK_HIGH_BORDER           = HexColor(0xFECACA);
+inline constexpr D2D1_COLOR_F W54_RISK_HIGH_TEXT             = HexColor(0xB91C1C);
+
+// HyperCore Overflow Menu, Dropdown, Disabled Reason & Collapsible Drift Banner
+inline constexpr D2D1_COLOR_F W54_MENU_BG                    = HexColor(0xFFFFFF);
+inline constexpr D2D1_COLOR_F W54_MENU_BORDER                = HexColor(0xC5DDF8);
+inline constexpr D2D1_COLOR_F W54_MENU_HOVER                 = HexColor(0xEBF4FE);
+inline constexpr D2D1_COLOR_F W54_DISABLED_REASON            = HexColor(0x64748B);
+inline constexpr D2D1_COLOR_F W54_DRIFT_BG                   = HexColor(0xFFFBEB);
+inline constexpr D2D1_COLOR_F W54_DRIFT_BORDER               = HexColor(0xFCD34D);
+inline constexpr D2D1_COLOR_F W54_DRIFT_TEXT                 = HexColor(0x92400E);
+inline constexpr D2D1_COLOR_F W54_DRIFT_BTN_BG               = HexColor(0xFEF3C7);
+inline constexpr D2D1_COLOR_F W54_DRIFT_BTN_HOVER            = HexColor(0xFDE68A);
+
 // Win32 COLORREF (0x00BBGGRR) matching BG_WIN_STOP1 (#ECF5FE) & WINDOW_OUTER_BORDER (#C4DDF7)
 inline constexpr uint32_t WINDOW_BG_COLORREF      = 0x00FEF5ECu;
 inline constexpr uint32_t WINDOW_BORDER_COLORREF  = 0x00F7DDC4u;

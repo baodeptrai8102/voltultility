@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <string>
 #include <string_view>
 #include <utility>
 
@@ -15,69 +16,75 @@ namespace {
 struct LegalSectionDef {
     std::wstring_view num;
     std::wstring_view title;
-    std::wstring_view body;
+    std::wstring body;
 };
 
-constexpr std::array<LegalSectionDef, 6> kTermsSections = {{
-    {
-        L"01",
-        L"Phạm vi tối ưu hệ thống, Overdrive & HYPERCORE EXTREME",
-        L"VOLT Engine v3.0 tối ưu Windows 10 và Windows 11 (64-bit) trực tiếp bằng API thuần Win32, Registry, Power Plan và quản lý tiến trình. Chế độ Overdrive hoạt động tạm thời trong phiên chơi game và tự động hoàn tác sạch khi tắt hoặc khi tắt máy Windows; các gói HYPERCORE EXTREME và 173 tinh chỉnh chuyên sâu cho phép tối ưu bền vững kèm cơ chế sao lưu trạng thái gốc lần chạm đầu tiên."
-    },
-    {
-        L"02",
-        L"Khuyến nghị tạo điểm khôi phục Windows (VSS)",
-        L"Trước khi bật HYPERCORE Cấp Cao, chạy gỡ ứng dụng mặc định (Microsoft Debloat) hoặc thực hiện chia/gộp phân vùng ổ đĩa, bạn nên tạo một điểm khôi phục Windows hợp lệ (trạng thái \"Hợp lệ (VSS OK)\") trong mục Cài đặt → Sao lưu. Điều này đảm bảo bạn luôn có thể khôi phục toàn diện hệ thống nếu thay đổi cấu hình không phù hợp với phần mềm chuyên biệt."
-    },
-    {
-        L"03",
-        L"Cơ chế khóa bảo vệ Wi-Fi & Driver tự động theo phần cứng",
-        L"VOLT Engine tự động nhận diện thiết bị là Laptop hay PC Desktop (qua ACPI, SMBIOS và trạng thái card mạng thực). Trên Laptop hoặc máy chỉ dùng Wi-Fi, các tinh chỉnh can thiệp sâu vào driver card mạng, NIC MSI Mode và nguồn điện Wi-Fi sẽ tự động bị khóa an toàn để chống mất mạng. Các dịch vụ lõi (WlanSvc, RmSvc, NlaSvc, Dhcp, Dnscache, Ndu, VSS, swprv) luôn được bảo vệ tuyệt đối; mọi thay đổi DNS đều được kiểm chứng sống trong 2 giây và tự hoàn tác về DHCP nếu nhà mạng chặn."
-    },
-    {
-        L"04",
-        L"Minh bạch việc tự tải & thực thi công cụ trong thư mục tools/",
-        L"Để cung cấp đầy đủ tính năng nâng cao mà vẫn giữ lõi ứng dụng gọn nhẹ, VOLT Engine quản lý danh mục công cụ chính chủ trong tệp config/tools_manifest.json gồm: adb.exe (Google Android Platform-Tools), RAMMap64.exe, sync64.exe và autorunsc64.exe (Microsoft Sysinternals). Ứng dụng chỉ kiểm tra chữ ký đầu tệp thực thi PE (MZ), hàm băm SHA-256 (nếu khai báo), lưu tập trung trong thư mục tools/ và chỉ chạy ẩn hoàn toàn khi bạn sử dụng tính năng tương ứng."
-    },
-    {
-        L"05",
-        L"Quyền chủ động với mô-đun gỡ lớp bảo mật (VBS / Spectre / Defender)",
-        L"Các tùy chọn giảm tải lớp bảo mật hệ thống trong HYPERCORE EXTREME (VBS/HVCI, Spectre/Meltdown, SmartScreen và chính sách Windows Defender) mặc định luôn ở trạng thái TẮT ở mức Cơ bản và Trung bình. Việc bật các mô-đun này hoàn toàn do người dùng tự quyết định (tôn trọng cơ chế Windows Tamper Protection, không vô hiệu hóa tường lửa BFE/MpsSvc) và có thể hoàn tác về nguyên bản bất cứ lúc nào."
-    },
-    {
-        L"06",
-        L"Bản quyền phần mềm & hỗ trợ cộng đồng Discord",
-        L"VOLT Engine v3.0 được phát hành miễn phí cho mục đích tối ưu máy tính cá nhân. Người dùng không được phép đóng gói lại, can thiệp mã nhị phân hoặc phân phối dưới tên thương hiệu sai lệch. Nếu gặp lỗi hệ thống, cần tư vấn cấu hình hoặc báo cáo sự cố, hãy tham gia máy chủ Discord chính thức của cộng đồng VOLT Engine để được hỗ trợ nhanh chóng."
-    }
-}};
+const std::array<LegalSectionDef, 6>& GetTermsSections() {
+    static const std::array<LegalSectionDef, 6> kSections = {{
+        {
+            L"01",
+            L"Phạm vi tối ưu hệ thống, Overdrive & HYPERCORE EXTREME",
+            std::wstring(kAppFullTitle) + L" tối ưu Windows 10 và Windows 11 (64-bit) trực tiếp bằng API thuần Win32, Registry, Power Plan và quản lý tiến trình. Chế độ Overdrive hoạt động tạm thời trong phiên chơi game và tự động hoàn tác sạch khi tắt hoặc khi tắt máy Windows; các gói HYPERCORE EXTREME và 173 tinh chỉnh chuyên sâu cho phép tối ưu bền vững kèm cơ chế sao lưu trạng thái gốc lần chạm đầu tiên."
+        },
+        {
+            L"02",
+            L"Khuyến nghị tạo điểm khôi phục Windows (VSS)",
+            L"Trước khi bật HYPERCORE Cấp Cao, chạy gỡ ứng dụng mặc định (Microsoft Debloat) hoặc thực hiện chia/gộp phân vùng ổ đĩa, bạn nên tạo một điểm khôi phục Windows hợp lệ (trạng thái \"Hợp lệ (VSS OK)\") trong mục Cài đặt → Sao lưu. Điều này đảm bảo bạn luôn có thể khôi phục toàn diện hệ thống nếu thay đổi cấu hình không phù hợp với phần mềm chuyên biệt."
+        },
+        {
+            L"03",
+            L"Cơ chế khóa bảo vệ Wi-Fi & Driver tự động theo phần cứng",
+            L"VOLT Engine tự động nhận diện thiết bị là Laptop hay PC Desktop (qua ACPI, SMBIOS và trạng thái card mạng thực). Trên Laptop hoặc máy chỉ dùng Wi-Fi, các tinh chỉnh can thiệp sâu vào driver card mạng, NIC MSI Mode và nguồn điện Wi-Fi sẽ tự động bị khóa an toàn để chống mất mạng. Các dịch vụ lõi (WlanSvc, RmSvc, NlaSvc, Dhcp, Dnscache, Ndu, VSS, swprv) luôn được bảo vệ tuyệt đối; mọi thay đổi DNS đều được kiểm chứng sống trong 2 giây và tự hoàn tác về DHCP nếu nhà mạng chặn."
+        },
+        {
+            L"04",
+            L"Minh bạch việc tự tải & thực thi công cụ trong thư mục tools/",
+            L"Để cung cấp đầy đủ tính năng nâng cao mà vẫn giữ lõi ứng dụng gọn nhẹ, VOLT Engine quản lý danh mục công cụ chính chủ trong tệp config/tools_manifest.json gồm: adb.exe (Google Android Platform-Tools), RAMMap64.exe, sync64.exe và autorunsc64.exe (Microsoft Sysinternals). Ứng dụng chỉ kiểm tra chữ ký đầu tệp thực thi PE (MZ), hàm băm SHA-256 (nếu khai báo), lưu tập trung trong thư mục tools/ và chỉ chạy ẩn hoàn toàn khi bạn sử dụng tính năng tương ứng."
+        },
+        {
+            L"05",
+            L"Quyền chủ động với mô-đun gỡ lớp bảo mật (VBS / Spectre / Defender)",
+            L"Các tùy chọn giảm tải lớp bảo mật hệ thống trong HYPERCORE EXTREME (VBS/HVCI, Spectre/Meltdown, SmartScreen và chính sách Windows Defender) mặc định luôn ở trạng thái TẮT ở mức Cơ bản và Trung bình. Việc bật các mô-đun này hoàn toàn do người dùng tự quyết định (tôn trọng cơ chế Windows Tamper Protection, không vô hiệu hóa tường lửa BFE/MpsSvc) và có thể hoàn tác về nguyên bản bất cứ lúc nào."
+        },
+        {
+            L"06",
+            L"Bản quyền phần mềm & hỗ trợ cộng đồng Discord",
+            std::wstring(kAppFullTitle) + L" được phát hành miễn phí cho mục đích tối ưu máy tính cá nhân. Người dùng không được phép đóng gói lại, can thiệp mã nhị phân hoặc phân phối dưới tên thương hiệu sai lệch. Nếu gặp lỗi hệ thống, cần tư vấn cấu hình hoặc báo cáo sự cố, hãy tham gia máy chủ Discord chính thức của cộng đồng VOLT Engine để được hỗ trợ nhanh chóng."
+        }
+    }};
+    return kSections;
+}
 
-constexpr std::array<LegalSectionDef, 5> kPrivacySections = {{
-    {
-        L"01",
-        L"Lưu trữ cục bộ 100% — Mật khẩu băm SHA-256 + Salt (Windows CNG)",
-        L"Toàn bộ cấu hình ứng dụng (config/*.json), bản sao lưu nguyên bản Registry/Dịch vụ/Power Plan, nhật ký kiểm toán và danh sách tài khoản cục bộ (local_accounts.json) được lưu trữ 100% ngay trên máy tính của bạn bằng cơ chế ghi nguyên tử an toàn. Mật khẩu tài khoản cục bộ tuyệt đối KHÔNG bao giờ lưu dạng văn bản thô — ứng dụng sinh muối ngẫu nhiên 16 byte và băm SHA-256 trực tiếp qua thư viện mật mã Windows CNG (bcrypt.lib)."
-    },
-    {
-        L"02",
-        L"Không thu thập tệp cá nhân, lịch sử trình duyệt hay telemetry ẩn",
-        L"VOLT Engine cam kết không đọc, không thu thập và không gửi ra ngoài bất kỳ tài liệu cá nhân, hình ảnh, lịch sử duyệt web, mật khẩu, nội dung clipboard hay dữ liệu theo dõi hành vi ngầm nào. Mọi quá trình quét rác hoặc tối ưu bộ nhớ chỉ xử lý siêu dữ liệu tạm của hệ điều hành ngay tại máy."
-    },
-    {
-        L"03",
-        L"Minh bạch 100% các kết nối mạng chủ động",
-        L"Ứng dụng chỉ khởi tạo kết nối mạng khi có nhu cầu rõ ràng: (1) đồng bộ công cụ chính chủ từ dl.google.com và download.sysinternals.com vào thư mục tools/; (2) đo tốc độ mạng qua Cloudflare Edge (speed.cloudflare.com) khi bạn bấm Kiểm tra tốc độ; (3) kiểm chứng phân giải DNS sống (www.google.com, one.one.one.one) khi đổi DNS; và (4) đăng nhập OAuth Discord/Google qua trình duyệt mặc định với cổng nội bộ 127.0.0.1 khi bạn chủ động chọn."
-    },
-    {
-        L"04",
-        L"Mục đích yêu cầu quyền Quản trị viên (Administrator)",
-        L"Windows bắt buộc quyền Administrator để đọc và điều chỉnh các thiết lập cấp hệ thống gồm: gói điện năng (Power Plan), khóa tối ưu HKLM Registry, dịch vụ hệ thống và lịch trình nền (Task Scheduler), tạo/khôi phục điểm khôi phục VSS, xả bộ nhớ đệm Standby RAM và quản lý phân vùng ổ đĩa."
-    },
-    {
-        L"05",
-        L"Quyền xóa tài khoản cục bộ & hoàn tác 100% mọi thay đổi",
-        L"Bạn luôn nắm toàn quyền kiểm soát dữ liệu của mình: có thể đăng xuất (xóa ngay phiên auth_session.json), xóa tài khoản cục bộ, khôi phục toàn bộ tinh chỉnh về trạng thái nguyên bản của Windows bằng nút \"Đặt lại mặc định\" / \"Hoàn tác HYPERCORE\", hoặc xóa hoàn toàn thư mục config/ và tools/ bất cứ lúc nào mà không để lại dữ liệu đám mây."
-    }
-}};
+const std::array<LegalSectionDef, 5>& GetPrivacySections() {
+    static const std::array<LegalSectionDef, 5> kSections = {{
+        {
+            L"01",
+            L"Lưu trữ cục bộ 100% — Mật khẩu băm SHA-256 + Salt (Windows CNG)",
+            L"Toàn bộ cấu hình ứng dụng (config/*.json), bản sao lưu nguyên bản Registry/Dịch vụ/Power Plan, nhật ký kiểm toán và danh sách tài khoản cục bộ (local_accounts.json) được lưu trữ 100% ngay trên máy tính của bạn bằng cơ chế ghi nguyên tử an toàn. Mật khẩu tài khoản cục bộ tuyệt đối KHÔNG bao giờ lưu dạng văn bản thô — ứng dụng sinh muối ngẫu nhiên 16 byte và băm SHA-256 trực tiếp qua thư viện mật mã Windows CNG (bcrypt.lib)."
+        },
+        {
+            L"02",
+            L"Không thu thập tệp cá nhân, lịch sử trình duyệt hay telemetry ẩn",
+            L"VOLT Engine cam kết không đọc, không thu thập và không gửi ra ngoài bất kỳ tài liệu cá nhân, hình ảnh, lịch sử duyệt web, mật khẩu, nội dung clipboard hay dữ liệu theo dõi hành vi ngầm nào. Mọi quá trình quét rác hoặc tối ưu bộ nhớ chỉ xử lý siêu dữ liệu tạm của hệ điều hành ngay tại máy."
+        },
+        {
+            L"03",
+            L"Minh bạch 100% các kết nối mạng chủ động",
+            L"Ứng dụng chỉ khởi tạo kết nối mạng khi có nhu cầu rõ ràng: (1) đồng bộ công cụ chính chủ từ dl.google.com và download.sysinternals.com vào thư mục tools/; (2) đo tốc độ mạng qua Cloudflare Edge (speed.cloudflare.com) khi bạn bấm Kiểm tra tốc độ; (3) kiểm chứng phân giải DNS sống (www.google.com, one.one.one.one) khi đổi DNS; và (4) đăng nhập OAuth Discord/Google qua trình duyệt mặc định với cổng nội bộ 127.0.0.1 khi bạn chủ động chọn."
+        },
+        {
+            L"04",
+            L"Mục đích yêu cầu quyền Quản trị viên (Administrator)",
+            L"Windows bắt buộc quyền Administrator để đọc và điều chỉnh các thiết lập cấp hệ thống gồm: gói điện năng (Power Plan), khóa tối ưu HKLM Registry, dịch vụ hệ thống và lịch trình nền (Task Scheduler), tạo/khôi phục điểm khôi phục VSS, xả bộ nhớ đệm Standby RAM và quản lý phân vùng ổ đĩa."
+        },
+        {
+            L"05",
+            L"Quyền xóa tài khoản cục bộ & hoàn tác 100% mọi thay đổi",
+            L"Bạn luôn nắm toàn quyền kiểm soát dữ liệu của mình: có thể đăng xuất (xóa ngay phiên auth_session.json), xóa tài khoản cục bộ, khôi phục toàn bộ tinh chỉnh về trạng thái nguyên bản của Windows bằng nút \"Đặt lại mặc định\" / \"Hoàn tác HYPERCORE\", hoặc xóa hoàn toàn thư mục config/ và tools/ bất cứ lúc nào mà không để lại dữ liệu đám mây."
+        }
+    }};
+    return kSections;
+}
 
 template <typename T>
 void SafeRelease(T*& ptr) noexcept {
@@ -296,12 +303,14 @@ void LegalModal::RebuildSectionLayoutsIfNeeded(IDWriteFactory* dw, float bodyInn
     cachedLayoutWidth_ = textW;
     layoutDirty_ = false;
 
+    const auto& termsSections = GetTermsSections();
+    const auto& privacySections = GetPrivacySections();
     const LegalSectionDef* defs = (activeTab_ == LegalTab::Terms)
-        ? kTermsSections.data()
-        : kPrivacySections.data();
+        ? termsSections.data()
+        : privacySections.data();
     const size_t count = (activeTab_ == LegalTab::Terms)
-        ? kTermsSections.size()
-        : kPrivacySections.size();
+        ? termsSections.size()
+        : privacySections.size();
 
     sectionLayouts_.reserve(count);
 
@@ -363,13 +372,13 @@ LegalModal::LayoutMetrics LegalModal::ComputeLayout(float clientW, float clientH
     const float hdrCy = mt + kHeaderH * 0.5f;
     m.logoRect = D2D1::RectF(ml + 22.0f, std::floor(hdrCy - 12.0f), ml + 46.0f, std::floor(hdrCy + 12.0f));
 
-    // Close X button (30x30) + v3.0 pill right-aligned
+    // Close X button (30x30) + version pill right-aligned
     m.btnCloseXRect = D2D1::RectF(m.modalRect.right - 20.0f - 30.0f, std::floor(hdrCy - 15.0f),
                                   m.modalRect.right - 20.0f, std::floor(hdrCy + 15.0f));
     m.verPillRect = D2D1::RectF(m.btnCloseXRect.left - 10.0f - 40.0f, std::floor(hdrCy - 11.0f),
                                 m.btnCloseXRect.left - 10.0f, std::floor(hdrCy + 11.0f));
 
-    // Segmented tab switcher centered between logo and v3.0 pill
+    // Segmented tab switcher centered between logo and version pill
     const float segH = 36.0f;
     const float segMaxW = (std::max)(260.0f, m.verPillRect.left - m.logoRect.right - 28.0f);
     const float segW = (std::min)(356.0f, segMaxW);
@@ -502,7 +511,7 @@ void LegalModal::Render(const UiResources& ui, float clientW, float clientH) {
                    m.modalRect.right - kModalR, m.modalRect.top + 1.0f,
                    Theme::TURBO_CARD_TOP_HIGHLIGHT, 1.0f);
 
-    // 3. Header: 24x24 Taskbar logo + Segmented Tab + v3.0 pill + X close button
+    // 3. Header: 24x24 Taskbar logo + Segmented Tab + kAppVersion pill + X close button
     BrandAssets::DrawLogo(ui, m.logoRect, 6.0f);
 
     draw::FillRoundRect(ui, m.segWrapRect, 10.0f, Theme::AUTH36_SEG_BG);
@@ -568,21 +577,23 @@ void LegalModal::Render(const UiResources& ui, float clientW, float clientH) {
         if (infoBanner.bottom >= m.bodyViewport.top && infoBanner.top <= m.bodyViewport.bottom) {
             draw::FillRoundRect(ui, infoBanner, 9.0f, Theme::HEADER_PILL_BG);
             draw::DrawRoundRect(ui, infoBanner, 9.0f, Theme::PILL_HW_BORDER, 1.0f);
-            const std::wstring_view bannerText = (activeTab_ == LegalTab::Terms)
-                ? L"VOLT Engine v3.0 — Điều khoản sử dụng minh bạch • Bảo vệ phần cứng & hoàn tác an toàn"
-                : L"VOLT Engine v3.0 — Cam kết lưu trữ cục bộ 100% • Không thu thập dữ liệu cá nhân";
+            const std::wstring bannerText = (activeTab_ == LegalTab::Terms)
+                ? (std::wstring(kAppFullTitle) + L" — Điều khoản sử dụng minh bạch • Bảo vệ phần cứng & hoàn tác an toàn")
+                : (std::wstring(kAppFullTitle) + L" — Cam kết lưu trữ cục bộ 100% • Không thu thập dữ liệu cá nhân");
             draw::DrawTextEllipsis(
                 ui, bannerText, ui.fontBadge,
                 D2D1::RectF(infoBanner.left + 12.0f, infoBanner.top, infoBanner.right - 12.0f, infoBanner.bottom),
                 Theme::PILL_HW_TEXT, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         }
 
+        const auto& termsSections = GetTermsSections();
+        const auto& privacySections = GetPrivacySections();
         const LegalSectionDef* defs = (activeTab_ == LegalTab::Terms)
-            ? kTermsSections.data()
-            : kPrivacySections.data();
+            ? termsSections.data()
+            : privacySections.data();
         const size_t count = (std::min)(
             sectionLayouts_.size(),
-            (activeTab_ == LegalTab::Terms) ? kTermsSections.size() : kPrivacySections.size());
+            (activeTab_ == LegalTab::Terms) ? termsSections.size() : privacySections.size());
 
         IDWriteTextFormat* titleFmt = fontSecTitle_ ? fontSecTitle_ : ui.fontCardTitle;
         IDWriteTextFormat* numFmt = fontSecNum_ ? fontSecNum_ : ui.fontBadge;

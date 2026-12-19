@@ -12,8 +12,8 @@ namespace volt {
 namespace {
 
 constexpr float kMarginX = 22.0f;
-constexpr float kSidebarWidthWide = 192.0f;
-constexpr float kSidebarWidthCompact = 184.0f;
+constexpr float kSidebarWidthWide = 208.0f;
+constexpr float kSidebarWidthCompact = 208.0f;
 constexpr float kSidebarGap = 14.0f;
 constexpr float kSidebarItemH = 29.0f;
 constexpr float kSidebarItemGap = 2.0f;
@@ -40,7 +40,7 @@ constexpr float kDnsRowHeight = 56.0f;
 constexpr float kDnsTableHeaderH = 36.0f;
 constexpr size_t kMaxSearchLen = 64u;
 
-constexpr std::array<std::wstring_view, 13> kSidebarLabels = {
+constexpr std::array<std::wstring_view, 15> kSidebarLabels = {
     L"HYPERCORE",
     L"Tổng quan",
     L"Phần cứng",
@@ -53,10 +53,12 @@ constexpr std::array<std::wstring_view, 13> kSidebarLabels = {
     L"Khởi động",
     L"Quản lý nguồn",
     L"Công cụ & BIOS",
-    L"Tối ưu theo Game"
+    L"Tối ưu theo Game",
+    L"Sức khỏe máy",
+    L"Linh kiện"
 };
 
-constexpr std::array<IconType, 13> kSidebarIcons = {
+constexpr std::array<IconType, 15> kSidebarIcons = {
     IconType::Layers,
     IconType::Gauge,
     IconType::Cpu,
@@ -69,7 +71,9 @@ constexpr std::array<IconType, 13> kSidebarIcons = {
     IconType::Sliders,
     IconType::Gauge,
     IconType::Wrench,
-    IconType::Apps
+    IconType::Apps,
+    IconType::Shield,
+    IconType::Cpu
 };
 
 bool IsSecurityBypassTweakId(const std::string& id) noexcept {
@@ -1016,6 +1020,7 @@ void TweaksView::SetData(std::vector<TweakViewItem> items,
         }
     }
 
+    RecomputeNewCounts();
     RebuildFilter();
 }
 
@@ -1180,6 +1185,29 @@ void TweaksView::SetGameConfigCallbacks(GameConfigSubViewCallbacks cb) {
     gameConfigSubView_.SetCallbacks(std::move(cb));
 }
 
+void TweaksView::SetHealthCheckCallbacks(HealthCheckSubViewCallbacks cb) {
+    healthCheckSubView_.SetCallbacks(std::move(cb));
+}
+
+void TweaksView::SetInventoryCallbacks(InventorySubViewCallbacks cb) {
+    inventorySubView_.SetCallbacks(std::move(cb));
+}
+
+bool TweaksView::IsInventoryFullscreenOverlayActive() const noexcept {
+    return activeSidebarIdx_ == kSidebarInventoryIndex &&
+           inventorySubView_.IsFullscreenOverlayActive();
+}
+
+void TweaksView::CloseInventoryFullscreenOverlay() noexcept {
+    inventorySubView_.CloseFullscreenOverlay();
+}
+
+void TweaksView::RenderInventoryFullscreenOverlay(const UiResources& ui, const D2D1_RECT_F& fullBounds) const {
+    if (IsInventoryFullscreenOverlayActive()) {
+        inventorySubView_.RenderFullscreenOverlay(ui, fullBounds);
+    }
+}
+
 void TweaksView::SetRamChannelBadge(const std::wstring& badge) {
     ramChannelBadge_ = badge;
 }
@@ -1191,6 +1219,108 @@ void TweaksView::SetProcessBreakdown(const ProcessBreakdownSnapshot& snap) {
 
 void TweaksView::SetOnRefreshProcessBreakdown(std::function<void()> cb) {
     onRefreshProcessBreakdown_ = std::move(cb);
+}
+
+void TweaksView::SetExpertMode(bool enabled) noexcept {
+    if (expertMode_ == enabled) {
+        return;
+    }
+    expertMode_ = enabled;
+    scroll_.ResetToTop();
+    RecomputeNewCounts();
+    RebuildFilter();
+}
+
+void TweaksView::SetCorporateManagedBanner(bool managed) noexcept {
+    corporateManagedBanner_ = managed;
+}
+
+void TweaksView::SetLegacyRiskyNotice(int count) noexcept {
+    legacyRiskyCount_ = (count > 0) ? count : 0;
+}
+
+void TweaksView::SetOnReviewLegacyRisky(std::function<void()> cb) {
+    onReviewLegacyRisky_ = std::move(cb);
+}
+
+void TweaksView::SetNewBadgeState(std::unordered_set<std::string> newIds,
+                                  bool showWhatsNewBanner,
+                                  int totalNewCount,
+                                  const std::wstring& bannerTitle,
+                                  const std::wstring& bannerDetail) {
+    newItemIds_ = std::move(newIds);
+    showWhatsNewBanner_ = showWhatsNewBanner;
+    totalNewCount_ = (totalNewCount > 0) ? totalNewCount : 0;
+    whatsNewBannerTitle_ = bannerTitle;
+    whatsNewBannerDetail_ = bannerDetail;
+    healthCheckSubView_.SetShowNewBadge(newItemIds_.find("page_health_check") != newItemIds_.end());
+    inventorySubView_.SetShowNewBadge(newItemIds_.find("page_hardware_inventory") != newItemIds_.end());
+    RecomputeNewCounts();
+    if (visibleNewTweakCount_ == 0) {
+        newOnlyFilter_ = false;
+    }
+    RebuildFilter();
+}
+
+void TweaksView::SetOnMarkItemSeen(std::function<void(const std::string&)> cb) {
+    onMarkItemSeen_ = std::move(cb);
+}
+
+void TweaksView::SetOnMarkAllNewSeen(std::function<void()> cb) {
+    onMarkAllNewSeen_ = std::move(cb);
+}
+
+void TweaksView::SetOnDismissWhatsNewBanner(std::function<void()> cb) {
+    onDismissWhatsNewBanner_ = std::move(cb);
+}
+
+bool TweaksView::IsItemNewQualifying(const TweakViewItem& item) const noexcept {
+    if (!item.applicable) {
+        return false;
+    }
+    if (item.expertOnly && !expertMode_) {
+        return false;
+    }
+    return newItemIds_.find(item.id) != newItemIds_.end();
+}
+
+void TweaksView::RecomputeNewCounts() noexcept {
+    groupNewCounts_ = {0, 0, 0, 0};
+    visibleNewTweakCount_ = 0;
+    for (const auto& item : items_) {
+        if (!IsItemNewQualifying(item)) {
+            continue;
+        }
+        const int gIdx = static_cast<int>(item.mainGroup);
+        if (gIdx >= 0 && gIdx < kGroupCount) {
+            ++groupNewCounts_[static_cast<size_t>(gIdx)];
+        }
+        ++visibleNewTweakCount_;
+    }
+    if (visibleNewTweakCount_ == 0) {
+        newOnlyFilter_ = false;
+    }
+}
+
+void TweaksView::MarkLocalItemSeen(const std::string& id) {
+    if (id.empty()) {
+        return;
+    }
+    if (newItemIds_.erase(id) > 0u) {
+        if (totalNewCount_ > 0) {
+            --totalNewCount_;
+        }
+        const bool wasNewOnly = newOnlyFilter_;
+        RecomputeNewCounts();
+        if (wasNewOnly) {
+            RebuildFilter();
+        } else {
+            InvalidateCardLayoutCache();
+        }
+        if (onMarkItemSeen_) {
+            onMarkItemSeen_(id);
+        }
+    }
 }
 
 void TweaksView::SetOnRestartWifiAdapter(std::function<void()> cb) {
@@ -1209,6 +1339,9 @@ void TweaksView::SetOnSectionChanged(std::function<void(int sidebarIdx)> cb) {
 }
 
 bool TweaksView::IsActiveSubViewModalOrPopupOpen() const noexcept {
+    if (activeSidebarIdx_ == kSidebarHyperCoreIndex) {
+        return hyperCoreSubView_.HasOpenDropdown();
+    }
     if (activeSidebarIdx_ == kSidebarAppsIndex) {
         return appManagerSubView_.IsModalOpen();
     }
@@ -1223,6 +1356,9 @@ bool TweaksView::IsActiveSubViewModalOrPopupOpen() const noexcept {
     }
     if (activeSidebarIdx_ == kSidebarGameConfigIndex) {
         return gameConfigSubView_.IsModalOpen();
+    }
+    if (activeSidebarIdx_ == kSidebarInventoryIndex) {
+        return inventorySubView_.IsFullscreenOverlayActive();
     }
     return false;
 }
@@ -1257,6 +1393,12 @@ void TweaksView::DeactivateSubView(int sidebarIdx) {
     case kSidebarGameConfigIndex:
         gameConfigSubView_.OnDeactivate();
         break;
+    case kSidebarHealthIndex:
+        healthCheckSubView_.OnDeactivate();
+        break;
+    case kSidebarInventoryIndex:
+        inventorySubView_.OnDeactivate();
+        break;
     default:
         break;
     }
@@ -1273,6 +1415,7 @@ void TweaksView::SelectSidebarSection(int sidebarIdx) {
     }
 
     activeSidebarIdx_ = nextIdx;
+    newOnlyFilter_ = false;
     searchFocused_ = false;
     confirmModal_.open = false;
     customDnsModalOpen_ = false;
@@ -1376,16 +1519,27 @@ void TweaksView::RebuildFilter() {
 
     const std::wstring qLower = ToLowerVi(searchQuery_);
     const bool hasQuery = !qLower.empty();
+    const bool filterNewOnly = newOnlyFilter_ && (visibleNewTweakCount_ > 0);
     const bool filterBySubGroup =
-        !hasQuery && (activeGroup_ == TweakMainGroup::Overview || activeGroup_ == TweakMainGroup::Hardware);
+        !hasQuery && !filterNewOnly &&
+        (activeGroup_ == TweakMainGroup::Overview || activeGroup_ == TweakMainGroup::Hardware);
     const TweakSubGroup targetSub = GetActiveSubGroup();
 
     for (size_t i = 0; i < items_.size(); ++i) {
-        if (items_[i].mainGroup != activeGroup_) {
+        if (items_[i].expertOnly && !expertMode_) {
             continue;
         }
-        if (filterBySubGroup && items_[i].subGroup != targetSub) {
-            continue;
+        if (filterNewOnly) {
+            if (!IsItemNewQualifying(items_[i])) {
+                continue;
+            }
+        } else {
+            if (items_[i].mainGroup != activeGroup_) {
+                continue;
+            }
+            if (filterBySubGroup && items_[i].subGroup != targetSub) {
+                continue;
+            }
         }
         if (hasQuery) {
             const bool matchTitle = lowerTitles_[i].find(qLower) != std::wstring::npos;
@@ -1567,21 +1721,35 @@ TweaksView::LayoutMetrics TweaksView::ComputeLayout(const D2D1_RECT_F& bounds) c
     const float y0 = bounds.top;
     const float bodyBottom = (std::max)(y0 + 340.0f, bounds.bottom - kViewportBottomMargin);
 
-    // 1. Dynamic Balanced Left Sidebar (192px on >= 1200px, 184px on narrower; 2 groups, 11 items + status footer)
+    // 1. Fixed 208px Left Sidebar (3 groups, 15 items + status footer — zero clip at 100%-150% DPI)
     const float totalWinW = bounds.left + bounds.right;
     const float sidebarW = (totalWinW >= 1200.0f) ? kSidebarWidthWide : kSidebarWidthCompact;
     m.sidebarCard = D2D1::RectF(x0, y0, x0 + sidebarW, bodyBottom);
 
     const float sidebarH = (std::max)(340.0f, bodyBottom - y0);
-    const float itemH = (sidebarH >= 540.0f)
-        ? kSidebarItemH
-        : (std::clamp)((sidebarH - 144.0f) / static_cast<float>(kSidebarCount), 21.0f, 28.0f);
-    const float itemGap = (sidebarH >= 540.0f) ? kSidebarItemGap : 1.5f;
+    constexpr float kBottomBlockH = 62.0f;
+    constexpr float kGroupHeaderH = 17.0f;
+    constexpr float kGroupGapAfterLabel = 2.0f;
+    constexpr float kGroupDividerPadTop = 4.0f;
+    constexpr float kGroupDividerPadBot = 4.0f;
+    // Fixed non-item vertical overhead across 3 headers + 2 dividers + top/bottom padding (148px)
+    const float fixedChromeH =
+        8.0f + kGroupHeaderH + kGroupGapAfterLabel +
+        2.0f * (kGroupDividerPadTop + kGroupDividerPadBot + kGroupHeaderH + kGroupGapAfterLabel) +
+        kBottomBlockH + 5.0f;
+    const float availForItems = (std::max)(225.0f, sidebarH - fixedChromeH);
+    const float itemGap = (availForItems >= 445.0f) ? 2.0f : ((availForItems >= 380.0f) ? 1.5f : 1.0f);
+    // 15 items have 12 intra-group gaps (6 in Group 1 + 5 in Group 2 + 1 in Group 3)
+    const float itemH = (std::clamp)(
+        (availForItems - 12.0f * itemGap) / static_cast<float>(kSidebarCount),
+        15.0f,
+        28.0f
+    );
     m.sidebarItemH = itemH;
     m.sidebarItemGap = itemGap;
 
     const float sidePadX = 9.0f;
-    float iy = y0 + 8.0f + 15.0f + 3.0f;
+    float iy = y0 + 8.0f + kGroupHeaderH + kGroupGapAfterLabel;
     for (int i = 0; i < kSidebarCleanerIndex; ++i) {
         m.sidebarGroupRects[i] = D2D1::RectF(
             x0 + sidePadX,
@@ -1589,29 +1757,42 @@ TweaksView::LayoutMetrics TweaksView::ComputeLayout(const D2D1_RECT_F& bounds) c
             x0 + sidebarW - sidePadX,
             iy + itemH
         );
-        iy += itemH + itemGap;
+        iy += itemH + ((i + 1 < kSidebarCleanerIndex) ? itemGap : 0.0f);
     }
 
     // Group 2 Divider + "QUẢN LÝ & DỌN DẸP" Header + 6 SubView Items (7..12)
-    m.sidebarGroup2DividerY = iy + 4.0f;
-    m.sidebarGroup2LabelY = m.sidebarGroup2DividerY + 6.0f;
-    iy = m.sidebarGroup2LabelY + 15.0f + 3.0f;
-    for (int i = kSidebarCleanerIndex; i < kSidebarCount; ++i) {
+    m.sidebarGroup2DividerY = iy + kGroupDividerPadTop;
+    m.sidebarGroup2LabelY = m.sidebarGroup2DividerY + kGroupDividerPadBot;
+    iy = m.sidebarGroup2LabelY + kGroupHeaderH + kGroupGapAfterLabel;
+    for (int i = kSidebarCleanerIndex; i < kSidebarHealthIndex; ++i) {
         m.sidebarGroupRects[i] = D2D1::RectF(
             x0 + sidePadX,
             iy,
             x0 + sidebarW - sidePadX,
             iy + itemH
         );
-        iy += itemH + itemGap;
+        iy += itemH + ((i + 1 < kSidebarHealthIndex) ? itemGap : 0.0f);
+    }
+
+    // Group 3 Divider + "CHẨN ĐOÁN" Header + 2 Diagnostics Items (13..14)
+    m.sidebarGroup3DividerY = iy + kGroupDividerPadTop;
+    m.sidebarGroup3LabelY = m.sidebarGroup3DividerY + kGroupDividerPadBot;
+    iy = m.sidebarGroup3LabelY + kGroupHeaderH + kGroupGapAfterLabel;
+    for (int i = kSidebarHealthIndex; i < kSidebarCount; ++i) {
+        m.sidebarGroupRects[i] = D2D1::RectF(
+            x0 + sidePadX,
+            iy,
+            x0 + sidebarW - sidePadX,
+            iy + itemH
+        );
+        iy += itemH + ((i + 1 < kSidebarCount) ? itemGap : 0.0f);
     }
 
     // Compact bottom status + slim 5px progress anchored cleanly at bottom of Sidebar
-    constexpr float kBottomBlockH = 62.0f;
-    m.sidebarDividerY = (std::max)(iy + 6.0f, bodyBottom - kBottomBlockH);
+    m.sidebarDividerY = (std::max)(iy + 4.0f, bodyBottom - kBottomBlockH);
     const float innerLeft = x0 + 14.0f;
     const float innerRight = x0 + sidebarW - 14.0f;
-    const float progTop = m.sidebarDividerY + 44.0f;
+    const float progTop = (std::min)(bodyBottom - 9.0f, m.sidebarDividerY + 48.0f);
     m.sidebarProgressTrack = D2D1::RectF(innerLeft, progTop, innerRight, progTop + 5.0f);
 
     // 2. Right Content Area (Tweaks Mode OR Integrated Tối ưu DNS Mode OR Hosted SubView Mode)
@@ -1733,7 +1914,58 @@ TweaksView::LayoutMetrics TweaksView::ComputeLayout(const D2D1_RECT_F& bounds) c
             m.subTabCount = 0;
             m.subTabBarRect = m.toolbarRect;
         }
-        ry += kToolbarH + 12.0f;
+        ry += kToolbarH + 10.0f;
+
+        // Wave 53 Part B: Non-blocking What's New Banner at top of content area (NO popup!)
+        if (showWhatsNewBanner_ && !whatsNewBannerTitle_.empty()) {
+            constexpr float kBannerH = 56.0f;
+            constexpr float kBtnH = 28.0f;
+            constexpr float kDismissW = 74.0f;
+            constexpr float kViewNewW = 108.0f;
+            const float bannerRight = (std::max)(rx0 + 280.0f, rx1 - kScrollbarLaneW);
+            m.hasWhatsNewBanner = true;
+            m.whatsNewBannerRect = D2D1::RectF(rx0, ry, bannerRight, ry + kBannerH);
+            const float btnTop = ry + (kBannerH - kBtnH) * 0.5f;
+            m.bannerDismissBtnRect = D2D1::RectF(
+                bannerRight - 10.0f - kDismissW,
+                btnTop,
+                bannerRight - 10.0f,
+                btnTop + kBtnH
+            );
+            m.bannerViewNewBtnRect = D2D1::RectF(
+                m.bannerDismissBtnRect.left - 8.0f - kViewNewW,
+                btnTop,
+                m.bannerDismissBtnRect.left - 8.0f,
+                btnTop + kBtnH
+            );
+            ry += kBannerH + 8.0f;
+        }
+
+        // Wave 53 Part B: "Chỉ hiện mục Mới (N)" + "Đánh dấu đã xem tất cả" strip (HIDDEN when N == 0!)
+        if (visibleNewTweakCount_ > 0) {
+            constexpr float kFilterStripH = 30.0f;
+            constexpr float kFilterBtnW = 172.0f;
+            constexpr float kMarkAllBtnW = 166.0f;
+            const float stripRight = (std::max)(rx0 + 280.0f, rx1 - kScrollbarLaneW);
+            m.hasNewFilterStrip = true;
+            m.newFilterStripRect = D2D1::RectF(rx0, ry, stripRight, ry + kFilterStripH);
+            m.newOnlyFilterBtnRect = D2D1::RectF(
+                rx0,
+                ry + 1.0f,
+                (std::min)(stripRight, rx0 + kFilterBtnW),
+                ry + kFilterStripH - 1.0f
+            );
+            const float markLeft = m.newOnlyFilterBtnRect.right + 8.0f;
+            if (markLeft + 96.0f <= stripRight) {
+                m.markAllNewSeenBtnRect = D2D1::RectF(
+                    markLeft,
+                    ry + 1.0f,
+                    (std::min)(stripRight, markLeft + kMarkAllBtnW),
+                    ry + kFilterStripH - 1.0f
+                );
+            }
+            ry += kFilterStripH + 8.0f;
+        }
 
         // Wave 50: Compact Before/After Process Reduction Strip ONLY on Overview -> Dịch vụ (sub-tab 4)
         if (activeGroup_ == TweakMainGroup::Overview && overviewSubIdx_ == 4) {
@@ -1751,6 +1983,26 @@ TweaksView::LayoutMetrics TweaksView::ComputeLayout(const D2D1_RECT_F& bounds) c
                 btnTop + kProcBtnH
             );
             ry += kProcStripH + 10.0f;
+        }
+
+        // Wave 53 Part A: Non-blocking Safety Notice Bar (Legacy Risky or Corporate Managed)
+        if (legacyRiskyCount_ > 0 || corporateManagedBanner_) {
+            constexpr float kNoticeH = 34.0f;
+            constexpr float kNoticeBtnW = 128.0f;
+            constexpr float kNoticeBtnH = 24.0f;
+            const float barRight = (std::max)(rx0 + 240.0f, rx1 - kScrollbarLaneW);
+            m.hasSafetyNoticeBar = true;
+            m.safetyNoticeBarRect = D2D1::RectF(rx0, ry, barRight, ry + kNoticeH);
+            if (legacyRiskyCount_ > 0) {
+                const float btnTop = ry + (kNoticeH - kNoticeBtnH) * 0.5f;
+                m.safetyNoticeActionRect = D2D1::RectF(
+                    barRight - 8.0f - kNoticeBtnW,
+                    btnTop,
+                    barRight - 8.0f,
+                    btnTop + kNoticeBtnH
+                );
+            }
+            ry += kNoticeH + 8.0f;
         }
 
         // 3. 2-Column Scrollable Grid Viewport (ZERO Dock collision: bottom = bounds.bottom - 86px!)
@@ -1949,10 +2201,15 @@ void TweaksView::SnapSidebarPill(const LayoutMetrics& m) noexcept {
 void TweaksView::StartSidebarAnimation(const LayoutMetrics& m, int newSidebarIdx) noexcept {
     const int idx = (std::clamp)(newSidebarIdx, 0, kSidebarCount - 1);
     const float targetY = m.sidebarGroupRects[idx].top;
-    if (!sidebarPillInitialized_) {
+    const float minPillY = m.sidebarGroupRects[0].top;
+    const float maxPillY = m.sidebarGroupRects[kSidebarCount - 1].top;
+    if (!sidebarPillInitialized_ ||
+        sidebarPillCurrentY_ < minPillY - 0.5f ||
+        sidebarPillCurrentY_ > maxPillY + 0.5f) {
         sidebarPillStartY_ = targetY;
         sidebarPillCurrentY_ = targetY;
         sidebarPillTargetY_ = targetY;
+        sidebarAnimElapsed_ = kSidebarAnimSec;
         sidebarAnimating_ = false;
         sidebarPillInitialized_ = true;
         return;
@@ -2135,9 +2392,34 @@ TweaksView::HitResult TweaksView::HitTest(float x, float y, const LayoutMetrics&
         }
     }
 
+    // Wave 53 Part B What's New Banner & New-only Filter Strip
+    if (m.hasWhatsNewBanner) {
+        if (draw::PointInRect(x, y, m.bannerViewNewBtnRect)) {
+            return {HitKind::BannerViewNewBtn, 0};
+        }
+        if (draw::PointInRect(x, y, m.bannerDismissBtnRect)) {
+            return {HitKind::BannerDismissBtn, 0};
+        }
+    }
+    if (m.hasNewFilterStrip) {
+        if (draw::PointInRect(x, y, m.newOnlyFilterBtnRect)) {
+            return {HitKind::NewOnlyFilterBtn, 0};
+        }
+        if (m.markAllNewSeenBtnRect.right > m.markAllNewSeenBtnRect.left &&
+            draw::PointInRect(x, y, m.markAllNewSeenBtnRect)) {
+            return {HitKind::MarkAllNewSeenBtn, 0};
+        }
+    }
+
     // Wave 50 Process Reduction Strip refresh button
     if (m.hasProcessStrip && draw::PointInRect(x, y, m.procRefreshBtnRect)) {
         return {HitKind::ProcRefreshBtn, 0};
+    }
+
+    // Wave 53 Part A Safety Notice Bar action button
+    if (m.hasSafetyNoticeBar && legacyRiskyCount_ > 0 &&
+        draw::PointInRect(x, y, m.safetyNoticeActionRect)) {
+        return {HitKind::SafetyNoticeActionBtn, 0};
     }
 
     // 2-Column Card Grid
@@ -2218,12 +2500,18 @@ void TweaksView::Render(const UiResources& ui, const D2D1_RECT_F& bounds) {
     ClampScroll(bounds);
     const LayoutMetrics m = ComputeLayout(bounds);
 
-    if (!sidebarPillInitialized_) {
+    const int sIdx = (std::clamp)(activeSidebarIdx_, 0, kSidebarCount - 1);
+    const float expectedTargetY = m.sidebarGroupRects[sIdx].top;
+    const float minPillY = m.sidebarGroupRects[0].top;
+    const float maxPillY = m.sidebarGroupRects[kSidebarCount - 1].top;
+    if (!sidebarPillInitialized_ ||
+        sidebarPillCurrentY_ < minPillY - 0.5f ||
+        sidebarPillCurrentY_ > maxPillY + 0.5f ||
+        std::fabs(sidebarPillTargetY_ - expectedTargetY) > 0.5f) {
         SnapSidebarPill(m);
     } else if (!sidebarAnimating_) {
-        const int sIdx = (std::clamp)(activeSidebarIdx_, 0, kSidebarCount - 1);
-        sidebarPillCurrentY_ = m.sidebarGroupRects[sIdx].top;
-        sidebarPillTargetY_ = sidebarPillCurrentY_;
+        sidebarPillCurrentY_ = expectedTargetY;
+        sidebarPillTargetY_ = expectedTargetY;
     }
 
     if (!m.isDnsMode && m.hasSubTabs) {
@@ -2266,6 +2554,12 @@ void TweaksView::Render(const UiResources& ui, const D2D1_RECT_F& bounds) {
         case kSidebarGameConfigIndex:
             gameConfigSubView_.Render(ui, m.subViewBounds);
             break;
+        case kSidebarHealthIndex:
+            healthCheckSubView_.Render(ui, m.subViewBounds);
+            break;
+        case kSidebarInventoryIndex:
+            inventorySubView_.Render(ui, m.subViewBounds);
+            break;
         default:
             break;
         }
@@ -2276,8 +2570,17 @@ void TweaksView::Render(const UiResources& ui, const D2D1_RECT_F& bounds) {
     } else {
         RenderRightHeader(ui, m);
         RenderToolbar(ui, m);
+        if (m.hasWhatsNewBanner) {
+            RenderWhatsNewBanner(ui, m);
+        }
+        if (m.hasNewFilterStrip) {
+            RenderNewFilterStrip(ui, m);
+        }
         if (m.hasProcessStrip) {
             RenderProcessStrip(ui, m);
+        }
+        if (m.hasSafetyNoticeBar) {
+            RenderSafetyNoticeBar(ui, m);
         }
         RenderCardGrid(ui, m);
         RenderBottomFade(ui, m);
@@ -2308,7 +2611,7 @@ void TweaksView::RenderSidebar(const UiResources& ui, const LayoutMetrics& m) co
         ui,
         L"TỐI ƯU HÓA",
         ui.fontBadge,
-        D2D1::RectF(card.left + 13.0f, card.top + 10.0f, card.right - 12.0f, card.top + 26.0f),
+        D2D1::RectF(card.left + 13.0f, card.top + 8.0f, card.right - 10.0f, card.top + 25.0f),
         Theme::SIDEBAR_LABEL,
         DWRITE_TEXT_ALIGNMENT_LEADING,
         DWRITE_PARAGRAPH_ALIGNMENT_CENTER
@@ -2328,7 +2631,27 @@ void TweaksView::RenderSidebar(const UiResources& ui, const LayoutMetrics& m) co
         ui,
         L"QUẢN LÝ & DỌN DẸP",
         ui.fontBadge,
-        D2D1::RectF(card.left + 13.0f, m.sidebarGroup2LabelY, card.right - 10.0f, m.sidebarGroup2LabelY + 16.0f),
+        D2D1::RectF(card.left + 13.0f, m.sidebarGroup2LabelY, card.right - 10.0f, m.sidebarGroup2LabelY + 17.0f),
+        Theme::SIDEBAR_LABEL,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+    );
+
+    // Group 3 crisp 1px divider + uppercase label: CHẨN ĐOÁN (Wave 53 Part C)
+    draw::DrawLine(
+        ui,
+        card.left + 12.0f,
+        m.sidebarGroup3DividerY,
+        card.right - 12.0f,
+        m.sidebarGroup3DividerY,
+        Theme::DIVIDER_SOFT,
+        1.0f
+    );
+    draw::DrawTextClipped(
+        ui,
+        L"CHẨN ĐOÁN",
+        ui.fontBadge,
+        D2D1::RectF(card.left + 13.0f, m.sidebarGroup3LabelY, card.right - 10.0f, m.sidebarGroup3LabelY + 17.0f),
         Theme::SIDEBAR_LABEL,
         DWRITE_TEXT_ALIGNMENT_LEADING,
         DWRITE_PARAGRAPH_ALIGNMENT_CENTER
@@ -2341,33 +2664,38 @@ void TweaksView::RenderSidebar(const UiResources& ui, const LayoutMetrics& m) co
         draw::FillRoundRect(ui, m.sidebarGroupRects[hover_.index], 9.0f, Theme::BG_CARD_TINT);
     }
 
-    // Smoothly sliding active pill + elastic vertical accent bar (260ms EaseOutCubic across all 11 items)
+    // Smoothly sliding active pill + elastic vertical accent bar (260ms EaseOutCubic across all 15 items)
     const float itemH = m.sidebarItemH;
+    const float pillTop = (std::clamp)(
+        sidebarPillCurrentY_,
+        m.sidebarGroupRects[0].top,
+        m.sidebarGroupRects[kSidebarCount - 1].top
+    );
     const D2D1_RECT_F pillR = D2D1::RectF(
         m.sidebarGroupRects[0].left,
-        sidebarPillCurrentY_,
+        pillTop,
         m.sidebarGroupRects[0].right,
-        sidebarPillCurrentY_ + itemH
+        pillTop + itemH
     );
     FillRoundRectCached(ui, brSidebarActive_, pillR, 9.0f, Theme::SIDEBAR_ACTIVE_TOP);
 
-    const float stretch = (std::min)(4.0f, std::fabs(sidebarPillTargetY_ - sidebarPillCurrentY_) * 0.03f);
-    const float barH = (std::min)(itemH - 10.0f, 18.0f) + stretch;
-    const float pillCy = sidebarPillCurrentY_ + itemH * 0.5f;
+    const float stretch = (std::min)(4.0f, std::fabs(sidebarPillTargetY_ - pillTop) * 0.03f);
+    const float barH = (std::min)(itemH - 8.0f, 18.0f) + stretch;
+    const float pillCy = pillTop + itemH * 0.5f;
     const D2D1_RECT_F accentBar = D2D1::RectF(
-        pillR.left + 5.0f,
+        pillR.left + 4.0f,
         pillCy - barH * 0.5f,
-        pillR.left + 8.5f,
+        pillR.left + 7.0f,
         pillCy + barH * 0.5f
     );
-    draw::FillRoundRect(ui, accentBar, 1.75f, Theme::SIDEBAR_ACCENT_BAR);
+    draw::FillRoundRect(ui, accentBar, 1.5f, Theme::SIDEBAR_ACCENT_BAR);
 
-    // 11 vertical navigation items across 2 groups (Icon + Label + optional status dot)
+    // 15 vertical navigation items across 3 groups (Icon + Label + optional status dot)
     const float stepH = itemH + m.sidebarItemGap;
     for (int i = 0; i < kSidebarCount; ++i) {
         const D2D1_RECT_F& r = m.sidebarGroupRects[i];
         const bool isHovered = (i != activeIdx && hover_.kind == HitKind::SidebarGroup && hover_.index == i);
-        const float proximity = (std::clamp)(1.0f - std::fabs(r.top - sidebarPillCurrentY_) / stepH, 0.0f, 1.0f);
+        const float proximity = (std::clamp)(1.0f - std::fabs(r.top - pillTop) / stepH, 0.0f, 1.0f);
 
         const D2D1_COLOR_F iconCol = isHovered
             ? Theme::SIDEBAR_ACTIVE_TEXT
@@ -2411,31 +2739,77 @@ void TweaksView::RenderSidebar(const UiResources& ui, const LayoutMetrics& m) co
             icons::DrawTweakIcon(ui, kSidebarIcons[i], iconR, iconCol, 1.6f);
         }
 
+        const bool isHyperCoreUnsaved = (i == kSidebarHyperCoreIndex && hyperCoreSubView_.HasUnsavedDraftChanges());
         const bool isHyperCoreOn = (i == kSidebarHyperCoreIndex && hyperCoreSubView_.IsActive());
+        const int gIdx = SidebarIndexToGroupIndex(i);
+        const int sidebarNewCount = (gIdx >= 0 && gIdx < kGroupCount) ? groupNewCounts_[static_cast<size_t>(gIdx)] : 0;
+        const bool isDiagPageNew =
+            (i == kSidebarHealthIndex && newItemIds_.find("page_health_check") != newItemIds_.end()) ||
+            (i == kSidebarInventoryIndex && newItemIds_.find("page_hardware_inventory") != newItemIds_.end());
+
         bool hasActiveDot = false;
-        if (isHyperCoreOn) {
+        if (isHyperCoreUnsaved || isHyperCoreOn) {
             hasActiveDot = true;
         } else if (i == kSidebarDnsIndex) {
             hasActiveDot = dnsAdapter_.hasAdapter && !dnsAdapter_.isDhcp;
         } else if (i == kSidebarSpeedTestIndex) {
             hasActiveDot = speedTestSubView_.IsRunning();
         } else {
-            const int gIdx = SidebarIndexToGroupIndex(i);
             hasActiveDot = (gIdx >= 0 && gIdx < kGroupCount && groupActive_[gIdx] > 0);
         }
 
-        const float textRight = hasActiveDot ? (r.right - 22.0f) : (r.right - 7.0f);
+        float textRight = hasActiveDot ? (r.right - 22.0f) : (r.right - 7.0f);
+        if (isDiagPageNew) {
+            const float badgeW = (std::clamp)(MeasureBadgeWidth(ui, L"Mới", 32.0f), 32.0f, 40.0f);
+            const float badgeRight = r.right - 6.0f;
+            const float bh = (std::min)(16.0f, itemH - 3.0f);
+            const D2D1_RECT_F nbRect = D2D1::RectF(badgeRight - badgeW, cy - bh * 0.5f, badgeRight, cy + bh * 0.5f);
+            draw::FillRoundRect(ui, nbRect, bh * 0.5f, Theme::W54_NEW_BG);
+            draw::DrawRoundRect(ui, nbRect, bh * 0.5f, Theme::W54_NEW_BORDER, 1.0f);
+            draw::DrawTextClipped(
+                ui,
+                L"Mới",
+                ui.fontBadge,
+                nbRect,
+                Theme::W54_NEW_TEXT,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+            );
+            textRight = nbRect.left - 5.0f;
+        } else if (sidebarNewCount > 0) {
+            const std::wstring cntStr = std::to_wstring(sidebarNewCount);
+            const float badgeW = (std::clamp)(MeasureBadgeWidth(ui, cntStr, 22.0f) + 6.0f, 24.0f, 38.0f);
+            const float badgeRight = hasActiveDot ? (r.right - 20.0f) : (r.right - 6.0f);
+            const float bh = (std::min)(16.0f, itemH - 3.0f);
+            const D2D1_RECT_F nbRect = D2D1::RectF(badgeRight - badgeW, cy - bh * 0.5f, badgeRight, cy + bh * 0.5f);
+            draw::FillRoundRect(ui, nbRect, bh * 0.5f, Theme::W54_NEW_BG);
+            draw::DrawRoundRect(ui, nbRect, bh * 0.5f, Theme::W54_NEW_BORDER, 1.0f);
+            draw::FillCircle(ui, nbRect.left + 6.5f, cy, 2.5f, Theme::W54_NEW_DOT);
+            draw::DrawTextClipped(
+                ui,
+                cntStr,
+                ui.fontBadge,
+                D2D1::RectF(nbRect.left + 10.5f, nbRect.top, nbRect.right - 4.0f, nbRect.bottom),
+                Theme::W54_NEW_TEXT,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+            );
+            textRight = nbRect.left - 5.0f;
+        }
         draw::DrawTextEllipsis(
             ui,
             kSidebarLabels[i],
             (proximity > 0.55f) ? ui.fontCardTitle : ui.fontBody,
-            D2D1::RectF(r.left + 35.0f, r.top, textRight, r.bottom),
+            D2D1::RectF(r.left + 35.0f, r.top, (std::max)(r.left + 48.0f, textRight), r.bottom),
             textCol,
             DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER
         );
 
-        if (isHyperCoreOn) {
+        if (isHyperCoreUnsaved) {
+            draw::FillCircle(ui, r.right - 12.0f, cy, 5.5f, Theme::WithAlpha(Theme::SIDEBAR_ACTIVE_DOT, 0.22f));
+            draw::FillCircle(ui, r.right - 12.0f, cy, 3.5f, Theme::SIDEBAR_ACTIVE_DOT);
+        } else if (isHyperCoreOn) {
             draw::FillCircle(ui, r.right - 12.0f, cy, 5.5f, Theme::WithAlpha(Theme::HC32_SIDEBAR_ACTIVE_DOT, 0.24f));
             draw::FillCircle(ui, r.right - 12.0f, cy, 3.5f, Theme::HC32_SIDEBAR_ACTIVE_DOT);
         } else if (hasActiveDot) {
@@ -2460,7 +2834,7 @@ void TweaksView::RenderSidebar(const UiResources& ui, const LayoutMetrics& m) co
         ui,
         L"Trạng thái máy",
         ui.fontBadge,
-        D2D1::RectF(ix, m.sidebarDividerY + 8.0f, ir, m.sidebarDividerY + 23.0f),
+        D2D1::RectF(ix, m.sidebarDividerY + 6.0f, ir, m.sidebarDividerY + 23.0f),
         Theme::SIDEBAR_LABEL,
         DWRITE_TEXT_ALIGNMENT_LEADING,
         DWRITE_PARAGRAPH_ALIGNMENT_CENTER
@@ -2470,7 +2844,7 @@ void TweaksView::RenderSidebar(const UiResources& ui, const LayoutMetrics& m) co
         ui,
         sidebarStatusText_,
         ui.fontCardTitle,
-        D2D1::RectF(ix, m.sidebarDividerY + 22.0f, ir, m.sidebarDividerY + 41.0f),
+        D2D1::RectF(ix, m.sidebarDividerY + 23.0f, ir, m.sidebarDividerY + 43.0f),
         Theme::TITLE_GENZ,
         DWRITE_TEXT_ALIGNMENT_LEADING,
         DWRITE_PARAGRAPH_ALIGNMENT_CENTER
@@ -2498,8 +2872,10 @@ void TweaksView::RenderRightHeader(const UiResources& ui, const LayoutMetrics& m
     const float topY = m.rightHeaderRect.top;
     const float botY = m.rightHeaderRect.bottom;
 
-    // Large crisp Gen Z title + stadium-rounded adaptive hardware pill right beside it
-    const std::wstring_view title = kGroupHeaderTitles[gIdx];
+    // Large crisp Gen Z title + optional "N mới" badge + adaptive hardware pill right beside it
+    const std::wstring_view title = (newOnlyFilter_ && visibleNewTweakCount_ > 0)
+        ? std::wstring_view(L"Mục mới cập nhật")
+        : kGroupHeaderTitles[gIdx];
     const float titleW = (std::max)(140.0f, draw::MeasureTextWidth(ui, title, ui.fontTitle, 300.0f) + 6.0f);
     const D2D1_RECT_F titleR = D2D1::RectF(rx0, topY, (std::min)(rx0 + titleW, rx1), botY);
     draw::DrawTextEllipsis(
@@ -2512,12 +2888,38 @@ void TweaksView::RenderRightHeader(const UiResources& ui, const LayoutMetrics& m
         DWRITE_PARAGRAPH_ALIGNMENT_CENTER
     );
 
+    float headerPillX = titleR.right + 10.0f;
+    const int headerNewCount = (newOnlyFilter_ && visibleNewTweakCount_ > 0)
+        ? visibleNewTweakCount_
+        : groupNewCounts_[static_cast<size_t>(gIdx)];
+    if (headerNewCount > 0 && headerPillX + 52.0f <= rx1) {
+        const std::wstring newTag = std::to_wstring(headerNewCount) + L" mới";
+        const float pillH = 22.0f;
+        const float pillTop = topY + (kRightHeaderH - pillH) * 0.5f;
+        const float pillW = (std::min)(rx1 - headerPillX, MeasureBadgeWidth(ui, newTag, 48.0f) + 12.0f);
+        const D2D1_RECT_F newPillR = D2D1::RectF(headerPillX, pillTop, headerPillX + pillW, pillTop + pillH);
+        const float nCy = (newPillR.top + newPillR.bottom) * 0.5f;
+        draw::FillRoundRect(ui, newPillR, pillH * 0.5f, Theme::W54_NEW_BG);
+        draw::DrawRoundRect(ui, newPillR, pillH * 0.5f, Theme::W54_NEW_BORDER, 1.0f);
+        draw::FillCircle(ui, newPillR.left + 9.0f, nCy, 3.0f, Theme::W54_NEW_DOT);
+        draw::DrawTextClipped(
+            ui,
+            newTag,
+            ui.fontBadge,
+            D2D1::RectF(newPillR.left + 15.0f, newPillR.top, newPillR.right - 7.0f, newPillR.bottom),
+            Theme::W54_NEW_TEXT,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+        );
+        headerPillX = newPillR.right + 8.0f;
+    }
+
     if (activeGroup_ == TweakMainGroup::Network) {
         const std::wstring hwBadgeStorage = !hwProfileBadge_.empty()
             ? hwProfileBadge_
             : HardwareProfileDetector::ProfileDisplayBadge(hwMachineProfile_);
         const std::wstring_view hwBadge(hwBadgeStorage);
-        const float pillX = titleR.right + 12.0f;
+        const float pillX = headerPillX;
         if (pillX + 96.0f <= rx1) {
             const float pillH = 24.0f;
             const float pillTop = topY + (kRightHeaderH - pillH) * 0.5f;
@@ -2557,7 +2959,7 @@ void TweaksView::RenderRightHeader(const UiResources& ui, const LayoutMetrics& m
             }
         }
     } else if (activeGroup_ == TweakMainGroup::Hardware && hardwareSubIdx_ == 2 && !ramChannelBadge_.empty()) {
-        float pillX = titleR.right + 12.0f;
+        float pillX = headerPillX;
         const float pillH = 24.0f;
         const float pillTop = topY + (kRightHeaderH - pillH) * 0.5f;
         if (pillX + 80.0f <= rx1) {
@@ -2588,7 +2990,7 @@ void TweaksView::RenderRightHeader(const UiResources& ui, const LayoutMetrics& m
             );
         }
     } else if (!adaptivePillText_.empty()) {
-        const float pillX = titleR.right + 12.0f;
+        const float pillX = headerPillX;
         if (pillX + 72.0f <= rx1) {
             const float pillH = 24.0f;
             const float pillTop = topY + (kRightHeaderH - pillH) * 0.5f;
@@ -2893,6 +3295,210 @@ void TweaksView::RenderProcessStrip(const UiResources& ui, const LayoutMetrics& 
     );
 }
 
+void TweaksView::RenderWhatsNewBanner(const UiResources& ui, const LayoutMetrics& m) const {
+    if (!m.hasWhatsNewBanner) {
+        return;
+    }
+    const D2D1_RECT_F& bar = m.whatsNewBannerRect;
+    draw::FillRoundRect(ui, bar, 10.0f, Theme::W53_BANNER_BG);
+    draw::DrawRoundRect(ui, bar, 10.0f, Theme::W53_BANNER_BORDER, 1.0f);
+
+    // Crisp left vertical accent bar (ZERO neon, ZERO PushLayer)
+    const D2D1_RECT_F accentStrip = D2D1::RectF(
+        bar.left + 4.0f,
+        bar.top + 8.0f,
+        bar.left + 7.5f,
+        bar.bottom - 8.0f
+    );
+    draw::FillRoundRect(ui, accentStrip, 1.75f, Theme::W53_BANNER_ACCENT);
+
+    const float textLeft = bar.left + 16.0f;
+    const float textRight = (std::max)(textLeft + 80.0f, m.bannerViewNewBtnRect.left - 12.0f);
+    draw::DrawTextEllipsis(
+        ui,
+        whatsNewBannerTitle_,
+        ui.fontCardTitle,
+        D2D1::RectF(textLeft, bar.top + 7.0f, textRight, bar.top + 28.0f),
+        Theme::W53_BANNER_ACCENT,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false
+    );
+    if (!whatsNewBannerDetail_.empty()) {
+        draw::DrawTextEllipsis(
+            ui,
+            whatsNewBannerDetail_,
+            ui.fontSmall,
+            D2D1::RectF(textLeft, bar.top + 28.0f, textRight, bar.bottom - 6.0f),
+            Theme::TEXT_SECONDARY,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false
+        );
+    }
+
+    // Primary pill button: "Xem mục mới"
+    const bool viewHov = (hover_.kind == HitKind::BannerViewNewBtn);
+    const bool viewPrs = (pressed_.kind == HitKind::BannerViewNewBtn);
+    const D2D1_COLOR_F viewBg = viewPrs
+        ? Theme::BTN_PRIMARY_PRESSED_TOP
+        : (viewHov ? Theme::BTN_PRIMARY_HOVER_TOP : Theme::W53_BANNER_ACCENT);
+    draw::FillRoundRect(ui, m.bannerViewNewBtnRect, 8.0f, viewBg);
+    draw::DrawTextClipped(
+        ui,
+        L"Xem mục mới",
+        ui.fontBadge,
+        m.bannerViewNewBtnRect,
+        Theme::TEXT_ON_ACCENT,
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+    );
+
+    // Secondary pill button: "Đã hiểu"
+    const bool disHov = (hover_.kind == HitKind::BannerDismissBtn);
+    const bool disPrs = (pressed_.kind == HitKind::BannerDismissBtn);
+    draw::FillRoundRect(
+        ui,
+        m.bannerDismissBtnRect,
+        8.0f,
+        disPrs ? Theme::BG_SURFACE_HOVER : (disHov ? Theme::BG_CARD : Theme::WithAlpha(Theme::BG_CARD, 0.88f))
+    );
+    draw::DrawRoundRect(ui, m.bannerDismissBtnRect, 8.0f, Theme::W53_BANNER_BORDER, 1.0f);
+    draw::DrawTextClipped(
+        ui,
+        L"Đã hiểu",
+        ui.fontBadge,
+        m.bannerDismissBtnRect,
+        Theme::W53_BANNER_ACCENT,
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+    );
+}
+
+void TweaksView::RenderNewFilterStrip(const UiResources& ui, const LayoutMetrics& m) const {
+    if (!m.hasNewFilterStrip || visibleNewTweakCount_ <= 0) {
+        return;
+    }
+
+    // Toggle pill button: "Chỉ hiện mục Mới (N)"
+    const D2D1_RECT_F& fBtn = m.newOnlyFilterBtnRect;
+    const bool fHov = (hover_.kind == HitKind::NewOnlyFilterBtn);
+    const bool fActive = newOnlyFilter_;
+    const D2D1_COLOR_F fBg = fActive
+        ? Theme::W54_NEW_BG
+        : (fHov ? Theme::BG_SURFACE_HOVER : Theme::BG_CARD);
+    const D2D1_COLOR_F fBd = fActive
+        ? Theme::W54_NEW_BORDER
+        : (fHov ? Theme::BORDER_ACTIVE : Theme::BORDER_DEFAULT);
+    const D2D1_COLOR_F fFg = fActive ? Theme::W54_NEW_TEXT : Theme::TEXT_SECONDARY;
+    const float fCy = (fBtn.top + fBtn.bottom) * 0.5f;
+
+    draw::FillRoundRect(ui, fBtn, 8.0f, fBg);
+    draw::DrawRoundRect(ui, fBtn, 8.0f, fBd, 1.0f);
+    draw::FillCircle(ui, fBtn.left + 11.0f, fCy, 3.0f, Theme::W54_NEW_DOT);
+
+    const std::wstring filterLabel = L"Chỉ hiện mục Mới (" + std::to_wstring(visibleNewTweakCount_) + L")";
+    draw::DrawTextEllipsis(
+        ui,
+        filterLabel,
+        ui.fontBadge,
+        D2D1::RectF(fBtn.left + 19.0f, fBtn.top, fBtn.right - 8.0f, fBtn.bottom),
+        fFg,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false
+    );
+
+    // Compact button: "Đánh dấu đã xem tất cả"
+    if (m.markAllNewSeenBtnRect.right > m.markAllNewSeenBtnRect.left) {
+        const D2D1_RECT_F& mBtn = m.markAllNewSeenBtnRect;
+        const bool mHov = (hover_.kind == HitKind::MarkAllNewSeenBtn);
+        const bool mPrs = (pressed_.kind == HitKind::MarkAllNewSeenBtn);
+        draw::FillRoundRect(
+            ui,
+            mBtn,
+            8.0f,
+            mPrs ? Theme::BG_SURFACE_HOVER : (mHov ? Theme::BG_CARD_TINT : Theme::BG_CARD)
+        );
+        draw::DrawRoundRect(ui, mBtn, 8.0f, mHov ? Theme::W54_NEW_BORDER : Theme::BORDER_DEFAULT, 1.0f);
+        draw::DrawTextEllipsis(
+            ui,
+            L"Đánh dấu đã xem tất cả",
+            ui.fontBadge,
+            D2D1::RectF(mBtn.left + 8.0f, mBtn.top, mBtn.right - 8.0f, mBtn.bottom),
+            mHov ? Theme::W54_NEW_TEXT : Theme::TEXT_SECONDARY,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false
+        );
+
+        if (fActive && mBtn.right + 120.0f < m.newFilterStripRect.right) {
+            draw::DrawTextEllipsis(
+                ui,
+                L"Đang lọc tất cả mục Mới trên mọi nhóm",
+                ui.fontBadge,
+                D2D1::RectF(mBtn.right + 12.0f, m.newFilterStripRect.top, m.newFilterStripRect.right - 4.0f, m.newFilterStripRect.bottom),
+                Theme::W53_BANNER_ACCENT,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                false
+            );
+        }
+    }
+}
+
+void TweaksView::RenderSafetyNoticeBar(const UiResources& ui, const LayoutMetrics& m) const {
+    if (!m.hasSafetyNoticeBar) {
+        return;
+    }
+    const D2D1_RECT_F& bar = m.safetyNoticeBarRect;
+    draw::FillRoundRect(ui, bar, 9.0f, Theme::W53_CORP_BG);
+    draw::DrawRoundRect(ui, bar, 9.0f, Theme::W53_CORP_BORDER, 1.0f);
+
+    std::wstring msg;
+    if (legacyRiskyCount_ > 0) {
+        msg = L"Phát hiện " + std::to_wstring(legacyRiskyCount_) +
+              L" tinh chỉnh đang bật có thể ảnh hưởng ổn định.";
+        if (corporateManagedBanner_) {
+            msg += L" (Máy do công ty quản lý)";
+        }
+    } else {
+        msg = L"Máy do công ty quản lý, chính sách tổ chức có thể ghi đè một số tinh chỉnh.";
+    }
+
+    const float textRight = (legacyRiskyCount_ > 0) ? (m.safetyNoticeActionRect.left - 10.0f) : (bar.right - 12.0f);
+    draw::DrawTextEllipsis(
+        ui,
+        msg,
+        ui.fontSmall,
+        D2D1::RectF(bar.left + 12.0f, bar.top, (std::max)(bar.left + 60.0f, textRight), bar.bottom),
+        Theme::W53_CORP_TEXT,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        false
+    );
+
+    if (legacyRiskyCount_ > 0) {
+        const bool hov = (hover_.kind == HitKind::SafetyNoticeActionBtn);
+        draw::FillRoundRect(
+            ui,
+            m.safetyNoticeActionRect,
+            7.0f,
+            hov ? Theme::BG_CARD : Theme::WithAlpha(Theme::BG_CARD, 0.85f)
+        );
+        draw::DrawRoundRect(ui, m.safetyNoticeActionRect, 7.0f, Theme::W53_CORP_BORDER, 1.0f);
+        draw::DrawTextClipped(
+            ui,
+            L"Xem và khôi phục",
+            ui.fontBadge,
+            m.safetyNoticeActionRect,
+            Theme::W53_CORP_TEXT,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+        );
+    }
+}
+
 void TweaksView::RenderCardGrid(const UiResources& ui, const LayoutMetrics& m) const {
     ui.rt->PushAxisAlignedClip(m.gridViewport, D2D1_ANTIALIAS_MODE_ALIASED);
 
@@ -3044,8 +3650,23 @@ void TweaksView::RenderCardGrid(const UiResources& ui, const LayoutMetrics& m) c
 
             const float titleLeft = iconBoxR.right + 10.0f;
             const float titleTop = iy + 3.0f;
-            const float titleMaxW = (std::max)(28.0f, titleRight - titleLeft);
+            const bool showNewChip = IsItemNewQualifying(item);
+            float titleMaxW = (std::max)(28.0f, titleRight - titleLeft);
             const float titleH = 24.0f;
+
+            // Wave 53 Part B: Crisp "Mới" text chip directly after qualifying applicable tweak title (NEVER color-only!)
+            D2D1_RECT_F newChipRect{};
+            bool hasNewChipRect = false;
+            if (showNewChip && (titleRight - titleLeft) >= 84.0f) {
+                const float chipW = (std::clamp)(MeasureBadgeWidth(ui, L"Mới", 36.0f), 36.0f, 48.0f);
+                const float maxTitleBeforeChip = (std::max)(28.0f, (titleRight - titleLeft) - chipW - 8.0f);
+                const float rawTitleW = draw::MeasureTextWidth(ui, item.title, ui.fontCardTitle, maxTitleBeforeChip + 24.0f);
+                const float drawnTitleW = (std::min)(maxTitleBeforeChip, (rawTitleW > 1.0f) ? rawTitleW : maxTitleBeforeChip);
+                const float chipLeft = (std::min)(titleRight - chipW, titleLeft + drawnTitleW + 7.0f);
+                newChipRect = D2D1::RectF(chipLeft, iy + 5.5f, chipLeft + chipW, iy + 24.5f);
+                titleMaxW = (std::max)(28.0f, chipLeft - 6.0f - titleLeft);
+                hasNewChipRect = true;
+            }
 
             const float descTop = iy + kIconBoxSize + 1.0f;
             const float descMaxW = (std::max)(20.0f, ir - ix);
@@ -3180,11 +3801,25 @@ void TweaksView::RenderCardGrid(const UiResources& ui, const LayoutMetrics& m) c
                     ui,
                     item.title,
                     ui.fontCardTitle,
-                    D2D1::RectF(titleLeft, titleTop, titleRight, titleTop + titleH),
+                    D2D1::RectF(titleLeft, titleTop, titleLeft + titleMaxW, titleTop + titleH),
                     item.applicable ? Theme::CARD_BENTO_TITLE : Theme::TEXT_MUTED,
                     DWRITE_TEXT_ALIGNMENT_LEADING,
                     DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                     false
+                );
+            }
+
+            if (hasNewChipRect) {
+                draw::FillRoundRect(ui, newChipRect, 6.0f, Theme::W54_NEW_BG);
+                draw::DrawRoundRect(ui, newChipRect, 6.0f, Theme::W54_NEW_BORDER, 1.0f);
+                draw::DrawTextClipped(
+                    ui,
+                    L"Mới",
+                    ui.fontBadge,
+                    newChipRect,
+                    Theme::W54_NEW_TEXT,
+                    DWRITE_TEXT_ALIGNMENT_CENTER,
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER
                 );
             }
 
@@ -3277,6 +3912,52 @@ void TweaksView::RenderCardGrid(const UiResources& ui, const LayoutMetrics& m) c
                     DWRITE_TEXT_ALIGNMENT_LEADING,
                     DWRITE_PARAGRAPH_ALIGNMENT_CENTER
                 );
+            }
+
+            // Wave 53 Part A: Subtle Affects / Expert Mode chip cleanly beside Risk Badge
+            {
+                std::wstring_view affLabel;
+                D2D1_COLOR_F affBg{};
+                D2D1_COLOR_F affBorder{};
+                D2D1_COLOR_F affText{};
+                if (HasAffect(item.affects, TweakAffects::Display)) {
+                    affLabel  = L"Có thể ảnh hưởng: Màn hình";
+                    affBg     = Theme::W53_AFFECT_DISPLAY_BG;
+                    affBorder = Theme::W53_AFFECT_DISPLAY_BORDER;
+                    affText   = Theme::W53_AFFECT_DISPLAY_TEXT;
+                } else if (HasAffect(item.affects, TweakAffects::Network)) {
+                    affLabel  = L"Có thể ảnh hưởng: Mạng";
+                    affBg     = Theme::W53_AFFECT_NET_BG;
+                    affBorder = Theme::W53_AFFECT_NET_BORDER;
+                    affText   = Theme::W53_AFFECT_NET_TEXT;
+                } else if (item.expertOnly) {
+                    affLabel  = L"Chuyên gia";
+                    affBg     = Theme::W53_AFFECT_EXPERT_BG;
+                    affBorder = Theme::W53_AFFECT_EXPERT_BORDER;
+                    affText   = Theme::W53_AFFECT_EXPERT_TEXT;
+                }
+
+                if (!affLabel.empty() && !(isOn && item.pendingReboot)) {
+                    const float chipLeft = isOn ? (riskR.right + 74.0f) : (riskR.right + 7.0f);
+                    const float maxChipW = (toggleR.left - 8.0f) - chipLeft;
+                    if (maxChipW >= 68.0f) {
+                        const float desiredW = MeasureBadgeWidth(ui, affLabel, 58.0f) + 6.0f;
+                        const float chipW = (std::min)(maxChipW, desiredW);
+                        const D2D1_RECT_F chipR = D2D1::RectF(chipLeft, riskR.top + 0.5f, chipLeft + chipW, riskR.bottom - 0.5f);
+                        draw::FillRoundRect(ui, chipR, 6.0f, affBg);
+                        draw::DrawRoundRect(ui, chipR, 6.0f, affBorder, 1.0f);
+                        draw::DrawTextEllipsis(
+                            ui,
+                            affLabel,
+                            ui.fontBadge,
+                            D2D1::RectF(chipR.left + 6.0f, chipR.top, chipR.right - 6.0f, chipR.bottom),
+                            affText,
+                            DWRITE_TEXT_ALIGNMENT_CENTER,
+                            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                            false
+                        );
+                    }
+                }
             }
 
             // Sleek 40x22 tactile pill ToggleSwitch (or locked/disabled switch when hardware-locked)
@@ -4365,11 +5046,13 @@ bool TweaksView::OnMouseMove(float x, float y, const D2D1_RECT_F& bounds) {
                 dirty = true;
             }
             switch (activeSidebarIdx_) {
-            case kSidebarAppsIndex:     dirty = appManagerSubView_.OnMouseMove(x, y, m.subViewBounds) || dirty; break;
+            case kSidebarHyperCoreIndex:  dirty = hyperCoreSubView_.OnMouseMove(x, y, m.subViewBounds) || dirty; break;
+            case kSidebarAppsIndex:       dirty = appManagerSubView_.OnMouseMove(x, y, m.subViewBounds) || dirty; break;
             case kSidebarStartupIndex:  dirty = startupSubView_.OnMouseMove(x, y, m.subViewBounds) || dirty; break;
             case kSidebarPowerIndex:    dirty = powerSubView_.OnMouseMove(x, y, m.subViewBounds) || dirty; break;
             case kSidebarProToolsIndex: dirty = proToolsSubView_.OnMouseMove(x, y, m.subViewBounds) || dirty; break;
             case kSidebarGameConfigIndex: dirty = gameConfigSubView_.OnMouseMove(x, y, m.subViewBounds) || dirty; break;
+            case kSidebarInventoryIndex:  dirty = inventorySubView_.OnMouseMove(x, y, m.subViewBounds) || dirty; break;
             default: break;
             }
             return dirty;
@@ -4392,6 +5075,8 @@ bool TweaksView::OnMouseMove(float x, float y, const D2D1_RECT_F& bounds) {
         case kSidebarPowerIndex:      dirty = powerSubView_.OnMouseMove(sx, sy, m.subViewBounds) || dirty; break;
         case kSidebarProToolsIndex:   dirty = proToolsSubView_.OnMouseMove(sx, sy, m.subViewBounds) || dirty; break;
         case kSidebarGameConfigIndex: dirty = gameConfigSubView_.OnMouseMove(sx, sy, m.subViewBounds) || dirty; break;
+        case kSidebarHealthIndex:     dirty = healthCheckSubView_.OnMouseMove(sx, sy, m.subViewBounds) || dirty; break;
+        case kSidebarInventoryIndex:  dirty = inventorySubView_.OnMouseMove(sx, sy, m.subViewBounds) || dirty; break;
         default: break;
         }
         return dirty;
@@ -4429,11 +5114,13 @@ bool TweaksView::OnMouseDown(float x, float y, const D2D1_RECT_F& bounds) {
     if (m.isSubViewMode && !confirmModal_.open && !customDnsModalOpen_) {
         if (IsActiveSubViewModalOrPopupOpen()) {
             switch (activeSidebarIdx_) {
-            case kSidebarAppsIndex:     return appManagerSubView_.OnMouseDown(x, y, m.subViewBounds);
+            case kSidebarHyperCoreIndex:  return hyperCoreSubView_.OnMouseDown(x, y, m.subViewBounds);
+            case kSidebarAppsIndex:       return appManagerSubView_.OnMouseDown(x, y, m.subViewBounds);
             case kSidebarStartupIndex:  return startupSubView_.OnMouseDown(x, y, m.subViewBounds);
             case kSidebarPowerIndex:      return powerSubView_.OnMouseDown(x, y, m.subViewBounds);
             case kSidebarProToolsIndex:   return proToolsSubView_.OnMouseDown(x, y, m.subViewBounds);
             case kSidebarGameConfigIndex: return gameConfigSubView_.OnMouseDown(x, y, m.subViewBounds);
+            case kSidebarInventoryIndex:  return inventorySubView_.OnMouseDown(x, y, m.subViewBounds);
             default: break;
             }
         }
@@ -4454,6 +5141,8 @@ bool TweaksView::OnMouseDown(float x, float y, const D2D1_RECT_F& bounds) {
         case kSidebarPowerIndex:      return powerSubView_.OnMouseDown(x, y, m.subViewBounds);
         case kSidebarProToolsIndex:   return proToolsSubView_.OnMouseDown(x, y, m.subViewBounds);
         case kSidebarGameConfigIndex: return gameConfigSubView_.OnMouseDown(x, y, m.subViewBounds);
+        case kSidebarHealthIndex:     return healthCheckSubView_.OnMouseDown(x, y, m.subViewBounds);
+        case kSidebarInventoryIndex:  return inventorySubView_.OnMouseDown(x, y, m.subViewBounds);
         default: return false;
         }
     }
@@ -4531,6 +5220,8 @@ bool TweaksView::OnMouseUp(float x, float y, const D2D1_RECT_F& bounds) {
         case kSidebarPowerIndex:      return powerSubView_.OnMouseUp(x, y, m.subViewBounds);
         case kSidebarProToolsIndex:   return proToolsSubView_.OnMouseUp(x, y, m.subViewBounds);
         case kSidebarGameConfigIndex: return gameConfigSubView_.OnMouseUp(x, y, m.subViewBounds);
+        case kSidebarHealthIndex:     return healthCheckSubView_.OnMouseUp(x, y, m.subViewBounds);
+        case kSidebarInventoryIndex:  return inventorySubView_.OnMouseUp(x, y, m.subViewBounds);
         default: return false;
         }
     }
@@ -4661,6 +5352,45 @@ bool TweaksView::OnMouseUp(float x, float y, const D2D1_RECT_F& bounds) {
             onRefreshProcessBreakdown_();
         }
         break;
+    case HitKind::SafetyNoticeActionBtn:
+        if (onReviewLegacyRisky_) {
+            onReviewLegacyRisky_();
+        }
+        break;
+    case HitKind::BannerViewNewBtn:
+        if (visibleNewTweakCount_ > 0) {
+            newOnlyFilter_ = true;
+            searchQuery_.clear();
+            scroll_.ResetToTop();
+            RebuildFilter();
+        }
+        break;
+    case HitKind::BannerDismissBtn:
+        showWhatsNewBanner_ = false;
+        if (onDismissWhatsNewBanner_) {
+            onDismissWhatsNewBanner_();
+        }
+        break;
+    case HitKind::NewOnlyFilterBtn:
+        if (visibleNewTweakCount_ > 0) {
+            newOnlyFilter_ = !newOnlyFilter_;
+            scroll_.ResetToTop();
+            RebuildFilter();
+        } else {
+            newOnlyFilter_ = false;
+        }
+        break;
+    case HitKind::MarkAllNewSeenBtn:
+        newItemIds_.clear();
+        totalNewCount_ = 0;
+        newOnlyFilter_ = false;
+        RecomputeNewCounts();
+        scroll_.ResetToTop();
+        RebuildFilter();
+        if (onMarkAllNewSeen_) {
+            onMarkAllNewSeen_();
+        }
+        break;
     case HitKind::WifiApplyNowBtn:
         if (!AreBulkButtonsDisabled()) {
             confirmModal_.open = true;
@@ -4684,26 +5414,44 @@ bool TweaksView::OnMouseUp(float x, float y, const D2D1_RECT_F& bounds) {
         }
         searchFocused_ = true;
         break;
+    case HitKind::CardBody:
+    case HitKind::CardRiskPill:
+        if (wasPressed.index >= 0 && static_cast<size_t>(wasPressed.index) < filteredIndices_.size()) {
+            const TweakViewItem& item = items_[filteredIndices_[static_cast<size_t>(wasPressed.index)]];
+            if (IsItemNewQualifying(item)) {
+                const std::string seenId = item.id;
+                MarkLocalItemSeen(seenId);
+            }
+        }
+        break;
     case HitKind::CardLocked:
         if (wasPressed.index >= 0 && static_cast<size_t>(wasPressed.index) < filteredIndices_.size()) {
             const TweakViewItem& item = items_[filteredIndices_[static_cast<size_t>(wasPressed.index)]];
+            const std::string seenId = IsItemNewQualifying(item) ? item.id : std::string();
             if (onLockedTweakClicked_) {
                 const std::wstring reason = item.hardwareLockReason.empty()
                     ? L"Đã khóa trên Laptop/Wi-Fi để chống mất mạng và lỗi Driver"
                     : item.hardwareLockReason;
                 onLockedTweakClicked_(reason);
             }
+            if (!seenId.empty()) {
+                MarkLocalItemSeen(seenId);
+            }
         }
         break;
     case HitKind::CardToggle:
         if (!busy_ && wasPressed.index >= 0 && static_cast<size_t>(wasPressed.index) < filteredIndices_.size()) {
             const TweakViewItem& item = items_[filteredIndices_[static_cast<size_t>(wasPressed.index)]];
+            const std::string seenId = IsItemNewQualifying(item) ? item.id : std::string();
             if (item.lockedOnCurrentHardware) {
                 if (onLockedTweakClicked_) {
                     const std::wstring reason = item.hardwareLockReason.empty()
                         ? L"Đã khóa trên Laptop/Wi-Fi để chống mất mạng và lỗi Driver"
                         : item.hardwareLockReason;
                     onLockedTweakClicked_(reason);
+                }
+                if (!seenId.empty()) {
+                    MarkLocalItemSeen(seenId);
                 }
                 break;
             }
@@ -4729,6 +5477,9 @@ bool TweaksView::OnMouseUp(float x, float y, const D2D1_RECT_F& bounds) {
                 confirmModal_.hasRestoreHint = (!confirmModal_.isRedRiskTweak && warnRestorePointBeforeRisky_);
             } else if (onToggleTweak_) {
                 onToggleTweak_(item.id, targetEnable);
+            }
+            if (!seenId.empty()) {
+                MarkLocalItemSeen(seenId);
             }
         }
         break;
@@ -4757,6 +5508,8 @@ bool TweaksView::OnMouseWheel(float delta, const D2D1_RECT_F& bounds) {
         case kSidebarPowerIndex:      return powerSubView_.OnMouseWheel(delta, m.subViewBounds);
         case kSidebarProToolsIndex:   return proToolsSubView_.OnMouseWheel(delta, m.subViewBounds);
         case kSidebarGameConfigIndex: return gameConfigSubView_.OnMouseWheel(delta, m.subViewBounds);
+        case kSidebarHealthIndex:     return healthCheckSubView_.OnMouseWheel(delta, m.subViewBounds);
+        case kSidebarInventoryIndex:  return inventorySubView_.OnMouseWheel(delta, m.subViewBounds);
         default: return false;
         }
     }
@@ -4904,6 +5657,12 @@ bool TweaksView::OnKeyDown(WPARAM vk) {
         if (activeSidebarIdx_ == kSidebarGameConfigIndex) {
             return gameConfigSubView_.OnKeyDown(vk);
         }
+        if (activeSidebarIdx_ == kSidebarHealthIndex) {
+            return healthCheckSubView_.OnKeyDown(vk);
+        }
+        if (activeSidebarIdx_ == kSidebarInventoryIndex) {
+            return inventorySubView_.OnKeyDown(vk);
+        }
         return false;
     }
 
@@ -4945,8 +5704,13 @@ bool TweaksView::OnKeyUp(WPARAM vk) {
     if (confirmModal_.open || customDnsModalOpen_) {
         return false;
     }
-    if (IsSubViewSectionActive() && activeSidebarIdx_ == kSidebarHyperCoreIndex) {
-        return hyperCoreSubView_.OnKeyUp(vk);
+    if (IsSubViewSectionActive()) {
+        if (activeSidebarIdx_ == kSidebarHyperCoreIndex) {
+            return hyperCoreSubView_.OnKeyUp(vk);
+        }
+        if (activeSidebarIdx_ == kSidebarInventoryIndex) {
+            return inventorySubView_.OnKeyUp(vk);
+        }
     }
     return false;
 }
@@ -4970,6 +5734,8 @@ void TweaksView::OnDeactivate() {
     powerSubView_.OnDeactivate();
     proToolsSubView_.OnDeactivate();
     gameConfigSubView_.OnDeactivate();
+    healthCheckSubView_.OnDeactivate();
+    inventorySubView_.OnDeactivate();
     InvalidateCardLayoutCache();
     lastMouseX_ = -1.0f;
     lastMouseY_ = -1.0f;
@@ -4987,6 +5753,8 @@ void TweaksView::OnDiscardDeviceResources() noexcept {
     powerSubView_.OnDiscardDeviceResources();
     proToolsSubView_.OnDiscardDeviceResources();
     gameConfigSubView_.OnDiscardDeviceResources();
+    healthCheckSubView_.OnDiscardDeviceResources();
+    inventorySubView_.OnDiscardDeviceResources();
     InvalidateCardLayoutCache();
     ReleaseCachedBrushes();
 }
@@ -5008,6 +5776,8 @@ bool TweaksView::WantsHandCursor() const noexcept {
         case kSidebarPowerIndex:      return powerSubView_.WantsHandCursor();
         case kSidebarProToolsIndex:   return proToolsSubView_.WantsHandCursor();
         case kSidebarGameConfigIndex: return gameConfigSubView_.WantsHandCursor();
+        case kSidebarHealthIndex:     return healthCheckSubView_.WantsHandCursor();
+        case kSidebarInventoryIndex:  return inventorySubView_.WantsHandCursor();
         default: break;
         }
     }
@@ -5017,10 +5787,21 @@ bool TweaksView::WantsHandCursor() const noexcept {
     case HitKind::RevertGroupBtn:
     case HitKind::SubTab:
     case HitKind::ProcRefreshBtn:
+    case HitKind::SafetyNoticeActionBtn:
+    case HitKind::BannerViewNewBtn:
+    case HitKind::BannerDismissBtn:
+    case HitKind::NewOnlyFilterBtn:
+    case HitKind::MarkAllNewSeenBtn:
     case HitKind::WifiApplyNowBtn:
     case HitKind::CardRiskPill:
     case HitKind::CardToggle:
     case HitKind::CardLocked:
+        return true;
+    case HitKind::CardBody:
+        if (hover_.index >= 0 && static_cast<size_t>(hover_.index) < filteredIndices_.size()) {
+            return IsItemNewQualifying(items_[filteredIndices_[static_cast<size_t>(hover_.index)]]);
+        }
+        return false;
     case HitKind::DnsAddCustomBtn:
     case HitKind::DnsResetDhcpBtn:
     case HitKind::DnsBenchmarkBtn:
@@ -5075,6 +5856,10 @@ UiCursor TweaksView::GetDesiredCursor() const noexcept {
             return proToolsSubView_.GetDesiredCursor();
         case kSidebarGameConfigIndex:
             return gameConfigSubView_.GetDesiredCursor();
+        case kSidebarHealthIndex:
+            return healthCheckSubView_.GetDesiredCursor();
+        case kSidebarInventoryIndex:
+            return inventorySubView_.GetDesiredCursor();
         default:
             return UiCursor::Arrow;
         }
@@ -5086,6 +5871,9 @@ UiCursor TweaksView::GetDesiredCursor() const noexcept {
 }
 
 bool TweaksView::HasOpenDropdown() const noexcept {
+    if (activeSidebarIdx_ == kSidebarHyperCoreIndex) {
+        return hyperCoreSubView_.HasOpenDropdown();
+    }
     if (activeSidebarIdx_ == kSidebarPowerIndex) {
         return powerSubView_.HasOpenDropdown();
     }
@@ -5093,6 +5881,9 @@ bool TweaksView::HasOpenDropdown() const noexcept {
 }
 
 bool TweaksView::CloseOpenDropdown() noexcept {
+    if (activeSidebarIdx_ == kSidebarHyperCoreIndex) {
+        return hyperCoreSubView_.CloseOpenDropdown();
+    }
     if (activeSidebarIdx_ == kSidebarPowerIndex) {
         return powerSubView_.CloseOpenDropdown();
     }
@@ -5210,6 +6001,8 @@ bool TweaksView::UpdateAnimation(float dtSeconds) {
         case kSidebarPowerIndex:      anyActive = powerSubView_.UpdateAnimation(dt) || anyActive; break;
         case kSidebarProToolsIndex:   anyActive = proToolsSubView_.UpdateAnimation(dt) || anyActive; break;
         case kSidebarGameConfigIndex: anyActive = gameConfigSubView_.UpdateAnimation(dt) || anyActive; break;
+        case kSidebarHealthIndex:     anyActive = healthCheckSubView_.UpdateAnimation(dt) || anyActive; break;
+        case kSidebarInventoryIndex:  anyActive = inventorySubView_.UpdateAnimation(dt) || anyActive; break;
         default: break;
         }
     }
@@ -5236,6 +6029,8 @@ bool TweaksView::NeedsAnimation() const noexcept {
         case kSidebarPowerIndex:      return powerSubView_.NeedsAnimation();
         case kSidebarProToolsIndex:   return proToolsSubView_.NeedsAnimation();
         case kSidebarGameConfigIndex: return gameConfigSubView_.NeedsAnimation();
+        case kSidebarHealthIndex:     return healthCheckSubView_.NeedsAnimation();
+        case kSidebarInventoryIndex:  return inventorySubView_.NeedsAnimation();
         default: break;
         }
     }
