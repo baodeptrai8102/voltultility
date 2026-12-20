@@ -40,7 +40,7 @@ constexpr DWORD kHttpConnectTimeoutMs    = 5000U;
 constexpr DWORD kHttpMetaSendTimeoutMs   = 5000U;
 constexpr DWORD kHttpMetaRecvTimeoutMs   = 5000U;
 constexpr DWORD kHttpBinarySendTimeoutMs = 10000U;
-constexpr DWORD kHttpBinaryRecvTimeoutMs = 15000U;
+constexpr DWORD kHttpBinaryRecvTimeoutMs = 10000U;
 constexpr uint64_t kMinValidPayloadBytes = 65536ULL;
 constexpr size_t kMaxManifestBytes       = 2U * 1024U * 1024U;
 constexpr size_t kDownloadBufferBytes    = 524288U;
@@ -1440,6 +1440,105 @@ UpdateCheckResult PerformThreeTierCheckSync(const UpdateConfig& cfg,
     return res;
 }
 
+struct ActiveHandleRegistry {
+    std::mutex mu;
+    std::vector<HINTERNET> handles;
+    std::atomic<bool> cancel{false};
+
+    bool Register(HINTERNET h) {
+        if (!h) {
+            return false;
+        }
+        std::lock_guard<std::mutex> lock(mu);
+        if (cancel.load(std::memory_order_acquire)) {
+            return false;
+        }
+        handles.push_back(h);
+        return true;
+    }
+
+    bool Unregister(HINTERNET h) {
+        if (!h) {
+            return false;
+        }
+        std::lock_guard<std::mutex> lock(mu);
+        auto it = std::find(handles.begin(), handles.end(), h);
+        if (it == handles.end()) {
+            return false; // Already closed by CloseAll()
+        }
+        handles.erase(it);
+        return true;
+    }
+
+    void CloseAll() noexcept {
+        std::vector<HINTERNET> toClose;
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            cancel.store(true, std::memory_order_release);
+            toClose.swap(handles);
+        }
+        // Close in LIFO order (hRequest before hConnect) to wake blocked WinHTTP calls immediately.
+        for (auto it = toClose.rbegin(); it != toClose.rend(); ++it) {
+            if (*it) {
+                ::WinHttpCloseHandle(*it);
+            }
+        }
+    }
+};
+
+class RegisteredWinHttp {
+public:
+    RegisteredWinHttp(HINTERNET h, ActiveHandleRegistry* reg) noexcept
+        : h_(h), reg_(reg) {
+        if (h_ && reg_) {
+            if (!reg_->Register(h_)) {
+                ::WinHttpCloseHandle(h_);
+                h_ = nullptr;
+            }
+        }
+    }
+    ~RegisteredWinHttp() noexcept { Reset(); }
+    RegisteredWinHttp(const RegisteredWinHttp&) = delete;
+    RegisteredWinHttp& operator=(const RegisteredWinHttp&) = delete;
+
+    explicit operator bool() const noexcept { return h_ != nullptr; }
+    HINTERNET Get() const noexcept { return h_; }
+
+    void Reset() noexcept {
+        if (!h_) {
+            return;
+        }
+        HINTERNET cur = h_;
+        h_ = nullptr;
+        if (reg_) {
+            if (reg_->Unregister(cur)) {
+                ::WinHttpCloseHandle(cur);
+            }
+        } else {
+            ::WinHttpCloseHandle(cur);
+        }
+    }
+
+private:
+    HINTERNET h_ = nullptr;
+    ActiveHandleRegistry* reg_ = nullptr;
+};
+
+void InterruptibleSleepMs(int totalMs,
+                          const std::atomic<bool>& cancelFlag,
+                          const std::atomic<bool>* abortFlag = nullptr) noexcept {
+    int slept = 0;
+    while (slept < totalMs) {
+        if (cancelFlag.load(std::memory_order_acquire) ||
+            (abortFlag && abortFlag->load(std::memory_order_acquire))) {
+            return;
+        }
+        const int step = (std::min)(50, totalMs - slept);
+        ::Sleep(static_cast<DWORD>(step));
+        slept += step;
+    }
+}
+
 class RollingSpeedTracker {
 public:
     void Push(std::chrono::steady_clock::time_point now, uint64_t totalBytes) {
@@ -1535,7 +1634,8 @@ uint64_t ParseContentRangeTotal(const wchar_t* hdr) noexcept {
 
 DownloadProbeResult ProbeDownloadTarget(HINTERNET hSession,
                                         const std::string& url,
-                                        const std::atomic<bool>& cancelFlag) {
+                                        const std::atomic<bool>& cancelFlag,
+                                        ActiveHandleRegistry* reg = nullptr) {
     DownloadProbeResult out{};
     const CrackedUrl u = CrackUrlSafe(url);
     if (!u.valid) {
@@ -1545,23 +1645,24 @@ DownloadProbeResult ProbeDownloadTarget(HINTERNET hSession,
 
     auto tryMethod = [&](const wchar_t* method, const wchar_t* extraHdr, bool& outGotFinalUrl) -> bool {
         outGotFinalUrl = false;
-        if (cancelFlag.load(std::memory_order_acquire)) {
+        if (cancelFlag.load(std::memory_order_acquire) ||
+            (reg && reg->cancel.load(std::memory_order_acquire))) {
             return false;
         }
-        ScopedWinHttp hConnect(::WinHttpConnect(hSession, u.host.c_str(), u.port, 0));
+        RegisteredWinHttp hConnect(::WinHttpConnect(hSession, u.host.c_str(), u.port, 0), reg);
         if (!hConnect) {
             out.winErr = ::GetLastError();
             return false;
         }
         const DWORD reqFlags = u.isHttps ? WINHTTP_FLAG_SECURE : 0U;
-        ScopedWinHttp hRequest(::WinHttpOpenRequest(
+        RegisteredWinHttp hRequest(::WinHttpOpenRequest(
             hConnect.Get(),
             method,
             u.pathAndQuery.c_str(),
             nullptr,
             WINHTTP_NO_REFERER,
             WINHTTP_DEFAULT_ACCEPT_TYPES,
-            reqFlags));
+            reqFlags), reg);
         if (!hRequest) {
             out.winErr = ::GetLastError();
             return false;
@@ -1726,6 +1827,7 @@ bool DownloadSegmentRange(HINTERNET hSession,
                           std::atomic<uint64_t>& totalDownloaded,
                           const std::atomic<bool>& cancelFlag,
                           const std::atomic<bool>& abortFlag,
+                          ActiveHandleRegistry* reg,
                           DWORD& outLastErr) {
     outLastErr = ERROR_SUCCESS;
     const uint64_t segTotal = segEnd - segStart + 1ULL;
@@ -1734,7 +1836,7 @@ bool DownloadSegmentRange(HINTERNET hSession,
     ScopedHandle hOut(::CreateFileW(
         partPath.c_str(),
         GENERIC_WRITE,
-        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         nullptr,
         OPEN_EXISTING,
         FILE_ATTRIBUTE_NORMAL,
@@ -1747,11 +1849,18 @@ bool DownloadSegmentRange(HINTERNET hSession,
     std::vector<BYTE> chunk(kDownloadBufferBytes, 0);
 
     for (int attempt = 0; attempt <= kMaxDownloadRetries; ++attempt) {
-        if (cancelFlag.load(std::memory_order_acquire) || abortFlag.load(std::memory_order_acquire)) {
+        if (cancelFlag.load(std::memory_order_acquire) ||
+            abortFlag.load(std::memory_order_acquire) ||
+            (reg && reg->cancel.load(std::memory_order_acquire))) {
             return false;
         }
         if (attempt > 0) {
-            ::Sleep(static_cast<DWORD>(350 * attempt));
+            InterruptibleSleepMs(350 * attempt, cancelFlag, &abortFlag);
+            if (cancelFlag.load(std::memory_order_acquire) ||
+                abortFlag.load(std::memory_order_acquire) ||
+                (reg && reg->cancel.load(std::memory_order_acquire))) {
+                return false;
+            }
         }
 
         const uint64_t reqStart = segStart + segDone;
@@ -1759,21 +1868,21 @@ bool DownloadSegmentRange(HINTERNET hSession,
             return true;
         }
 
-        ScopedWinHttp hConnect(::WinHttpConnect(hSession, u.host.c_str(), u.port, 0));
+        RegisteredWinHttp hConnect(::WinHttpConnect(hSession, u.host.c_str(), u.port, 0), reg);
         if (!hConnect) {
             outLastErr = ::GetLastError();
             continue;
         }
 
         const DWORD reqFlags = u.isHttps ? WINHTTP_FLAG_SECURE : 0U;
-        ScopedWinHttp hRequest(::WinHttpOpenRequest(
+        RegisteredWinHttp hRequest(::WinHttpOpenRequest(
             hConnect.Get(),
             L"GET",
             u.pathAndQuery.c_str(),
             nullptr,
             WINHTTP_NO_REFERER,
             WINHTTP_DEFAULT_ACCEPT_TYPES,
-            reqFlags));
+            reqFlags), reg);
         if (!hRequest) {
             outLastErr = ::GetLastError();
             continue;
@@ -1878,6 +1987,7 @@ bool PerformParallelRangeDownload(HINTERNET hSession,
                                   uint64_t totalBytes,
                                   const std::wstring& partPath,
                                   const std::atomic<bool>& cancelFlag,
+                                  ActiveHandleRegistry* reg,
                                   const std::function<void(const UpdateDownloadProgress&)>& onProgress,
                                   UpdateDownloadProgress& outProg) {
     if (!AutoUpdateEngine::IsAllowedDownloadUrl(targetUrl)) {
@@ -1893,7 +2003,7 @@ bool PerformParallelRangeDownload(HINTERNET hSession,
         ScopedHandle hPre(::CreateFileW(
             partPath.c_str(),
             GENERIC_WRITE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             nullptr,
             CREATE_ALWAYS,
             FILE_ATTRIBUTE_NORMAL,
@@ -1924,10 +2034,13 @@ bool PerformParallelRangeDownload(HINTERNET hSession,
         const uint64_t e = (i + 1 == numSegs) ? (totalBytes - 1ULL) : (s + baseSize - 1ULL);
         workers.emplace_back([&, i, s, e]() {
             const bool ok = DownloadSegmentRange(
-                hSession, u, partPath, s, e, totalDownloaded, cancelFlag, abortFlag, segErr[static_cast<size_t>(i)]);
+                hSession, u, partPath, s, e, totalDownloaded, cancelFlag, abortFlag, reg, segErr[static_cast<size_t>(i)]);
             segOk[static_cast<size_t>(i)] = ok;
             if (!ok) {
                 abortFlag.store(true, std::memory_order_release);
+                if (reg) {
+                    reg->CloseAll();
+                }
             }
             finishedCount.fetch_add(1, std::memory_order_release);
         });
@@ -1945,12 +2058,20 @@ bool PerformParallelRangeDownload(HINTERNET hSession,
         onProgress(outProg);
     }
 
+    bool handlesClosedOnAbort = false;
     while (finishedCount.load(std::memory_order_acquire) < numSegs) {
+        if (!handlesClosedOnAbort &&
+            (cancelFlag.load(std::memory_order_acquire) || abortFlag.load(std::memory_order_acquire))) {
+            handlesClosedOnAbort = true;
+            if (reg) {
+                reg->CloseAll();
+            }
+        }
         ::Sleep(40);
         const auto now = std::chrono::steady_clock::now();
         const auto sinceEmitMs =
             std::chrono::duration_cast<std::chrono::milliseconds>(now - lastEmitTime).count();
-        if (sinceEmitMs >= 100) {
+        if (sinceEmitMs >= 100 && !cancelFlag.load(std::memory_order_acquire)) {
             lastEmitTime = now;
             const uint64_t dl = (std::min)(totalDownloaded.load(std::memory_order_relaxed), totalBytes);
             tracker.Push(now, dl);
@@ -1996,6 +2117,7 @@ bool PerformSingleStreamDownload(HINTERNET hSession,
                                  bool canResumeRange,
                                  const std::wstring& partPath,
                                  const std::atomic<bool>& cancelFlag,
+                                 ActiveHandleRegistry* reg,
                                  const std::function<void(const UpdateDownloadProgress&)>& onProgress,
                                  UpdateDownloadProgress& outProg,
                                  std::string& outInlineSha256) {
@@ -2017,7 +2139,7 @@ bool PerformSingleStreamDownload(HINTERNET hSession,
     ScopedHandle hOut(::CreateFileW(
         partPath.c_str(),
         GENERIC_WRITE,
-        0,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         nullptr,
         CREATE_ALWAYS,
         FILE_ATTRIBUTE_NORMAL,
@@ -2088,7 +2210,15 @@ bool PerformSingleStreamDownload(HINTERNET hSession,
             return false;
         }
         if (attempt > 0) {
-            ::Sleep(static_cast<DWORD>(400 * attempt));
+            InterruptibleSleepMs(400 * attempt, cancelFlag);
+            if (cancelFlag.load(std::memory_order_acquire) ||
+                (reg && reg->cancel.load(std::memory_order_acquire))) {
+                hOut.Reset();
+                ::DeleteFileW(partPath.c_str());
+                outProg.phase = UpdateDownloadPhase::Cancelled;
+                outProg.statusText = L"Đã hủy tải bản cập nhật.";
+                return false;
+            }
         }
 
         const bool useResume = (attempt > 0 && downloaded > 0 && canResumeRange);
@@ -2100,21 +2230,21 @@ bool PerformSingleStreamDownload(HINTERNET hSession,
             hashActive = initInlineHash();
         }
 
-        ScopedWinHttp hConnect(::WinHttpConnect(hSession, u.host.c_str(), u.port, 0));
+        RegisteredWinHttp hConnect(::WinHttpConnect(hSession, u.host.c_str(), u.port, 0), reg);
         if (!hConnect) {
             outProg.errorDetail = L"WinHttpConnect err=" + std::to_wstring(::GetLastError());
             continue;
         }
 
         const DWORD reqFlags = u.isHttps ? WINHTTP_FLAG_SECURE : 0U;
-        ScopedWinHttp hRequest(::WinHttpOpenRequest(
+        RegisteredWinHttp hRequest(::WinHttpOpenRequest(
             hConnect.Get(),
             L"GET",
             u.pathAndQuery.c_str(),
             nullptr,
             WINHTTP_NO_REFERER,
             WINHTTP_DEFAULT_ACCEPT_TYPES,
-            reqFlags));
+            reqFlags), reg);
         if (!hRequest) {
             outProg.errorDetail = L"WinHttpOpenRequest err=" + std::to_wstring(::GetLastError());
             continue;
@@ -2295,7 +2425,9 @@ bool PerformSingleStreamDownload(HINTERNET hSession,
 UpdateDownloadProgress PerformDownloadSync(
     const UpdateReleaseInfo& info,
     const std::atomic<bool>& cancelFlag,
-    const std::function<void(const UpdateDownloadProgress&)>& onProgress) {
+    const std::function<void(const UpdateDownloadProgress&)>& onProgress,
+    const std::shared_ptr<ActiveHandleRegistry>& sharedReg = nullptr,
+    uint64_t sessionGen = 0) {
     UpdateDownloadProgress prog{};
 
     if (!AutoUpdateEngine::IsAllowedDownloadUrl(info.downloadUrl)) {
@@ -2305,11 +2437,15 @@ UpdateDownloadProgress PerformDownloadSync(
         return prog;
     }
 
+    auto reg = sharedReg ? sharedReg : std::make_shared<ActiveHandleRegistry>();
+
     const std::wstring updateDir = GetTempUpdateDir();
     std::error_code ec;
     std::filesystem::create_directories(std::filesystem::path(updateDir), ec);
 
-    const std::wstring partPath = updateDir + L"\\payload.downloading";
+    const std::wstring partPath =
+        updateDir + L"\\payload_" + std::to_wstring(::GetCurrentProcessId()) +
+        L"_" + std::to_wstring(sessionGen) + L".downloading";
     ::DeleteFileW(partPath.c_str());
 
     ScopedWinHttp hSession = OpenVoltHttpSession(kHttpBinarySendTimeoutMs, kHttpBinaryRecvTimeoutMs);
@@ -2320,8 +2456,9 @@ UpdateDownloadProgress PerformDownloadSync(
         return prog;
     }
 
-    const DownloadProbeResult probe = ProbeDownloadTarget(hSession.Get(), info.downloadUrl, cancelFlag);
-    if (cancelFlag.load(std::memory_order_acquire)) {
+    const DownloadProbeResult probe = ProbeDownloadTarget(hSession.Get(), info.downloadUrl, cancelFlag, reg.get());
+    if (cancelFlag.load(std::memory_order_acquire) || reg->cancel.load(std::memory_order_acquire)) {
+        ::DeleteFileW(partPath.c_str());
         prog.phase = UpdateDownloadPhase::Cancelled;
         prog.statusText = L"Đã hủy tải bản cập nhật.";
         return prog;
@@ -2339,14 +2476,26 @@ UpdateDownloadProgress PerformDownloadSync(
 
     if (probe.acceptRanges && totalBytes >= kParallelMinBytes) {
         usedParallel = PerformParallelRangeDownload(
-            hSession.Get(), effectiveUrl, totalBytes, partPath, cancelFlag, onProgress, prog);
-        if (usedParallel && prog.phase == UpdateDownloadPhase::Cancelled) {
+            hSession.Get(), effectiveUrl, totalBytes, partPath, cancelFlag, reg.get(), onProgress, prog);
+        if (cancelFlag.load(std::memory_order_acquire) ||
+            reg->cancel.load(std::memory_order_acquire) ||
+            (usedParallel && prog.phase == UpdateDownloadPhase::Cancelled)) {
+            ::DeleteFileW(partPath.c_str());
+            prog.phase = UpdateDownloadPhase::Cancelled;
+            prog.statusText = L"Đã hủy tải bản cập nhật.";
             return prog;
         }
         downloadedOk = usedParallel;
     }
 
     if (!downloadedOk) {
+        // Reset per-session registry cancel only if caller did not cancel globally.
+        if (cancelFlag.load(std::memory_order_acquire) || reg->cancel.load(std::memory_order_acquire)) {
+            ::DeleteFileW(partPath.c_str());
+            prog.phase = UpdateDownloadPhase::Cancelled;
+            prog.statusText = L"Đã hủy tải bản cập nhật.";
+            return prog;
+        }
         downloadedOk = PerformSingleStreamDownload(
             hSession.Get(),
             effectiveUrl,
@@ -2354,6 +2503,7 @@ UpdateDownloadProgress PerformDownloadSync(
             probe.acceptRanges,
             partPath,
             cancelFlag,
+            reg.get(),
             onProgress,
             prog,
             inlineSha256);
@@ -2847,19 +2997,48 @@ void AutoUpdateEngine::DownloadUpdateAsync(
     const UpdateReleaseInfo& info,
     std::function<void(const UpdateDownloadProgress&)> onProgress,
     std::function<void(const UpdateDownloadProgress&)> onComplete) {
+    // Force-cancel any active download handles immediately without blocking the UI thread.
+    CancelActive();
+
     std::lock_guard<std::mutex> lock(threadMutex_);
     if (downloadThread_.joinable()) {
-        cancel_.store(true, std::memory_order_release);
-        downloadThread_.join();
+        // Detach so UI never blocks waiting for a cancelled WinHTTP syscall to unwind.
+        // The old thread holds its own shared_ptr<ActiveHandleRegistry> and checks its generation token.
+        downloadThread_.detach();
     }
-    cancel_.store(false, std::memory_order_release);
+
+    const uint64_t myGen = downloadGen_.fetch_add(1, std::memory_order_acq_rel) + 1ULL;
+    auto reg = std::make_shared<ActiveHandleRegistry>();
+    {
+        std::lock_guard<std::mutex> clock(ctxMutex_);
+        activeDownloadCtx_ = reg;
+    }
 
     downloadThread_ = std::thread([this,
+                                   myGen,
+                                   reg,
                                    info,
                                    onProgress = std::move(onProgress),
                                    onComplete = std::move(onComplete)]() {
-        const UpdateDownloadProgress finalProg = PerformDownloadSync(info, cancel_, onProgress);
-        if (onComplete) {
+        auto guardedProgress = [this, myGen, reg, &onProgress](const UpdateDownloadProgress& p) {
+            if (onProgress &&
+                !reg->cancel.load(std::memory_order_acquire) &&
+                downloadGen_.load(std::memory_order_acquire) == myGen) {
+                onProgress(p);
+            }
+        };
+
+        const UpdateDownloadProgress finalProg =
+            PerformDownloadSync(info, reg->cancel, guardedProgress, reg, myGen);
+
+        {
+            std::lock_guard<std::mutex> clock(ctxMutex_);
+            if (activeDownloadCtx_ == reg) {
+                activeDownloadCtx_.reset();
+            }
+        }
+
+        if (onComplete && downloadGen_.load(std::memory_order_acquire) == myGen) {
             onComplete(finalProg);
         }
     });
@@ -2867,9 +3046,21 @@ void AutoUpdateEngine::DownloadUpdateAsync(
 
 void AutoUpdateEngine::CancelActive() noexcept {
     cancel_.store(true, std::memory_order_release);
+    downloadGen_.fetch_add(1, std::memory_order_acq_rel);
+
+    std::shared_ptr<ActiveHandleRegistry> reg;
+    {
+        std::lock_guard<std::mutex> clock(ctxMutex_);
+        reg = std::static_pointer_cast<ActiveHandleRegistry>(activeDownloadCtx_);
+        activeDownloadCtx_.reset();
+    }
+    if (reg) {
+        reg->CloseAll();
+    }
 }
 
 void AutoUpdateEngine::JoinAll() noexcept {
+    CancelActive();
     std::lock_guard<std::mutex> lock(threadMutex_);
     if (checkThread_.joinable()) {
         checkThread_.join();

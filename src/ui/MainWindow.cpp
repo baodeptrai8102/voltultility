@@ -1928,6 +1928,17 @@ MainWindow::MainWindow() {
         };
         ucb.onCancelDownload = [this]() {
             autoUpdateEngine_.CancelActive();
+            UpdateDownloadProgress cancelled{};
+            cancelled.phase = UpdateDownloadPhase::Cancelled;
+            cancelled.statusText = L"Đã hủy tải bản cập nhật.";
+            updateModal_.SetProgress(cancelled);
+            ShowToast(L"Đã hủy tải bản cập nhật", ToastTone::Info);
+            if (!NeedsAnim()) {
+                StopAnimPacerIfIdle();
+            }
+            if (hwnd_) {
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+            }
         };
         ucb.onRemindLater = [this]() {
             updateModal_.Close();

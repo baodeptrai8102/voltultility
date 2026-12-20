@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -125,7 +126,10 @@ public:
 
 private:
     std::mutex threadMutex_;
+    std::mutex ctxMutex_;
     std::atomic<bool> cancel_{false};
+    std::atomic<uint64_t> downloadGen_{0};
+    std::shared_ptr<void> activeDownloadCtx_;
     std::thread checkThread_;
     std::thread downloadThread_;
 };
