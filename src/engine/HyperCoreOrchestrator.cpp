@@ -4326,6 +4326,7 @@ HyperCoreApplyResult HyperCoreOrchestrator::ApplyDraftPlanSync(
                  it.id == "hc_storage_ssd_trim" ||
                  it.id == "hc_win_ssdp_off" ||
                  it.id == "hc_win_telemetry_tasks" ||
+                 it.id == "hc_game_bg_updaters_off" ||
                  it.id == "hc_cpu_power_throttle" ||
                  it.id == "hc_cpu_win32_prio")) {
                 // TweakEngine already restores and verifies against immutable First-Touch original;

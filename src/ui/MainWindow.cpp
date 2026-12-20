@@ -630,6 +630,11 @@ MainWindow::MainWindow() {
                 homeView_->SetLiveEnabled(enabled);
             }
             UpdateHomeLiveTimerState();
+            ToastNotice(
+                enabled ? L"Đã bật đo trực tiếp" : L"Đã tạm dừng đo trực tiếp",
+                L"",
+                enabled ? ToastKind::SuccessOn : ToastKind::Info
+            );
             if (hwnd_) {
                 ::InvalidateRect(hwnd_, nullptr, FALSE);
             }
@@ -725,12 +730,75 @@ MainWindow::MainWindow() {
     turboView_->SetOnOptionsChanged([this](const TurboOptions& opts) {
         (void)BackupManager::Instance().SaveTurboPrefsAtomic(TurboPrefsFromOptions(opts));
         SyncAutoTurboWatcher(opts.autoTurboGames);
+        if (hasLastTurboOptions_) {
+            const struct {
+                bool TurboOptions::* ptr;
+                const wchar_t* label;
+            } kMods[] = {
+                {&TurboOptions::cleanStandbyRam,       L"Xả RAM đa tầng"},
+                {&TurboOptions::pauseBgServices,       L"Tạm dừng dịch vụ nền thừa"},
+                {&TurboOptions::highPerfPowerPlan,     L"Mở khóa nhân CPU & Điện năng"},
+                {&TurboOptions::timerAndQuantum,       L"Nhịp Timer 0.5ms & Quantum"},
+                {&TurboOptions::processAndIoIsolation, L"Cách ly tiến trình & I/O nền"},
+                {&TurboOptions::networkLowLatency,     L"Tối ưu độ trễ mạng"},
+                {&TurboOptions::gpuAndPopupLite,       L"Giảm tải GPU tích hợp & Popup"},
+                {&TurboOptions::cacheAndTempFlush,     L"Xả bộ đệm hệ thống & Ổ đĩa"},
+                {&TurboOptions::autoTurboGames,        L"Tự động Overdrive Game & Giả lập"},
+                {&TurboOptions::ultraLightMode,        L"Chế độ Siêu nhẹ"},
+                {&TurboOptions::deepBloatProcessCut,   L"Cắt tiến trình nền thừa"},
+                {&TurboOptions::dynamicGamePriority,   L"Ưu tiên tiến trình Game"},
+                {&TurboOptions::cpuCoreIsolation,      L"Phân vùng nhân CPU riêng"},
+                {&TurboOptions::freezeBgApps,          L"Đóng băng ứng dụng nền"},
+                {&TurboOptions::quietNotifications,    L"Tắt thông báo Windows khi chơi"},
+                {&TurboOptions::eventLowMemPurge,      L"Tự xả RAM khi thiếu bộ nhớ"},
+                {&TurboOptions::thermalGuard,          L"Giám sát & bảo vệ nhiệt độ"},
+                {&TurboOptions::gameQosDscp,           L"Ưu tiên gói tin Game QoS"},
+                {&TurboOptions::etwFpsMonitor,         L"Đo FPS & Frametime trực tiếp"},
+                {&TurboOptions::batteryUnplugGuard,    L"Tự hạ mức điện khi rút sạc"},
+            };
+            int changedCount = 0;
+            bool lastVal = false;
+            const wchar_t* lastLabel = nullptr;
+            for (const auto& m : kMods) {
+                const bool oldV = lastTurboOptions_.*(m.ptr);
+                const bool newV = opts.*(m.ptr);
+                if (oldV != newV) {
+                    ++changedCount;
+                    lastVal = newV;
+                    lastLabel = m.label;
+                }
+            }
+            if (opts.profile != lastTurboOptions_.profile) {
+                const wchar_t* pName = L"Tùy chỉnh";
+                switch (opts.profile) {
+                    case TurboProfile::Game:       pName = L"Chơi game"; break;
+                    case TurboProfile::Emulator:   pName = L"Giả lập"; break;
+                    case TurboProfile::Livestream: pName = L"Livestream"; break;
+                    case TurboProfile::WorkStudy:  pName = L"Học tập / Văn phòng"; break;
+                    case TurboProfile::Custom:
+                    default:                       pName = L"Tùy chỉnh"; break;
+                }
+                ToastNotice(std::wstring(L"Đã chọn hồ sơ Overdrive: ") + pName, L"", ToastKind::SuccessOn);
+            } else if (changedCount == 1 && lastLabel) {
+                ToastNotice(
+                    std::wstring(lastVal ? L"Đã bật mô-đun: " : L"Đã tắt mô-đun: ") + lastLabel,
+                    L"",
+                    lastVal ? ToastKind::SuccessOn : ToastKind::Info
+                );
+            } else if (changedCount > 1) {
+                ToastNotice(L"Đã cập nhật cấu hình mô-đun Overdrive", L"", ToastKind::Info);
+            }
+        }
+        lastTurboOptions_ = opts;
+        hasLastTurboOptions_ = true;
     });
     turboView_->SetOnResetDefaultOptions([this]() {
         const TurboOptions defaults = TurboOptions::Defaults();
         if (turboView_) {
             turboView_->SetOptions(defaults);
         }
+        lastTurboOptions_ = defaults;
+        hasLastTurboOptions_ = true;
         (void)BackupManager::Instance().SaveTurboPrefsAtomic(TurboPrefsFromOptions(defaults));
         SyncAutoTurboWatcher(defaults.autoTurboGames);
         ToastNotice(
@@ -748,6 +816,8 @@ MainWindow::MainWindow() {
             const TurboOptions opts = turboView_->GetOptions();
             (void)BackupManager::Instance().SaveTurboPrefsAtomic(TurboPrefsFromOptions(opts));
             SyncAutoTurboWatcher(false);
+            lastTurboOptions_ = opts;
+            hasLastTurboOptions_ = true;
         }
         ToastNotice(
             L"Đã tắt tất cả tùy chọn Overdrive",
@@ -964,6 +1034,41 @@ MainWindow::MainWindow() {
             EnqueueHyperCoreOnboardingScan(true);
         };
         hc.onDraftChanged = [this](const std::vector<HyperCorePlanItem>& draftItems) {
+            if (!lastHyperCoreDraft_.empty() && lastHyperCoreDraft_.size() == draftItems.size()) {
+                int changedCount = 0;
+                bool lastSelected = false;
+                std::wstring lastTitle;
+                for (size_t i = 0; i < draftItems.size(); ++i) {
+                    if (lastHyperCoreDraft_[i].first == draftItems[i].id &&
+                        lastHyperCoreDraft_[i].second != draftItems[i].draftSelected) {
+                        ++changedCount;
+                        lastSelected = draftItems[i].draftSelected;
+                        lastTitle = draftItems[i].viName;
+                    }
+                }
+                if (changedCount == 1 && !lastTitle.empty()) {
+                    ToastNotice(
+                        (lastSelected ? L"Đã bật: " : L"Đã tắt: ") + lastTitle,
+                        L"",
+                        lastSelected ? ToastKind::SuccessOn : ToastKind::Info
+                    );
+                } else if (changedCount > 1) {
+                    int selectedTotal = 0;
+                    for (const auto& it : draftItems) {
+                        if (it.draftSelected) ++selectedTotal;
+                    }
+                    ToastNotice(
+                        L"Đã chọn cấp HyperCore",
+                        std::to_wstring(selectedTotal) + L" mục được chọn",
+                        ToastKind::Info
+                    );
+                }
+            }
+            lastHyperCoreDraft_.clear();
+            lastHyperCoreDraft_.reserve(draftItems.size());
+            for (const auto& it : draftItems) {
+                lastHyperCoreDraft_.emplace_back(it.id, it.draftSelected);
+            }
             EnqueueHyperCoreForecastDraft(draftItems);
         };
         hc.onApplyPlan = [this](const std::vector<HyperCorePlanItem>& draftItems, bool createVss) {
@@ -1633,29 +1738,64 @@ MainWindow::MainWindow() {
 
     settingsView_ = std::make_unique<SettingsView>();
     settingsView_->SetOnSettingsChanged([this](const AppSettingsRecord& next) {
-        const bool prevStartup  = appSettings_.startWithWindows;
-        const bool prevStartMin = appSettings_.startMinimizedWithWindows;
+        const AppSettingsRecord prev = appSettings_;
         appSettings_ = next;
-        (void)BackupManager::Instance().SaveAppSettingsAtomic(appSettings_);
+        const bool savedOk = BackupManager::Instance().SaveAppSettingsAtomic(appSettings_);
         if (tweaksView_) {
             tweaksView_->SetWarnRestorePointBeforeRisky(appSettings_.warnRestorePointBeforeRisky);
         }
-        if (prevStartup != appSettings_.startWithWindows ||
-            (appSettings_.startWithWindows && prevStartMin != appSettings_.startMinimizedWithWindows)) {
+        bool startupFailed = false;
+        if (prev.startWithWindows != appSettings_.startWithWindows ||
+            (appSettings_.startWithWindows && prev.startMinimizedWithWindows != appSettings_.startMinimizedWithWindows)) {
             if (!BackupManager::Instance().ApplyStartWithWindowsRegistry(
                     appSettings_.startWithWindows,
                     appSettings_.startMinimizedWithWindows)) {
-                ShowToast(L"Không thể cập nhật khởi động cùng Windows", ToastTone::Warn);
+                startupFailed = true;
+                ShowToast(L"Không thể cập nhật khởi động cùng Windows", ToastTone::Error);
             }
         }
         if (!appSettings_.minimizeToTray && trayIconAdded_) {
             RemoveTrayIcon();
         }
-        if (!appSettings_.showToasts) {
-            toastManager_.ResetHidden();
-            SyncToastTimersAndPacer();
-            if (hwnd_) {
-                ::InvalidateRect(hwnd_, nullptr, FALSE);
+        if (!savedOk) {
+            ToastError(0, L"Lỗi lưu cài đặt", L"Không thể ghi tệp cấu hình");
+        } else if (!startupFailed) {
+            const bool toastsJustTurnedOff = (prev.showToasts && !appSettings_.showToasts);
+            const struct {
+                bool AppSettingsRecord::* ptr;
+                const wchar_t* label;
+            } kFields[] = {
+                {&AppSettingsRecord::startWithWindows,            L"Khởi động cùng Windows"},
+                {&AppSettingsRecord::startMinimizedWithWindows,   L"Mở thu gọn xuống khay khi khởi động"},
+                {&AppSettingsRecord::minimizeToTray,              L"Thu xuống khay hệ thống"},
+                {&AppSettingsRecord::showToasts,                  L"Hiển thị thông báo Toast"},
+                {&AppSettingsRecord::autoSafetyCheckOnStartup,    L"Tự kiểm tra an toàn khi mở app"},
+                {&AppSettingsRecord::autoTrimRamInBackground,     L"Tự dọn nhẹ RAM khi ẩn xuống khay"},
+                {&AppSettingsRecord::warnRestorePointBeforeRisky, L"Cảnh báo tạo điểm khôi phục"},
+            };
+            bool showed = false;
+            for (const auto& f : kFields) {
+                if (prev.*(f.ptr) != appSettings_.*(f.ptr)) {
+                    const bool on = appSettings_.*(f.ptr);
+                    const std::wstring msg = std::wstring(on ? L"Đã bật: " : L"Đã tắt: ") + f.label;
+                    if (toastsJustTurnedOff && f.ptr == &AppSettingsRecord::showToasts) {
+                        // One final confirmation toast before silencing non-critical notifications.
+                        toastManager_.ShowNotice(msg, L"", ToastKind::Info);
+                        SyncToastTimersAndPacer();
+                        if (hwnd_) ::InvalidateRect(hwnd_, nullptr, FALSE);
+                    } else {
+                        ToastNotice(msg, L"", on ? ToastKind::SuccessOn : ToastKind::Info);
+                    }
+                    showed = true;
+                    break;
+                }
+            }
+            if (!showed && !appSettings_.showToasts) {
+                toastManager_.ResetHidden();
+                SyncToastTimersAndPacer();
+                if (hwnd_) {
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                }
             }
         }
     });
@@ -1751,8 +1891,17 @@ MainWindow::MainWindow() {
     settingsView_->SetOnToggleAutoUpdate([this](bool enabled) {
         cachedUpdateConfig_ = AutoUpdateEngine::LoadConfig();
         cachedUpdateConfig_.autoCheckOnStartup = enabled;
-        (void)AutoUpdateEngine::SaveConfig(cachedUpdateConfig_);
+        const bool saved = AutoUpdateEngine::SaveConfig(cachedUpdateConfig_);
         SyncUpdateUiToSettings();
+        if (saved) {
+            ToastNotice(
+                enabled ? L"Đã bật: Tự động kiểm tra cập nhật" : L"Đã tắt: Tự động kiểm tra cập nhật",
+                L"",
+                enabled ? ToastKind::SuccessOn : ToastKind::Info
+            );
+        } else {
+            ToastError(0, L"Lỗi lưu cài đặt", L"Không thể lưu tùy chọn tự cập nhật");
+        }
         if (hwnd_) {
             ::InvalidateRect(hwnd_, nullptr, FALSE);
         }
@@ -2284,7 +2433,7 @@ int MainWindow::RunMessageLoop() {
 }
 
 void MainWindow::ShowToast(std::wstring message, ToastTone tone, std::wstring subtitle) {
-    if (!hwnd_ || message.empty() || !appSettings_.showToasts) {
+    if (!hwnd_ || message.empty() || (!appSettings_.showToasts && tone != ToastTone::Error)) {
         return;
     }
     ToastKind kind = ToastKind::Info;
@@ -2384,9 +2533,6 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                     MinimizeToTray();
                     return 0;
                 }
-                if (appSettings_.autoTrimRamInBackground) {
-                    TrimProcessMemory();
-                }
             }
             return ::DefWindowProcW(hwnd_, msg, wParam, lParam);
         }
@@ -2450,9 +2596,6 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 pressedWinBtn_    = -1;
                 closeHoverT_      = 0.0f;
                 closeHoverTarget_ = 0.0f;
-                if (appSettings_.autoTrimRamInBackground) {
-                    TrimProcessMemory();
-                }
                 return 0;
             }
             const UINT wPx = LOWORD(lParam);
@@ -2648,9 +2791,6 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             if (wParam == kMemTrimTimerId) {
                 ::KillTimer(hwnd_, kMemTrimTimerId);
-                if (appSettings_.autoTrimRamInBackground) {
-                    TrimProcessMemory();
-                }
                 return 0;
             }
             if (wParam == kHomeSampleTimerId) {
@@ -2706,7 +2846,7 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             if (wParam == kTrayRamTrimTimerId) {
                 ::KillTimer(hwnd_, kTrayRamTrimTimerId);
-                if (hwnd_ && !::IsWindowVisible(hwnd_)) {
+                if (hwnd_ && !::IsWindowVisible(hwnd_) && appSettings_.autoTrimRamInBackground) {
                     TrimProcessMemory();
                 }
                 return 0;
@@ -7045,7 +7185,6 @@ void MainWindow::OnEmuDone() {
                         std::to_wstring(ev.deepScanResult.totalApps) + L" ứng dụng • " +
                         std::to_wstring(ev.deepScanResult.totalServices) + L" dịch vụ nền";
                     toastManager_.FinishSuccess(ev.requestId, true, title, sub);
-                    TrimProcessMemory();
                 } else {
                     lastEmuConnected_     = false;
                     lastEmuDeviceProfile_ = EmulatorDeviceProfile{};
@@ -7141,9 +7280,6 @@ void MainWindow::OnEmuDone() {
                         toastManager_.ShowNotice(title, sub, ToastKind::Warn);
                     } else {
                         toastManager_.FinishSuccess(ev.requestId, !isRestore, title, sub);
-                    }
-                    if (ev.kind == EmuRequestKind::AutoOptimize || isForceRestart) {
-                        TrimProcessMemory();
                     }
                 } else {
                     const std::wstring title = ev.opResult.title.empty()
@@ -7686,9 +7822,9 @@ void MainWindow::OnTurboDone() {
                         turboView_->SetLastRamFreedMB(ev.purgeResult.freedMB);
                     }
                     const std::wstring sub =
-                        L"Giải phóng +" + std::to_wstring(ev.purgeResult.freedMB) + L" MB RAM";
-                    toastManager_.FinishSuccess(ev.requestId, true, L"Đã dọn sạch bộ nhớ đệm", sub);
-                    TrimProcessMemory();
+                        L"Tạm xả +" + std::to_wstring(ev.purgeResult.freedMB) + L" MB đệm chờ • RAM trống: " +
+                        std::to_wstring(ev.purgeResult.availMB) + L" MB";
+                    toastManager_.FinishSuccess(ev.requestId, true, L"Đã dọn nhẹ bộ nhớ đệm", sub);
                 } else {
                     const std::wstring sub = ev.purgeResult.errorDetail.empty()
                         ? L"Không thể xả toàn bộ vùng đệm RAM • Xem nhật ký lỗi"
@@ -7718,11 +7854,14 @@ void MainWindow::OnTurboDone() {
                     const std::wstring title = (ev.isAutoTrigger && !ev.autoTriggerGame.empty())
                         ? (L"Tự động bật Overdrive cho " + ev.autoTriggerGame)
                         : L"Overdrive đang hoạt động";
+                    const double ramB = static_cast<double>(ev.turboStatus.ramAvailBeforeMB) / 1024.0;
+                    const double ramA = static_cast<double>(ev.turboStatus.ramAvailMB) / 1024.0;
+                    wchar_t rBuf[48]{};
+                    ::swprintf_s(rBuf, L"%.1f → %.1f GB", ramB, ramA);
                     const std::wstring sub =
-                        L"Giải phóng +" + std::to_wstring(ev.turboStatus.ramFreedMB) +
-                        L" MB RAM • Tạm dừng " + std::to_wstring(ev.turboStatus.servicesPaused) + L" dịch vụ";
+                        L"RAM trống: " + std::wstring(rBuf) +
+                        L" • Tạm dừng " + std::to_wstring(ev.turboStatus.servicesPaused) + L" dịch vụ";
                     toastManager_.FinishSuccess(ev.requestId, true, title, sub);
-                    TrimProcessMemory();
                 } else {
                     const std::wstring sub = ev.turboStatus.errorDetail.empty()
                         ? L"Không thể kích hoạt chế độ Overdrive • Xem nhật ký lỗi"
@@ -11346,9 +11485,6 @@ void MainWindow::OnUtilityDone() {
                         L"Đã dọn rác nhanh hoàn tất",
                         ev.quickClean.summary
                     );
-                    if (appSettings_.autoTrimRamInBackground) {
-                        TrimProcessMemory();
-                    }
                 } else {
                     ToastError(ev.requestId, L"Dọn rác nhanh chưa hoàn tất", ev.quickClean.summary);
                 }
@@ -11470,9 +11606,6 @@ void MainWindow::OnUtilityDone() {
                     const std::wstring sub =
                         L"Giải phóng +" + std::to_wstring(ev.ramPurge.freedMB) + L" MB RAM";
                     ToastSuccess(ev.requestId, true, L"Đã giải phóng bộ nhớ RAM", sub);
-                    if (appSettings_.autoTrimRamInBackground) {
-                        TrimProcessMemory();
-                    }
                 } else {
                     ToastError(ev.requestId, L"Giải phóng RAM chưa hoàn tất", ev.ramPurge.errorDetail);
                 }
@@ -11763,6 +11896,8 @@ void MainWindow::OnUtilityDone() {
                     if (turboView_) {
                         const TurboOptions opts = TurboOptionsFromPrefs(ev.importedTurboPrefs);
                         turboView_->SetOptions(opts);
+                        lastTurboOptions_ = opts;
+                        hasLastTurboOptions_ = true;
                         SyncAutoTurboWatcher(opts.autoTurboGames);
                     }
                     if (!appSettings_.minimizeToTray && trayIconAdded_) {
@@ -11885,9 +12020,6 @@ void MainWindow::OnUtilityDone() {
                         L"Dọn dẹp chuyên sâu hoàn tất",
                         ev.cleanReport.summary
                     );
-                    if (appSettings_.autoTrimRamInBackground) {
-                        TrimProcessMemory();
-                    }
                 } else {
                     ToastError(ev.requestId, L"Dọn dẹp chưa hoàn tất", ev.cleanReport.summary);
                 }
@@ -13595,6 +13727,8 @@ void MainWindow::EnsureMainAppInitialized() {
         const TurboPrefsRecord savedPrefs = BackupManager::Instance().LoadTurboPrefs();
         const TurboOptions opts = TurboOptionsFromPrefs(savedPrefs);
         turboView_->SetOptions(opts);
+        lastTurboOptions_ = opts;
+        hasLastTurboOptions_ = true;
 
         TurboLiveMetrics initMetrics{};
         const uint64_t totalMB = static_cast<uint64_t>((std::max)(0.0, fastSnap.ramTotalGB * 1024.0));
@@ -13935,9 +14069,17 @@ void MainWindow::MinimizeToTray() noexcept {
     ::ShowWindow(hwnd_, SW_HIDE);
     SyncShutdownTickTimer();
     if (tweaksView_) {
-        tweaksView_->ClearIconBitmaps();
+        MEMORYSTATUSEX ms{};
+        ms.dwLength = sizeof(ms);
+        const bool lowRam = (::GlobalMemoryStatusEx(&ms) != FALSE) &&
+                            (ms.ullAvailPhys <= 1288490188ULL); // <= 1.2 GB
+        if (lowRam) {
+            tweaksView_->ClearIconBitmaps();
+        }
     }
-    ::SetTimer(hwnd_, kTrayRamTrimTimerId, 500u, nullptr);
+    if (appSettings_.autoTrimRamInBackground) {
+        ::SetTimer(hwnd_, kTrayRamTrimTimerId, 500u, nullptr);
+    }
 }
 
 void MainWindow::RestoreFromTray() noexcept {
@@ -14111,9 +14253,7 @@ void MainWindow::ToastSuccess(uint64_t reqId, bool positiveOn, std::wstring titl
 }
 
 void MainWindow::ToastError(uint64_t reqId, std::wstring title, std::wstring subtitle) {
-    if (!appSettings_.showToasts) {
-        return;
-    }
+    // Critical errors remain visible even when non-critical Toast notifications are muted.
     toastManager_.FinishError(reqId, std::move(title), std::move(subtitle));
     SyncToastTimersAndPacer();
 }

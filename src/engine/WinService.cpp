@@ -184,6 +184,26 @@ bool QueryAuthoritativeStartType(SC_HANDLE svc,
     return false;
 }
 
+bool IsPackagedService(const std::wstring& serviceName) noexcept {
+    DWORD typeVal = 0;
+    HKEY hKey = nullptr;
+    const std::wstring subKey = L"SYSTEM\\CurrentControlSet\\Services\\" + serviceName;
+    if (::RegOpenKeyExW(HKEY_LOCAL_MACHINE, subKey.c_str(), 0, KEY_QUERY_VALUE, &hKey) != ERROR_SUCCESS) {
+        return false;
+    }
+    DWORD regType = 0;
+    DWORD bytes = sizeof(typeVal);
+    const LSTATUS st = ::RegQueryValueExW(
+        hKey,
+        L"Type",
+        nullptr,
+        &regType,
+        reinterpret_cast<LPBYTE>(&typeVal),
+        &bytes);
+    ::RegCloseKey(hKey);
+    return (st == ERROR_SUCCESS && regType == REG_DWORD && (typeVal & 0x200u) != 0u);
+}
+
 bool IsRunningState(DWORD currentState) noexcept {
     return currentState == SERVICE_RUNNING || currentState == SERVICE_START_PENDING;
 }
@@ -423,6 +443,10 @@ OpResult WinService::StopService(const std::string& actionId,
         const DWORD err = ::GetLastError();
         if (err == ERROR_SERVICE_DOES_NOT_EXIST) {
             return {true, ERROR_SERVICE_DOES_NOT_EXIST, L"Dịch vụ không tồn tại trên hệ thống (bỏ qua)"};
+        }
+        if (err == ERROR_ACCESS_DENIED && IsPackagedService(serviceName)) {
+            backup.RecordChange(actionId, "service", "SKIP_PACKAGED " + svcUtf8, true);
+            return {true, ERROR_SUCCESS, L"Dịch vụ đóng gói được Windows bảo vệ — bỏ qua an toàn: " + serviceName};
         }
         backup.LogError(actionId, "OpenServiceW", err, svcUtf8);
         backup.RecordChange(actionId, "service", "OPEN_FAIL " + svcUtf8, false);
@@ -692,13 +716,7 @@ OpResult WinService::SetAndStop(const std::string& actionId,
             }
             if (!svc) {
                 DWORD regStart = 0;
-                const bool isPackaged =
-                    (WinRegistry::ReadDword(
-                         HKEY_LOCAL_MACHINE,
-                         L"SYSTEM\\CurrentControlSet\\Services\\" + serviceName,
-                         L"Type")
-                         .value_or(0u) &
-                     0x200u) != 0u;
+                const bool isPackaged = IsPackagedService(serviceName);
                 const bool hasRegStart = ReadServiceStartFromRegistry(serviceName, regStart);
                 if (isPackaged || (hasRegStart && regStart == targetStartType)) {
                     backup.RecordChange(
@@ -791,24 +809,48 @@ OpResult WinService::SetAndStop(const std::string& actionId,
         }
     }
 
+    bool stopPendingAccepted = false;
     if (stopNow && curState != SERVICE_STOPPED) {
         SERVICE_STATUS status{};
         if (!::ControlService(svc.Get(), SERVICE_CONTROL_STOP, &status)) {
             const DWORD err = ::GetLastError();
-            if (err != ERROR_SERVICE_NOT_ACTIVE &&
-                !(err == ERROR_SERVICE_CANNOT_ACCEPT_CTRL && curState == SERVICE_STOP_PENDING)) {
+            if (err == ERROR_SERVICE_NOT_ACTIVE) {
+                curState = SERVICE_STOPPED;
+            } else if (err == ERROR_SERVICE_CANNOT_ACCEPT_CTRL) {
+                DWORD liveState = curState;
+                DWORD liveErr = ERROR_SUCCESS;
+                if (QueryServiceLiveStatus(svc.Get(), liveState, liveErr) && liveState == SERVICE_STOPPED) {
+                    curState = SERVICE_STOPPED;
+                } else if (liveState != SERVICE_STOP_PENDING) {
+                    backup.LogError(actionId, "ControlService(STOP)", err, svcUtf8);
+                    backup.RecordChange(actionId, "service", "STOP_FAIL " + svcUtf8, false);
+                    return {false, err, FormatServiceErr(L"Không thể dừng dịch vụ", serviceName, err)};
+                }
+            } else {
                 backup.LogError(actionId, "ControlService(STOP)", err, svcUtf8);
                 backup.RecordChange(actionId, "service", "STOP_FAIL " + svcUtf8, false);
                 return {false, err, FormatServiceErr(L"Không thể dừng dịch vụ", serviceName, err)};
             }
         }
 
-        DWORD finalState = 0;
-        const DWORD waitErr = WaitForState(svc.Get(), SERVICE_STOPPED, 2000, finalState);
-        if (waitErr != ERROR_SUCCESS || finalState != SERVICE_STOPPED) {
-            backup.LogError(actionId, "WaitForServiceStopped", waitErr, svcUtf8);
-            backup.RecordChange(actionId, "service", "STOP_TIMEOUT " + svcUtf8, false);
-            return {false, waitErr, FormatServiceErr(L"Dịch vụ chưa dừng trong 2000ms", serviceName, waitErr)};
+        if (curState != SERVICE_STOPPED) {
+            DWORD finalState = 0;
+            DWORD waitErr = WaitForState(svc.Get(), SERVICE_STOPPED, 2500, finalState);
+            if ((waitErr != ERROR_SUCCESS || finalState != SERVICE_STOPPED) &&
+                finalState == SERVICE_STOP_PENDING) {
+                // Slow background updaters (e.g. GoogleUpdaterInternalService*) drain asynchronously;
+                // give SCM one extra 2s window before treating STOP_PENDING on a disabled service as OK.
+                waitErr = WaitForState(svc.Get(), SERVICE_STOPPED, 2000, finalState);
+            }
+            if (waitErr != ERROR_SUCCESS || finalState != SERVICE_STOPPED) {
+                if (targetStartType == SERVICE_DISABLED && finalState == SERVICE_STOP_PENDING) {
+                    stopPendingAccepted = true;
+                } else {
+                    backup.LogError(actionId, "WaitForServiceStopped", waitErr, svcUtf8);
+                    backup.RecordChange(actionId, "service", "STOP_TIMEOUT " + svcUtf8, false);
+                    return {false, waitErr, FormatServiceErr(L"Dịch vụ chưa dừng trong 4500ms", serviceName, waitErr)};
+                }
+            }
         }
     }
 
@@ -824,9 +866,10 @@ OpResult WinService::SetAndStop(const std::string& actionId,
         return {false, err, FormatServiceErr(L"Xác minh kiểu khởi động dịch vụ thất bại", serviceName, err)};
     }
 
-    if (stopNow) {
+    if (stopNow && !stopPendingAccepted) {
         if (!QueryServiceLiveStatus(svc.Get(), verifiedState, vErr) ||
-            verifiedState != SERVICE_STOPPED) {
+            (verifiedState != SERVICE_STOPPED &&
+             !(targetStartType == SERVICE_DISABLED && verifiedState == SERVICE_STOP_PENDING))) {
             const DWORD err = (vErr != ERROR_SUCCESS) ? vErr : ERROR_SERVICE_NOT_ACTIVE;
             backup.LogError(actionId, "QueryServiceStatusEx(VerifyStop)", err, svcUtf8);
             backup.RecordChange(actionId, "service", "VERIFY_STOP_FAIL " + svcUtf8, false);
@@ -839,7 +882,7 @@ OpResult WinService::SetAndStop(const std::string& actionId,
         "service",
         svcUtf8 + " startType=" + std::to_string(targetStartType) +
             (useRegistryStartFallback ? " regFallback" : "") +
-            (stopNow ? " stopped" : ""),
+            (stopNow ? (stopPendingAccepted ? " stop_pending" : " stopped") : ""),
         true);
     return {true, ERROR_SUCCESS, L"Đã cấu hình và xác minh dịch vụ: " + serviceName};
 }
@@ -899,6 +942,10 @@ OpResult WinService::RestoreOriginal(const std::string& actionId,
             const DWORD err = ::GetLastError();
             if (err == ERROR_SERVICE_DOES_NOT_EXIST) {
                 return {true, ERROR_SERVICE_DOES_NOT_EXIST, L"Dịch vụ không tồn tại trên hệ thống (bỏ qua)"};
+            }
+            if (err == ERROR_ACCESS_DENIED && IsPackagedService(serviceName)) {
+                backup.RecordChange(actionId, "service", "SKIP_PACKAGED_RESTORE " + svcUtf8, true);
+                return {true, ERROR_SUCCESS, L"Dịch vụ đóng gói được Windows bảo vệ — bỏ qua khôi phục: " + serviceName};
             }
             backup.LogError(actionId, "OpenServiceW(RestoreStart)", err, svcUtf8);
             backup.RecordChange(actionId, "service", "RESTORE_OPEN_FAIL " + svcUtf8, false);

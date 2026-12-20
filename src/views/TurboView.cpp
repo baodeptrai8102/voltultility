@@ -128,8 +128,8 @@ constexpr std::array<ModuleMeta, 20> kModuleMeta = {{
      ModRisk::Safe},
     {"od_mod_10",
      L"Chế độ Siêu nhẹ",
-     L"Tạm ẩn màn hình nền và thanh tác vụ để tiết kiệm tối đa tài nguyên.",
-     L"Tạm ẩn giao diện màn hình nền trong lúc chơi để dành tài nguyên tối đa; nhấn Ctrl + Shift + T để hiện lại ngay.",
+     L"Tắt Explorer có thể làm nháy thanh tác vụ, mất biểu tượng khay và tăng lại tiến trình khi khôi phục.",
+     L"Tắt Explorer có thể làm nháy thanh tác vụ, mất biểu tượng khay và tăng lại tiến trình khi khôi phục. Chỉ nên bật thủ công; nhấn Ctrl + Shift + T để hiện lại ngay.",
      ModRisk::High},
     {"od_mod_11",
      L"Dọn tiến trình rác nền",
@@ -1163,9 +1163,18 @@ std::wstring TurboView::BuildModuleMetricChip(int modIdx) const {
 
     switch (modIdx) {
     case 0:
-        if (freed >= 1024u) return L"+" + FormatGbOneDecimal(freed) + L" GB";
-        if (freed > 0u) return L"+" + std::to_wstring(freed) + L" MB";
-        return status_.active ? L"Đã xả" : L"Sẵn sàng";
+        if (status_.active && metrics_.hasBaseline) {
+            const int64_t netDeltaMB = static_cast<int64_t>(metrics_.ramAvailMB) -
+                                       static_cast<int64_t>(metrics_.baselineRamAvailMB);
+            const double netGb = static_cast<double>(netDeltaMB) / 1024.0;
+            if (std::fabs(netGb) < 0.05) return L"±0.0 GB";
+            wchar_t b[24]{};
+            ::swprintf_s(b, L"%+.1f GB", netGb);
+            return b;
+        }
+        if (freed >= 1024u) return L"~" + FormatGbOneDecimal(freed) + L" GB";
+        if (freed > 0u) return L"~" + std::to_wstring(freed) + L" MB";
+        return status_.active ? L"Đã xả" : L"Nhẹ";
     case 1:
         if (status_.active) {
             const int svc = (metrics_.activeServicesPaused > 0) ? metrics_.activeServicesPaused : status_.servicesPaused;
@@ -2742,8 +2751,16 @@ void TurboView::RenderSessionReportCard(const UiResources& ui, const LayoutMetri
     const int pingA = liveMode ? metrics_.pingMs : lastSessionReport_.pingAfterMs;
 
     std::wstring line1;
+    const int64_t netRamMB = static_cast<int64_t>(ramA) - static_cast<int64_t>(ramB);
     if (ramB > 0u || ramA > 0u) {
-        line1 = L"RAM trống: " + FormatGbOneDecimal(ramB) + L" → " + FormatGbOneDecimal(ramA) + L" GB";
+        const double netGb = static_cast<double>(netRamMB) / 1024.0;
+        wchar_t deltaBuf[24]{};
+        if (std::fabs(netGb) < 0.05) {
+            ::swprintf_s(deltaBuf, L" (±0.0 GB)");
+        } else {
+            ::swprintf_s(deltaBuf, L" (%+.1f GB)", netGb);
+        }
+        line1 = L"RAM trống: " + FormatGbOneDecimal(ramB) + L" → " + FormatGbOneDecimal(ramA) + L" GB" + deltaBuf;
     }
     if (procB > 0u && procA > 0u) {
         if (!line1.empty()) line1 += L"   ·   ";
@@ -2753,9 +2770,11 @@ void TurboView::RenderSessionReportCard(const UiResources& ui, const LayoutMetri
         if (!line1.empty()) line1 += L"   ·   ";
         line1 += L"Độ trễ: " + std::to_wstring(pingB) + L" → " + std::to_wstring(pingA) + L" ms";
     }
+    const uint64_t freed = liveMode
+        ? ((metrics_.sessionRamFreedMB > 0u) ? metrics_.sessionRamFreedMB : status_.ramFreedMB)
+        : lastSessionReport_.ramFreedMB;
     if (line1.empty()) {
-        const uint64_t freed = (metrics_.sessionRamFreedMB > 0u) ? metrics_.sessionRamFreedMB : status_.ramFreedMB;
-        line1 = L"Đã giải phóng " + std::to_wstring(freed) + L" MB RAM";
+        line1 = L"Tạm xả bộ nhớ đệm: " + std::to_wstring(freed) + L" MB";
     }
     DrawTextSnapped(
         ui, line1, fontModSub115_,
@@ -2774,6 +2793,21 @@ void TurboView::RenderSessionReportCard(const UiResources& ui, const LayoutMetri
             ui, fpsLine, fontBadge105Bold_,
             D2D1::RectF(r.left + 12.0f, r.top + 52.0f, m.sessionReportSaveBtn.left - 10.0f, r.bottom - 8.0f),
             Theme::W54_DELTA_GOOD
+        );
+    } else if (freed > 0u && netRamMB <= 100) {
+        const std::wstring note = L"Tạm xả lúc bật: " + std::to_wstring(freed) +
+            L" MB · Windows đã nạp lại bộ nhớ đệm (bình thường trên máy 8 GB)";
+        DrawTextSnapped(
+            ui, note, fontBadge105Bold_,
+            D2D1::RectF(r.left + 12.0f, r.top + 52.0f, m.sessionReportSaveBtn.left - 10.0f, r.bottom - 8.0f),
+            Theme::TEXT_SECONDARY
+        );
+    } else if (freed > 0u) {
+        const std::wstring note = L"Tạm xả lúc bật: " + std::to_wstring(freed) + L" MB";
+        DrawTextSnapped(
+            ui, note, fontBadge105Bold_,
+            D2D1::RectF(r.left + 12.0f, r.top + 52.0f, m.sessionReportSaveBtn.left - 10.0f, r.bottom - 8.0f),
+            Theme::TEXT_SECONDARY
         );
     }
 
@@ -3040,12 +3074,25 @@ void TurboView::RenderSessionBar(const UiResources& ui, const LayoutMetrics& m) 
     const float cy = (r.top + r.bottom) * 0.5f;
     draw::FillCircle(ui, r.left + 14.0f, cy, 3.8f, Theme::W54_DELTA_GOOD);
 
-    const uint64_t freed = (metrics_.sessionRamFreedMB > 0u) ? metrics_.sessionRamFreedMB : status_.ramFreedMB;
     const int svcs = (metrics_.activeServicesPaused > 0) ? metrics_.activeServicesPaused : status_.servicesPaused;
 
-    std::wstring line = L"Đang chạy " + FormatElapsedHms(metrics_.activeElapsedSec) +
-                        L" · Đã giải phóng " + std::to_wstring(freed) + L" MB" +
-                        L" · " + std::to_wstring(svcs) + L" dịch vụ tạm dừng";
+    std::wstring line = L"Đang chạy " + FormatElapsedHms(metrics_.activeElapsedSec);
+    if (metrics_.hasBaseline && metrics_.baselineRamAvailMB > 0u) {
+        const int64_t netMB = static_cast<int64_t>(metrics_.ramAvailMB) -
+                              static_cast<int64_t>(metrics_.baselineRamAvailMB);
+        const double netGb = static_cast<double>(netMB) / 1024.0;
+        wchar_t dBuf[24]{};
+        if (std::fabs(netGb) < 0.05) {
+            ::swprintf_s(dBuf, L" (±0.0 GB)");
+        } else {
+            ::swprintf_s(dBuf, L" (%+.1f GB)", netGb);
+        }
+        line += L" · RAM trống " + FormatGbOneDecimal(metrics_.baselineRamAvailMB) +
+                L" → " + FormatGbOneDecimal(metrics_.ramAvailMB) + L" GB" + dBuf;
+    } else {
+        line += L" · Tạm xả " + std::to_wstring((metrics_.sessionRamFreedMB > 0u) ? metrics_.sessionRamFreedMB : status_.ramFreedMB) + L" MB";
+    }
+    line += L" · " + std::to_wstring(svcs) + L" dịch vụ tạm dừng";
     if (metrics_.hasFps && metrics_.avgFps > 0.5) {
         line += L" · " + std::to_wstring(static_cast<int>(std::lround(metrics_.avgFps))) + L" FPS";
     }

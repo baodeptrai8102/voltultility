@@ -158,7 +158,9 @@ private:
     void EnsureCachedResources(const UiResources& ui) const noexcept;
     void ReleaseCachedResources() noexcept;
     void DrawAeroCard(const UiResources& ui, const D2D1_RECT_F& rect, float radius = 14.0f) const noexcept;
+    void DrawPrimaryGradBtn(const UiResources& ui, const D2D1_RECT_F& rect, float radius, bool hover, bool pressed) const noexcept;
     void DrawSparkline(const UiResources& ui,
+                       int slot,
                        const D2D1_RECT_F& plotRect,
                        const MetricRingStats& ring,
                        float maxVal,
@@ -210,6 +212,17 @@ private:
     mutable IDWriteFactory*    cachedDw_        = nullptr;
     mutable ID2D1Factory*      cachedFactory_   = nullptr;
     mutable ID2D1StrokeStyle*  roundStroke_     = nullptr;
+    mutable ID2D1LinearGradientBrush* cardBgBrush_ = nullptr;
+    mutable std::array<ID2D1LinearGradientBrush*, 3> accentBrushes_{};
+    struct SparklineCache {
+        ID2D1PathGeometry*    fillGeo = nullptr;
+        ID2D1PathGeometry*    lineGeo = nullptr;
+        D2D1_RECT_F           rect{};
+        float                 maxVal = 0.0f;
+        int                   count  = 0;
+        std::array<float, 60> values{};
+    };
+    mutable std::array<SparklineCache, 4> sparkCaches_{};
     mutable ID2D1PathGeometry* geoFooterUpdate_ = nullptr;
     mutable ID2D1PathGeometry* geoFooterDiscord_ = nullptr;
     mutable ID2D1PathGeometry* geoFooterLegal_  = nullptr;

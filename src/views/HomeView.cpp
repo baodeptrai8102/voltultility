@@ -101,41 +101,6 @@ std::wstring FormatGhz(double ghz) {
     return buf;
 }
 
-void DrawPrimaryGradButton(const UiResources& ui,
-                           const D2D1_RECT_F& rect,
-                           float radius,
-                           bool hover,
-                           bool pressed) noexcept {
-    if (!ui.rt) return;
-    D2D1_COLOR_F c0 = kAccentBlue;
-    D2D1_COLOR_F c1 = kAccentCyan;
-    if (pressed) {
-        c0 = Theme::HexColor(0x1D4ED8);
-        c1 = Theme::HexColor(0x0891B2);
-    } else if (hover) {
-        c0 = Theme::HexColor(0x1E40AF);
-        c1 = Theme::HexColor(0x0284C7);
-    }
-    const D2D1_GRADIENT_STOP stops[2] = {
-        {0.0f, c0},
-        {1.0f, c1}
-    };
-    ID2D1GradientStopCollection* sc = nullptr;
-    if (SUCCEEDED(ui.rt->CreateGradientStopCollection(stops, 2, &sc)) && sc) {
-        ID2D1LinearGradientBrush* br = nullptr;
-        const auto props = D2D1::LinearGradientBrushProperties(
-            D2D1::Point2F(rect.left, rect.top),
-            D2D1::Point2F(rect.right, rect.bottom));
-        if (SUCCEEDED(ui.rt->CreateLinearGradientBrush(props, sc, &br)) && br) {
-            ui.rt->FillRoundedRectangle(D2D1::RoundedRect(rect, radius, radius), br);
-            br->Release();
-        }
-        sc->Release();
-    } else {
-        draw::FillRoundRect(ui, rect, radius, c0);
-    }
-}
-
 void DrawMiniVectorIcon(const UiResources& ui,
                         int kind,
                         float cx,
@@ -362,7 +327,7 @@ void HomeView::RefreshDriveRowSpaces() {
 }
 
 void HomeView::EnsureCachedResources(const UiResources& ui) const noexcept {
-    if (!ui.dw) return;
+    if (!ui.dw || !ui.rt) return;
     if (cachedDw_ != ui.dw) {
         const_cast<HomeView*>(this)->ReleaseCachedResources();
         cachedDw_      = ui.dw;
@@ -385,6 +350,28 @@ void HomeView::EnsureCachedResources(const UiResources& ui) const noexcept {
         fontBodySemi_  = makeFmt(12.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
         fontSmall_     = makeFmt(11.5f, DWRITE_FONT_WEIGHT_REGULAR);
         fontMicro_     = makeFmt(10.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    }
+    auto makeLinBrush = [&](const D2D1_COLOR_F& c0, const D2D1_COLOR_F& c1) -> ID2D1LinearGradientBrush* {
+        const D2D1_GRADIENT_STOP stops[2] = {{0.0f, c0}, {1.0f, c1}};
+        ID2D1GradientStopCollection* sc = nullptr;
+        if (FAILED(ui.rt->CreateGradientStopCollection(stops, 2, &sc)) || !sc) return nullptr;
+        ID2D1LinearGradientBrush* br = nullptr;
+        const auto props = D2D1::LinearGradientBrushProperties(D2D1::Point2F(0.0f, 0.0f), D2D1::Point2F(0.0f, 1.0f));
+        (void)ui.rt->CreateLinearGradientBrush(props, sc, &br);
+        sc->Release();
+        return br;
+    };
+    if (!cardBgBrush_) {
+        cardBgBrush_ = makeLinBrush(kCardGradTop, kCardGradBot);
+    }
+    if (!accentBrushes_[0]) {
+        accentBrushes_[0] = makeLinBrush(kAccentBlue, kAccentCyan);
+    }
+    if (!accentBrushes_[1]) {
+        accentBrushes_[1] = makeLinBrush(Theme::HexColor(0x1E40AF), Theme::HexColor(0x0284C7));
+    }
+    if (!accentBrushes_[2]) {
+        accentBrushes_[2] = makeLinBrush(Theme::HexColor(0x1D4ED8), Theme::HexColor(0x0891B2));
     }
     if (!roundStroke_ && ui.factory) {
         D2D1_STROKE_STYLE_PROPERTIES props = D2D1::StrokeStyleProperties();
@@ -444,6 +431,15 @@ void HomeView::EnsureCachedResources(const UiResources& ui) const noexcept {
 
 void HomeView::ReleaseCachedResources() noexcept {
     SafeRelease(roundStroke_);
+    SafeRelease(cardBgBrush_);
+    for (auto*& br : accentBrushes_) {
+        SafeRelease(br);
+    }
+    for (auto& sc : sparkCaches_) {
+        SafeRelease(sc.fillGeo);
+        SafeRelease(sc.lineGeo);
+        sc.count = 0;
+    }
     SafeRelease(geoFooterUpdate_);
     SafeRelease(geoFooterDiscord_);
     SafeRelease(geoFooterLegal_);
@@ -613,23 +609,28 @@ HomeView::HitResult HomeView::HitTest(float x, float y, const LayoutMetrics& m) 
     return {};
 }
 
+void HomeView::DrawPrimaryGradBtn(const UiResources& ui,
+                                  const D2D1_RECT_F& rect,
+                                  float radius,
+                                  bool hover,
+                                  bool pressed) const noexcept {
+    if (!ui.rt) return;
+    const size_t idx = pressed ? 2u : (hover ? 1u : 0u);
+    if (ID2D1LinearGradientBrush* br = accentBrushes_[idx]) {
+        br->SetStartPoint(D2D1::Point2F(rect.left, rect.top));
+        br->SetEndPoint(D2D1::Point2F(rect.right, rect.bottom));
+        ui.rt->FillRoundedRectangle(D2D1::RoundedRect(rect, radius, radius), br);
+    } else {
+        draw::FillRoundRect(ui, rect, radius, pressed ? Theme::HexColor(0x1D4ED8) : (hover ? Theme::HexColor(0x1E40AF) : kAccentBlue));
+    }
+}
+
 void HomeView::DrawAeroCard(const UiResources& ui, const D2D1_RECT_F& rect, float radius) const noexcept {
     if (!ui.rt) return;
-    const D2D1_GRADIENT_STOP stops[2] = {
-        {0.0f, kCardGradTop},
-        {1.0f, kCardGradBot}
-    };
-    ID2D1GradientStopCollection* sc = nullptr;
-    if (SUCCEEDED(ui.rt->CreateGradientStopCollection(stops, 2, &sc)) && sc) {
-        ID2D1LinearGradientBrush* br = nullptr;
-        const auto props = D2D1::LinearGradientBrushProperties(
-            D2D1::Point2F(rect.left, rect.top),
-            D2D1::Point2F(rect.left, rect.bottom));
-        if (SUCCEEDED(ui.rt->CreateLinearGradientBrush(props, sc, &br)) && br) {
-            ui.rt->FillRoundedRectangle(D2D1::RoundedRect(rect, radius, radius), br);
-            br->Release();
-        }
-        sc->Release();
+    if (cardBgBrush_) {
+        cardBgBrush_->SetStartPoint(D2D1::Point2F(rect.left, rect.top));
+        cardBgBrush_->SetEndPoint(D2D1::Point2F(rect.left, rect.bottom));
+        ui.rt->FillRoundedRectangle(D2D1::RoundedRect(rect, radius, radius), cardBgBrush_);
     } else {
         draw::FillRoundRect(ui, rect, radius, kCardGradTop);
     }
@@ -637,6 +638,7 @@ void HomeView::DrawAeroCard(const UiResources& ui, const D2D1_RECT_F& rect, floa
 }
 
 void HomeView::DrawSparkline(const UiResources& ui,
+                             int slot,
                              const D2D1_RECT_F& plotRect,
                              const MetricRingStats& ring,
                              float maxVal,
@@ -661,49 +663,66 @@ void HomeView::DrawSparkline(const UiResources& ui,
 
     const int n = (std::min)(ring.count, static_cast<int>(ring.values.size()));
     const float denom = (maxVal > 0.01f) ? maxVal : 100.0f;
-    ID2D1PathGeometry* fillGeo = nullptr;
-    ID2D1PathGeometry* lineGeo = nullptr;
-    if (FAILED(ui.factory->CreatePathGeometry(&fillGeo)) || !fillGeo) return;
-    if (FAILED(ui.factory->CreatePathGeometry(&lineGeo)) || !lineGeo) {
-        fillGeo->Release();
-        return;
-    }
-
-    ID2D1GeometrySink* fs = nullptr;
-    ID2D1GeometrySink* ls = nullptr;
-    if (SUCCEEDED(fillGeo->Open(&fs)) && SUCCEEDED(lineGeo->Open(&ls))) {
+    SparklineCache& cache = sparkCaches_[static_cast<size_t>((std::clamp)(slot, 0, 3))];
+    const bool rectMatch =
+        std::fabs(cache.rect.left - plotRect.left) < 0.25f &&
+        std::fabs(cache.rect.top - plotRect.top) < 0.25f &&
+        std::fabs(cache.rect.right - plotRect.right) < 0.25f &&
+        std::fabs(cache.rect.bottom - plotRect.bottom) < 0.25f;
+    bool dataMatch = (cache.count == n && std::fabs(cache.maxVal - denom) < 0.01f && rectMatch);
+    if (dataMatch) {
         for (int i = 0; i < n; ++i) {
-            const float val = (std::clamp)(ring.values[static_cast<size_t>(i)], 0.0f, denom);
-            const float t = static_cast<float>(i) / static_cast<float>(n - 1);
-            const float px = plotRect.left + t * w;
-            const float py = plotRect.bottom - 2.0f - (val / denom) * (h - 6.0f);
-            if (i == 0) {
-                fs->BeginFigure(D2D1::Point2F(px, plotRect.bottom - 1.0f), D2D1_FIGURE_BEGIN_FILLED);
-                fs->AddLine(D2D1::Point2F(px, py));
-                ls->BeginFigure(D2D1::Point2F(px, py), D2D1_FIGURE_BEGIN_HOLLOW);
-            } else {
-                fs->AddLine(D2D1::Point2F(px, py));
-                ls->AddLine(D2D1::Point2F(px, py));
-            }
-            if (i == n - 1) {
-                fs->AddLine(D2D1::Point2F(px, plotRect.bottom - 1.0f));
-                fs->EndFigure(D2D1_FIGURE_END_CLOSED);
-                ls->EndFigure(D2D1_FIGURE_END_OPEN);
+            if (std::fabs(cache.values[static_cast<size_t>(i)] - ring.values[static_cast<size_t>(i)]) > 0.01f) {
+                dataMatch = false;
+                break;
             }
         }
-        fs->Close();
-        ls->Close();
     }
-    SafeRelease(fs);
-    SafeRelease(ls);
+    if (!dataMatch || !cache.fillGeo || !cache.lineGeo) {
+        SafeRelease(cache.fillGeo);
+        SafeRelease(cache.lineGeo);
+        if (FAILED(ui.factory->CreatePathGeometry(&cache.fillGeo)) || !cache.fillGeo) return;
+        if (FAILED(ui.factory->CreatePathGeometry(&cache.lineGeo)) || !cache.lineGeo) {
+            SafeRelease(cache.fillGeo);
+            return;
+        }
+        ID2D1GeometrySink* fs = nullptr;
+        ID2D1GeometrySink* ls = nullptr;
+        if (SUCCEEDED(cache.fillGeo->Open(&fs)) && SUCCEEDED(cache.lineGeo->Open(&ls))) {
+            for (int i = 0; i < n; ++i) {
+                const float val = (std::clamp)(ring.values[static_cast<size_t>(i)], 0.0f, denom);
+                const float t = static_cast<float>(i) / static_cast<float>(n - 1);
+                const float px = plotRect.left + t * w;
+                const float py = plotRect.bottom - 2.0f - (val / denom) * (h - 6.0f);
+                if (i == 0) {
+                    fs->BeginFigure(D2D1::Point2F(px, plotRect.bottom - 1.0f), D2D1_FIGURE_BEGIN_FILLED);
+                    fs->AddLine(D2D1::Point2F(px, py));
+                    ls->BeginFigure(D2D1::Point2F(px, py), D2D1_FIGURE_BEGIN_HOLLOW);
+                } else {
+                    fs->AddLine(D2D1::Point2F(px, py));
+                    ls->AddLine(D2D1::Point2F(px, py));
+                }
+                if (i == n - 1) {
+                    fs->AddLine(D2D1::Point2F(px, plotRect.bottom - 1.0f));
+                    fs->EndFigure(D2D1_FIGURE_END_CLOSED);
+                    ls->EndFigure(D2D1_FIGURE_END_OPEN);
+                }
+            }
+            fs->Close();
+            ls->Close();
+        }
+        SafeRelease(fs);
+        SafeRelease(ls);
+        cache.rect   = plotRect;
+        cache.maxVal = denom;
+        cache.count  = n;
+        cache.values = ring.values;
+    }
 
     ui.brush->SetColor(fillColor);
-    ui.rt->FillGeometry(fillGeo, ui.brush);
+    ui.rt->FillGeometry(cache.fillGeo, ui.brush);
     ui.brush->SetColor(lineColor);
-    ui.rt->DrawGeometry(lineGeo, ui.brush, 2.0f, roundStroke_);
-
-    fillGeo->Release();
-    lineGeo->Release();
+    ui.rt->DrawGeometry(cache.lineGeo, ui.brush, 2.0f, roundStroke_);
 }
 
 void HomeView::Render(const UiResources& ui, const D2D1_RECT_F& bounds) {
@@ -822,7 +841,7 @@ void HomeView::RenderTier1Kpis(const UiResources& ui, const LayoutMetrics& m) co
             kTextMuted, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
 
         const D2D1_RECT_F plot = D2D1::RectF(r.left + 16.0f, r.top + 72.0f, r.right - 16.0f, r.bottom - 14.0f);
-        DrawSparkline(ui, plot, rings_[static_cast<size_t>(i)], kpis[static_cast<size_t>(i)].maxVal,
+        DrawSparkline(ui, static_cast<int>(i), plot, rings_[static_cast<size_t>(i)], kpis[static_cast<size_t>(i)].maxVal,
                       kpis[static_cast<size_t>(i)].color, Theme::WithAlpha(kpis[static_cast<size_t>(i)].color, 0.12f));
     }
 }
@@ -876,7 +895,7 @@ void HomeView::RenderTier2StatusCard(const UiResources& ui, const LayoutMetrics&
     // Primary button: Mở Tối ưu hóa
     const bool hov = (hover_.kind == HitKind::OpenTweaksBtn);
     const bool prs = (pressed_.kind == HitKind::OpenTweaksBtn);
-    DrawPrimaryGradButton(ui, m.openTweaksBtn, 10.0f, hov, prs);
+    DrawPrimaryGradBtn(ui, m.openTweaksBtn, 10.0f, hov, prs);
     draw::DrawTextEllipsis(
         ui, L"Mở Tối ưu hóa", fontBodySemi_, m.openTweaksBtn,
         Theme::HexColor(0xFFFFFF), DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);

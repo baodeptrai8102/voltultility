@@ -5960,9 +5960,9 @@ OpResult ExecuteSingleAction(const std::string& id,
 
             const std::string origKey = "power_ac_" + WideToUtf8(subCanon) + "_" + WideToUtf8(setCanon);
             DWORD curVal = 0;
-            if (!ReadAcPowerIndex(subG, setG, curVal)) {
-                backup.LogError(id, "PowerCfgAc(Probe)", ERROR_NOT_SUPPORTED,
-                                "Power GUID not supported on active scheme: " + WideToUtf8(subCanon + L"/" + setCanon));
+            GUID activeScheme{};
+            if (!ReadActivePowerSchemeGuid(activeScheme) ||
+                ::PowerReadACValueIndex(nullptr, &activeScheme, &subG, &setG, &curVal) != ERROR_SUCCESS) {
                 return {false, ERROR_NOT_SUPPORTED, L"Máy không hỗ trợ thông số ẩn này"};
             }
             backup.RecordCustomOriginalOnce(origKey, std::to_string(curVal));
@@ -5978,17 +5978,34 @@ OpResult ExecuteSingleAction(const std::string& id,
                 }
             }
 
-            const std::wstring pcfg = GetSystem32Tool(L"powercfg.exe");
-            const CommandResult r1 = RunHidden(
-                pcfg,
-                L"/setacvalueindex SCHEME_CURRENT " + subCanon + L" " + setCanon + L" " + std::to_wstring(targetVal),
-                8000);
-            const CommandResult r2 = RunHidden(pcfg, L"/setactive SCHEME_CURRENT", 8000);
-            if (!r1.launched || r1.timedOut || r1.exitCode != 0 || !r2.launched || r2.timedOut || r2.exitCode != 0) {
-                const DWORD err = r1.exitCode != 0 ? r1.exitCode : (r2.exitCode != 0 ? r2.exitCode : r1.win32Error);
-                backup.LogError(id, "powercfg(AC)", err, WideToUtf8(subCanon + L"/" + setCanon) + " " + TrimAscii(r1.stderrText + " " + r2.stderrText));
-                backup.RecordChange(id, "powercfg", "AC FAIL " + WideToUtf8(setCanon), false);
-                return {false, err, L"Không thể áp dụng thiết lập nguồn khi cắm sạc"};
+            if (curVal == targetVal) {
+                backup.RecordChange(id, "powercfg", "AC " + WideToUtf8(setCanon) + "=" + std::to_string(targetVal) + " (already)", true);
+                return {true, ERROR_SUCCESS, L"OK"};
+            }
+
+            const DWORD wrSt = ::PowerWriteACValueIndex(nullptr, &activeScheme, &subG, &setG, targetVal);
+            if (wrSt == ERROR_SUCCESS) {
+                const DWORD actSt = ::PowerSetActiveScheme(nullptr, &activeScheme);
+                if (actSt != ERROR_SUCCESS) {
+                    backup.LogError(id, "PowerSetActiveScheme(AC)", actSt, WideToUtf8(subCanon + L"/" + setCanon));
+                    backup.RecordChange(id, "powercfg", "AC FAIL " + WideToUtf8(setCanon), false);
+                    return {false, actSt, L"Không thể kích hoạt sơ đồ nguồn khi cắm sạc"};
+                }
+            } else if (wrSt == ERROR_NOT_SUPPORTED || wrSt == ERROR_FILE_NOT_FOUND || wrSt == ERROR_ACCESS_DENIED) {
+                return {false, ERROR_NOT_SUPPORTED, L"Máy không hỗ trợ thông số nguồn này"};
+            } else {
+                const std::wstring pcfg = GetSystem32Tool(L"powercfg.exe");
+                const CommandResult r1 = RunHidden(
+                    pcfg,
+                    L"/setacvalueindex SCHEME_CURRENT " + subCanon + L" " + setCanon + L" " + std::to_wstring(targetVal),
+                    8000);
+                const CommandResult r2 = RunHidden(pcfg, L"/setactive SCHEME_CURRENT", 8000);
+                if (!r1.launched || r1.timedOut || r1.exitCode != 0 || !r2.launched || r2.timedOut || r2.exitCode != 0) {
+                    const DWORD err = r1.exitCode != 0 ? r1.exitCode : (r2.exitCode != 0 ? r2.exitCode : r1.win32Error);
+                    backup.LogError(id, "powercfg(AC)", err, WideToUtf8(subCanon + L"/" + setCanon) + " " + TrimAscii(r1.stderrText + " " + r2.stderrText));
+                    backup.RecordChange(id, "powercfg", "AC FAIL " + WideToUtf8(setCanon), false);
+                    return {false, err, L"Không thể áp dụng thiết lập nguồn khi cắm sạc"};
+                }
             }
 
             DWORD verified = 0;
@@ -6021,9 +6038,9 @@ OpResult ExecuteSingleAction(const std::string& id,
 
             const std::string origKey = "power_dc_" + WideToUtf8(subCanon) + "_" + WideToUtf8(setCanon);
             DWORD curVal = 0;
-            if (!ReadDcPowerIndex(subG, setG, curVal)) {
-                backup.LogError(id, "PowerCfgDc(Probe)", ERROR_NOT_SUPPORTED,
-                                "DC Power GUID not supported on active scheme: " + WideToUtf8(subCanon + L"/" + setCanon));
+            GUID activeScheme{};
+            if (!ReadActivePowerSchemeGuid(activeScheme) ||
+                ::PowerReadDCValueIndex(nullptr, &activeScheme, &subG, &setG, &curVal) != ERROR_SUCCESS) {
                 return {false, ERROR_NOT_SUPPORTED, L"Máy không hỗ trợ thông số ẩn này"};
             }
             backup.RecordCustomOriginalOnce(origKey, std::to_string(curVal));
@@ -6039,17 +6056,34 @@ OpResult ExecuteSingleAction(const std::string& id,
                 }
             }
 
-            const std::wstring pcfg = GetSystem32Tool(L"powercfg.exe");
-            const CommandResult r1 = RunHidden(
-                pcfg,
-                L"/setdcvalueindex SCHEME_CURRENT " + subCanon + L" " + setCanon + L" " + std::to_wstring(targetVal),
-                8000);
-            const CommandResult r2 = RunHidden(pcfg, L"/setactive SCHEME_CURRENT", 8000);
-            if (!r1.launched || r1.timedOut || r1.exitCode != 0 || !r2.launched || r2.timedOut || r2.exitCode != 0) {
-                const DWORD err = r1.exitCode != 0 ? r1.exitCode : (r2.exitCode != 0 ? r2.exitCode : r1.win32Error);
-                backup.LogError(id, "powercfg(DC)", err, WideToUtf8(subCanon + L"/" + setCanon) + " " + TrimAscii(r1.stderrText + " " + r2.stderrText));
-                backup.RecordChange(id, "powercfg", "DC FAIL " + WideToUtf8(setCanon), false);
-                return {false, err, L"Không thể áp dụng thiết lập nguồn khi dùng pin"};
+            if (curVal == targetVal) {
+                backup.RecordChange(id, "powercfg", "DC " + WideToUtf8(setCanon) + "=" + std::to_string(targetVal) + " (already)", true);
+                return {true, ERROR_SUCCESS, L"OK"};
+            }
+
+            const DWORD wrSt = ::PowerWriteDCValueIndex(nullptr, &activeScheme, &subG, &setG, targetVal);
+            if (wrSt == ERROR_SUCCESS) {
+                const DWORD actSt = ::PowerSetActiveScheme(nullptr, &activeScheme);
+                if (actSt != ERROR_SUCCESS) {
+                    backup.LogError(id, "PowerSetActiveScheme(DC)", actSt, WideToUtf8(subCanon + L"/" + setCanon));
+                    backup.RecordChange(id, "powercfg", "DC FAIL " + WideToUtf8(setCanon), false);
+                    return {false, actSt, L"Không thể kích hoạt sơ đồ nguồn khi dùng pin"};
+                }
+            } else if (wrSt == ERROR_NOT_SUPPORTED || wrSt == ERROR_FILE_NOT_FOUND || wrSt == ERROR_ACCESS_DENIED) {
+                return {false, ERROR_NOT_SUPPORTED, L"Máy không hỗ trợ thông số nguồn này"};
+            } else {
+                const std::wstring pcfg = GetSystem32Tool(L"powercfg.exe");
+                const CommandResult r1 = RunHidden(
+                    pcfg,
+                    L"/setdcvalueindex SCHEME_CURRENT " + subCanon + L" " + setCanon + L" " + std::to_wstring(targetVal),
+                    8000);
+                const CommandResult r2 = RunHidden(pcfg, L"/setactive SCHEME_CURRENT", 8000);
+                if (!r1.launched || r1.timedOut || r1.exitCode != 0 || !r2.launched || r2.timedOut || r2.exitCode != 0) {
+                    const DWORD err = r1.exitCode != 0 ? r1.exitCode : (r2.exitCode != 0 ? r2.exitCode : r1.win32Error);
+                    backup.LogError(id, "powercfg(DC)", err, WideToUtf8(subCanon + L"/" + setCanon) + " " + TrimAscii(r1.stderrText + " " + r2.stderrText));
+                    backup.RecordChange(id, "powercfg", "DC FAIL " + WideToUtf8(setCanon), false);
+                    return {false, err, L"Không thể áp dụng thiết lập nguồn khi dùng pin"};
+                }
             }
 
             DWORD verified = 0;
@@ -7528,6 +7562,12 @@ OpResult ExecuteSingleAction(const std::string& id,
                         ++alreadyDisabled;
                         continue;
                     }
+                    if (!started) {
+                        // Skip virtual/ghost adapters already in non-started error state so Wi-Fi Direct
+                        // devnodes cannot emit 0xE000020B false errors.
+                        ++alreadyDisabled;
+                        continue;
+                    }
                     DWORD chErr = ERROR_SUCCESS;
                     if (!ChangeNetAdapterStateByInstId(instId, DICS_DISABLE, chErr)) {
                         // Ghost/virtual Wi-Fi Direct adapters (VWIFIMP_WFD) can return 0xE000020B
@@ -7898,6 +7938,13 @@ OpResult ExecuteSingleAction(const std::string& id,
                     }
                     const OpResult r = WinService::SetAndStop(id, svc, SERVICE_DISABLED, true, false);
                     if (!r.ok && r.errCode != ERROR_SERVICE_DOES_NOT_EXIST) {
+                        if (r.errCode == ERROR_TIMEOUT) {
+                            const ServiceState st = WinService::QueryState(svc);
+                            if (st.exists && st.startType == SERVICE_DISABLED) {
+                                ++touched;
+                                continue;
+                            }
+                        }
                         return r;
                     }
                     ++touched;

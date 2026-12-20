@@ -1630,94 +1630,76 @@ void StartServiceAsyncKickWithScm(SC_HANDLE scm, const std::wstring& serviceName
     ::StartServiceW(svc.Get(), 0, nullptr);
 }
 
-RamPurgeResult TrimWorkingSetSafeAndStandbyPurgeInternal() {
+bool IsForegroundGameOrEmulator() noexcept {
+    HWND hFg = ::GetForegroundWindow();
+    if (!hFg) {
+        return false;
+    }
+    DWORD fgPid = 0;
+    ::GetWindowThreadProcessId(hFg, &fgPid);
+    if (fgPid == 0 || fgPid == ::GetCurrentProcessId()) {
+        return false;
+    }
+    ScopedHandle hProc(::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, fgPid));
+    if (!hProc) {
+        return false;
+    }
+    wchar_t fullPath[MAX_PATH]{};
+    DWORD len = MAX_PATH;
+    if (!::QueryFullProcessImageNameW(hProc.Get(), 0, fullPath, &len) || len == 0) {
+        return false;
+    }
+    std::wstring pathStr(fullPath, len);
+    const size_t slash = pathStr.find_last_of(L"\\/");
+    const std::wstring exeName = (slash == std::wstring::npos) ? pathStr : pathStr.substr(slash + 1);
+    wchar_t titleBuf[256]{};
+    (void)::GetWindowTextW(hFg, titleBuf, 256);
+    std::wstring matched;
+    return AutoTurboWatcher::MatchTargetGame(exeName, titleBuf, matched);
+}
+
+bool ShouldRunLowMemStandbyPurge() noexcept {
+    MEMORYSTATUSEX ms0{};
+    ms0.dwLength = sizeof(ms0);
+    if (!::GlobalMemoryStatusEx(&ms0)) {
+        return false;
+    }
+    // Strict threshold: only purge when free physical RAM is actually below 1024 MB.
+    if (ms0.ullAvailPhys >= 1024ULL * kBytesPerMB) {
+        return false;
+    }
+    // Short stability sample to avoid stacking a standby purge during an active allocation spike.
+    ::Sleep(200);
+    MEMORYSTATUSEX ms1{};
+    ms1.dwLength = sizeof(ms1);
+    if (!::GlobalMemoryStatusEx(&ms1)) {
+        return false;
+    }
+    if (ms1.ullAvailPhys >= 1024ULL * kBytesPerMB) {
+        return false;
+    }
+    if (ms0.ullAvailPhys > ms1.ullAvailPhys &&
+        (ms0.ullAvailPhys - ms1.ullAvailPhys) > 64ULL * kBytesPerMB) {
+        return false;
+    }
+    return true;
+}
+
+RamPurgeResult PurgeStandbyLightInternal(bool allowRammapE0Fallback) {
     RamPurgeResult res{};
     const RamSnapshot before = ReadLiveRamSnapshot();
-    constexpr SIZE_T kMinTrimWorkingSetBytes = 64ULL * 1024ULL * 1024ULL; // 64 MB threshold
-
     EnablePrivilege(L"SeProfileSingleProcessPrivilege");
-    EnablePrivilege(L"SeIncreaseQuotaPrivilege");
-    EnablePrivilege(L"SeDebugPrivilege");
 
-    // Trim ONLY idle background processes with WorkingSet > 64 MB (NEVER touch Shell/DWM/Audio/IME/Games/Emulators/Browsers/IDEs)
-    const DWORD selfPid = ::GetCurrentProcessId();
-    DWORD fgPid = 0;
-    if (HWND hFg = ::GetForegroundWindow(); hFg != nullptr) {
-        ::GetWindowThreadProcessId(hFg, &fgPid);
-    }
-    const std::unordered_set<DWORD> minecraftPids = CollectMinecraftWindowPids();
-
-    {
-        ScopedHandle snap(::CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
-        if (snap) {
-            PROCESSENTRY32W pe{};
-            pe.dwSize = sizeof(pe);
-            if (::Process32FirstW(snap.Get(), &pe)) {
-                do {
-                    const DWORD pid = pe.th32ProcessID;
-                    if (pid == 0 || pid == 4 || pid == selfPid || (fgPid != 0 && pid == fgPid)) {
-                        continue;
-                    }
-                    const std::wstring exeName(pe.szExeFile);
-                    if (IsTurboCoreProtectedProcess(exeName) ||
-                        IsBrowserProcess(pe.szExeFile) ||
-                        IsIdeOrVoiceOrImeOrEmuApp(pe.szExeFile)) {
-                        continue;
-                    }
-
-                    std::wstring matchedGame;
-                    const std::wstring titleHint =
-                        (minecraftPids.find(pid) != minecraftPids.end()) ? L"Minecraft" : L"";
-                    if (AutoTurboWatcher::MatchTargetGame(exeName, titleHint, matchedGame)) {
-                        continue;
-                    }
-
-                    ScopedHandle hProc(::OpenProcess(
-                        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA,
-                        FALSE,
-                        pid));
-                    if (hProc) {
-                        PROCESS_MEMORY_COUNTERS pmc{};
-                        pmc.cb = sizeof(pmc);
-                        if (::K32GetProcessMemoryInfo(hProc.Get(), &pmc, sizeof(pmc)) &&
-                            pmc.WorkingSetSize > kMinTrimWorkingSetBytes) {
-                            ::K32EmptyWorkingSet(hProc.Get());
-                        }
-                    }
-                } while (::Process32NextW(snap.Get(), &pe));
-            }
-        }
-    }
-
+    // Gentle single-pass Standby List purge ONLY (ZERO K32EmptyWorkingSet storm,
+    // ZERO MemoryCombine, ZERO Modified List flush -Em, ZERO -Et, ZERO sync.exe!).
     bool nativePurgeOk = false;
     HMODULE hNtdll = ::GetModuleHandleW(L"ntdll.dll");
     auto ntSetSysInfo = hNtdll
                             ? reinterpret_cast<NtSetSystemInformationFn>(
                                   ::GetProcAddress(hNtdll, "NtSetSystemInformation"))
                             : nullptr;
-
     if (ntSetSysInfo != nullptr) {
-        // Physical Memory Combining (SystemCombinePhysicalMemoryInformation = 130)
-        VoltMemoryCombineInfoEx combineEx{};
-        combineEx.Handle = nullptr;
-        combineEx.PagesCombined = 0;
-        combineEx.Flags = 0;
-        const LONG stCombine = ntSetSysInfo(
-            kSystemCombinePhysicalMemoryInformation, &combineEx, sizeof(combineEx));
-        if (stCombine == kStatusInfoLengthMismatch) {
-            VoltMemoryCombineInfo combineBasic{};
-            combineBasic.Handle = nullptr;
-            combineBasic.PagesCombined = 0;
-            ntSetSysInfo(
-                kSystemCombinePhysicalMemoryInformation, &combineBasic, sizeof(combineBasic));
-        }
-
-        // Flush Modified List (cmd=3) & Standby List (cmd=4) smoothly via NtSetSystemInformation
-        int cmdFlushModified = 3;
-        ntSetSysInfo(kSystemMemoryListInformation, &cmdFlushModified, sizeof(cmdFlushModified));
-
-        // Single smooth Standby List purge pass
-        int cmdPurgeStandby = 4;
+        int cmdPurgeStandby = 4; // MemoryPurgeStandbyList
         const LONG stStandby = ntSetSysInfo(kSystemMemoryListInformation, &cmdPurgeStandby, sizeof(cmdPurgeStandby));
         if (stStandby >= 0) {
             nativePurgeOk = true;
@@ -1727,28 +1709,24 @@ RamPurgeResult TrimWorkingSetSafeAndStandbyPurgeInternal() {
                 "NtSetSystemInformation",
                 static_cast<DWORD>(stStandby),
                 "SystemMemoryListInformation cmd=4 failed (NTSTATUS)");
-            res.errorDetail = L"Không thể xả toàn bộ vùng đệm bộ nhớ (cần quyền Quản trị viên).";
+            res.errorDetail = L"Không thể xả vùng đệm chờ bộ nhớ (cần quyền Quản trị viên).";
         }
     } else {
-        BackupManager::Instance().LogError(
-            "BoostEngine",
-            "GetProcAddress",
-            ::GetLastError(),
-            "NtSetSystemInformation unavailable in ntdll.dll");
         res.errorDetail = L"Không thể khởi chạy chức năng dọn vùng đệm hệ thống.";
     }
 
-    // Wave 44: Silent bundled Sysinternals tools/ deep standby & disk cache flush (-Em/-E0/-Et ONLY, NEVER -Ew!)
-    if (const std::wstring rammapPath = ToolBootstrapEngine::GetToolPath("rammap"); !rammapPath.empty()) {
-        ToolRunner::RunSilent(rammapPath, L"-accepteula -Em", 12000);
-        ToolRunner::RunSilent(rammapPath, L"-accepteula -E0", 12000);
-        ToolRunner::RunSilent(rammapPath, L"-accepteula -Et", 12000);
-    }
-    if (const std::wstring syncPath = ToolBootstrapEngine::GetToolPath("sync"); !syncPath.empty()) {
-        ToolRunner::RunSilent(syncPath, L"-accepteula", 8000);
+    // Fallback to RAMMap64 -E0 ONLY when explicitly allowed (manual button or Deep + <1.5 GB free)
+    // and native purge did not succeed. Never run -Em/-Et during overdrive_activate.
+    if (!nativePurgeOk && allowRammapE0Fallback) {
+        if (const std::wstring rammapPath = ToolBootstrapEngine::GetToolPath("rammap"); !rammapPath.empty()) {
+            if (ToolRunner::RunSilent(rammapPath, L"-accepteula -E0", 12000)) {
+                nativePurgeOk = true;
+                res.errorDetail.clear();
+            }
+        }
     }
 
-    ::Sleep(60);
+    ::Sleep(40);
 
     const RamSnapshot after = ReadLiveRamSnapshot();
     res.totalMB = after.totalMB;
@@ -1758,7 +1736,6 @@ RamPurgeResult TrimWorkingSetSafeAndStandbyPurgeInternal() {
                       ? ((after.availBytes - before.availBytes) / kBytesPerMB)
                       : 0ULL;
     res.success = nativePurgeOk;
-
     return res;
 }
 
@@ -2105,8 +2082,10 @@ void BoostEngine::StartLowMemGuard() {
         for (;;) {
             const DWORD waitRes = ::WaitForMultipleObjects(2, waitHandles, FALSE, INFINITE);
             if (waitRes == WAIT_OBJECT_0 + 1) {
-                PurgeStandbyListOnceQuiet();
-                const DWORD coolRes = ::WaitForSingleObject(rawStopEvt, 60000);
+                if (ShouldRunLowMemStandbyPurge()) {
+                    PurgeStandbyListOnceQuiet();
+                }
+                const DWORD coolRes = ::WaitForSingleObject(rawStopEvt, 90000);
                 if (coolRes == WAIT_OBJECT_0) {
                     break;
                 }
@@ -2521,7 +2500,7 @@ int BoostEngine::MeasureNetworkPingMs() noexcept {
 }
 
 RamPurgeResult BoostEngine::PurgeRamNowSync() {
-    const RamPurgeResult res = TrimWorkingSetSafeAndStandbyPurgeInternal();
+    const RamPurgeResult res = PurgeStandbyLightInternal(true);
 
     BackupManager::Instance().RecordChange(
         "turbo_ram_purge",
@@ -2721,7 +2700,12 @@ TurboStatus BoostEngine::ActivateTurboSync(const TurboOptions& opts,
                     wroteAnyPowerIndex = true;
                 }
 
-                // PROCTHROTTLEMIN: Desktop AC=100 / DC=5; Laptop AC=80 / DC=5
+                // PROCTHROTTLEMIN: safe Laptop AC 20/35/50% (DC=5%) to avoid idle 4.03 GHz heat/throttle;
+                // Desktop AC 50/80/100% (DC=5%) depending on selected intensity.
+                const int pwrInt = static_cast<int>(effectiveOpts.intensities[2]);
+                const DWORD targetThrottleMinAc = isDesktop
+                    ? ((pwrInt >= 2) ? 100u : ((pwrInt == 1) ? 80u : 50u))
+                    : ((pwrInt >= 2) ? 50u : ((pwrInt == 1) ? 35u : 20u));
                 if (!hasOrigThrottleMin_) {
                     DWORD acVal = 5;
                     DWORD dcVal = 5;
@@ -2739,7 +2723,7 @@ TurboStatus BoostEngine::ActivateTurboSync(const TurboOptions& opts,
                                 modifiedPowerScheme_,
                                 kGuidSubgroupProcessor,
                                 kGuidProcThrottleMin,
-                                isDesktop ? 100u : 5u,
+                                targetThrottleMinAc,
                                 5u,
                                 "overdrive_proc_throttle_min")) {
                             wroteAnyPowerIndex = true;
@@ -2799,7 +2783,14 @@ TurboStatus BoostEngine::ActivateTurboSync(const TurboOptions& opts,
                     }
                 }
 
-                // PERFEPP: Desktop AC=0 & DC=0; Laptop AC=0 & DC=30
+                // PERFEPP: Laptop AC=25/20/15 & DC=35 (smooth ramp, zero idle 4GHz lock/throttle);
+                // Desktop AC=15/5/0 & DC=20.
+                const int eppInt = static_cast<int>(effectiveOpts.intensities[2]);
+                const DWORD targetEppAc = isDesktop
+                    ? ((eppInt >= 2) ? 0u : ((eppInt == 1) ? 5u : 15u))
+                    : ((eppInt >= 2) ? 15u : ((eppInt == 1) ? 20u : 25u));
+                const DWORD targetEppDc = isDesktop ? 20u : 35u;
+                savedOverdriveEppAc_ = targetEppAc;
                 if (!hasOrigPerfEpp_) {
                     DWORD acVal = 50;
                     DWORD dcVal = 50;
@@ -2817,8 +2808,8 @@ TurboStatus BoostEngine::ActivateTurboSync(const TurboOptions& opts,
                                 modifiedPowerScheme_,
                                 kGuidSubgroupProcessor,
                                 kGuidPerfEpp,
-                                0u,
-                                isDesktop ? 0u : 30u,
+                                targetEppAc,
+                                targetEppDc,
                                 "overdrive_perf_epp")) {
                             wroteAnyPowerIndex = true;
                         }
@@ -3051,9 +3042,9 @@ TurboStatus BoostEngine::ActivateTurboSync(const TurboOptions& opts,
         }
 
         // -------------------------------------------------------------------
-        // Mod 08: System File Cache & Fast %TEMP% Sweep (Mechanism #16b)
+        // Mod 08: System File Cache & %TEMP% Sweep (deferred: Deep intensity ONLY!)
         // -------------------------------------------------------------------
-        if (effectiveOpts.cacheAndTempFlush) {
+        if (effectiveOpts.cacheAndTempFlush && effectiveOpts.intensities[7] == TurboIntensity::Deep) {
             ++activeMech;
             FlushSystemFileCacheAndSweepTemp(status.tempCleanedMB, status.tempFilesDeleted);
         }
@@ -3212,18 +3203,20 @@ TurboStatus BoostEngine::ActivateTurboSync(const TurboOptions& opts,
         }
 
         // -------------------------------------------------------------------
-        // Mod 01: Zero-Stutter Smart RAM Purge (>64MB threshold + Modified/Standby + RAMMap -Em/-E0/-Et)
+        // Mod 01: Gentle Standby List Purge (NO blanket WorkingSet trim, NO RAMMap -Em/-Et!)
         // -------------------------------------------------------------------
         uint64_t purgeFreedMB = 0;
         if (effectiveOpts.cleanStandbyRam) {
-            activeMech += 3;
-            const RamPurgeResult purgeRes = TrimWorkingSetSafeAndStandbyPurgeInternal();
+            ++activeMech;
+            const bool allowE0Fallback =
+                (effectiveOpts.intensities[0] == TurboIntensity::Deep) && (ramBefore.availMB < 1536ULL);
+            const RamPurgeResult purgeRes = PurgeStandbyLightInternal(allowE0Fallback);
             purgeFreedMB = purgeRes.freedMB;
             if (!purgeRes.success && !purgeRes.errorDetail.empty()) {
                 errors.push_back(purgeRes.errorDetail);
             }
         } else {
-            ::Sleep(60);
+            ::Sleep(30);
         }
 
         // Allow terminated bloat processes & stopped services to fully exit before measuring final delta
@@ -3236,9 +3229,6 @@ TurboStatus BoostEngine::ActivateTurboSync(const TurboOptions& opts,
         BackupManager::Instance().SaveTurboSessionAtomic(finalSession);
 
         const RamSnapshot ramAfter = ReadLiveRamSnapshot();
-        const uint64_t overallFreedMB = (ramAfter.availBytes > ramBefore.availBytes)
-                                            ? ((ramAfter.availBytes - ramBefore.availBytes) / kBytesPerMB)
-                                            : 0ULL;
         const uint32_t processCountAfter = CountLiveProcessesPerfInfo();
         const int processesReduced =
             (processCountBefore > processCountAfter)
@@ -3247,7 +3237,8 @@ TurboStatus BoostEngine::ActivateTurboSync(const TurboOptions& opts,
 
         status.active = true;
         status.ultraLightActive = ultraLightActive_.load(std::memory_order_acquire);
-        status.ramFreedMB = std::max(overallFreedMB, purgeFreedMB);
+        status.ramFreedMB = purgeFreedMB;
+        status.ramAvailBeforeMB = ramBefore.availMB;
         status.ramTotalMB = ramAfter.totalMB;
         status.ramAvailMB = ramAfter.availMB;
         status.ramUsedMB = ramAfter.usedMB;
@@ -3274,13 +3265,14 @@ TurboStatus BoostEngine::ActivateTurboSync(const TurboOptions& opts,
             status.errorDetail = std::move(joined);
         }
 
-        const double ramFreedGB = static_cast<double>(status.ramFreedMB) / 1024.0;
-        wchar_t ramBuf[32]{};
-        ::swprintf_s(ramBuf, (ramFreedGB >= 10.0) ? L"%.1f" : L"%.2f", ramFreedGB);
-        status.summary = L"Đã xả +" + std::wstring(ramBuf) +
-                         L" GB RAM • Tạm ngưng " + std::to_wstring(status.servicesPaused) +
-                         L" dịch vụ • Giảm " + std::to_wstring(status.processesReduced) +
-                         L" tiến trình • Ctrl+Shift+T";
+        const double ramBeforeGB = static_cast<double>(ramBefore.availMB) / 1024.0;
+        const double ramAfterGB = static_cast<double>(ramAfter.availMB) / 1024.0;
+        wchar_t ramBuf[64]{};
+        ::swprintf_s(ramBuf, L"%.1f → %.1f GB", ramBeforeGB, ramAfterGB);
+        status.summary = L"RAM trống: " + std::wstring(ramBuf) +
+                         L" • Tạm ngưng " + std::to_wstring(status.servicesPaused) +
+                         L" dịch vụ • Tiến trình: " + std::to_wstring(status.processCountBefore) +
+                         L" → " + std::to_wstring(status.processCount);
 
         BackupManager::Instance().RecordChange(
             isAutoTrigger ? "overdrive_auto_activate" : "overdrive_activate",
@@ -3310,7 +3302,7 @@ TurboStatus BoostEngine::ActivateTurboSync(const TurboOptions& opts,
             OnThermalGuardStepChange(stepDown);
         });
     }
-    if (wantEtwFps) {
+    if (wantEtwFps && IsForegroundGameOrEmulator()) {
         (void)etwFpsMonitor_.Start();
     }
 

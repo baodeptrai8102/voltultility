@@ -36,34 +36,34 @@ enum class TurboIntensity : int {
 };
 
 struct TurboOptions {
-    bool cleanStandbyRam       = true;  // 01: Xả RAM đa tầng (2 lượt)
-    bool pauseBgServices       = true;  // 02: Tạm dừng dịch vụ nền thừa
-    bool highPerfPowerPlan     = true;  // 03: Mở khóa nhân CPU & Điện năng
-    bool timerAndQuantum       = true;  // 04: Nhịp Timer 0.5ms & Quantum 0x26
+    bool cleanStandbyRam       = true;  // 01: Xả RAM nhẹ (chỉ Standby List mặc định)
+    bool pauseBgServices       = false; // 02: Tạm dừng dịch vụ nền thừa (opt-in)
+    bool highPerfPowerPlan     = true;  // 03: Tối ưu điện năng CPU an toàn theo máy
+    bool timerAndQuantum       = false; // 04: Nhịp Timer 0.5ms & Quantum 0x26
     bool processAndIoIsolation = true;  // 05: Cách ly tiến trình & I/O nền
     bool networkLowLatency     = true;  // 06: Tối ưu độ trễ mạng tức thì
-    bool gpuAndPopupLite       = true;  // 07: Giảm tải GPU tích hợp & Chặn Popup
-    bool cacheAndTempFlush     = true;  // 08: Xả bộ đệm hệ thống & Ổ đĩa
+    bool gpuAndPopupLite       = false; // 07: Giảm tải GPU tích hợp & Chặn Popup
+    bool cacheAndTempFlush     = false; // 08: Dọn tệp tạm (chỉ chạy ở mức Sâu / opt-in)
     bool autoTurboGames        = true;  // 09: Tự động Overdrive Game & Giả lập
-    bool ultraLightMode        = false; // 10: Chế độ Siêu nhẹ (Ctrl + Shift + T)
-    bool deepBloatProcessCut   = true;  // 11: Cắt tiến trình nền thừa & dịch vụ người dùng
+    bool ultraLightMode        = false; // 10: Chế độ Siêu nhẹ (ALWAYS opt-in, Ctrl+Shift+T)
+    bool deepBloatProcessCut   = false; // 11: Dọn tiến trình rác nền (opt-in)
     bool dynamicGamePriority   = true;  // 12: Ưu tiên tiến trình Game & Khung hình động
     bool cpuCoreIsolation      = false; // 13: Phân vùng nhân CPU riêng cho Game (>= 6 luồng)
-    bool freezeBgApps          = false; // 14: Đóng băng ứng dụng nền (tự chọn, luôn mặc định TẮT)
+    bool freezeBgApps          = false; // 14: Đóng băng ứng dụng nền (ALWAYS opt-in)
     bool quietNotifications    = true;  // 15: Tắt thông báo Windows khi bật Overdrive
-    bool eventLowMemPurge      = true;  // 16: Tự xả RAM theo sự kiện thiếu bộ nhớ (0% CPU)
+    bool eventLowMemPurge      = true;  // 16: Tự xả RAM theo sự kiện thiếu bộ nhớ (cooldown 90s)
     bool thermalGuard          = true;  // 17: Giám sát & bảo vệ nhiệt độ chủ động
     bool gameQosDscp           = true;  // 18: Ưu tiên gói tin Game QoS DSCP 46
-    bool etwFpsMonitor         = true;  // 19: Đo FPS & Frametime ETW trực tiếp
+    bool etwFpsMonitor         = false; // 19: Đo FPS & Frametime ETW (chỉ chạy khi game foreground)
     bool batteryUnplugGuard    = true;  // 20: Tự hạ mức điện năng khi rút sạc laptop
 
-    TurboProfile profile = TurboProfile::Game;
+    TurboProfile profile = TurboProfile::WorkStudy;
     std::array<TurboIntensity, 20> intensities = {
-        TurboIntensity::Medium, TurboIntensity::Medium, TurboIntensity::Medium, TurboIntensity::Medium,
-        TurboIntensity::Medium, TurboIntensity::Medium, TurboIntensity::Medium, TurboIntensity::Medium,
-        TurboIntensity::Medium, TurboIntensity::Medium, TurboIntensity::Medium, TurboIntensity::Medium,
-        TurboIntensity::Medium, TurboIntensity::Medium, TurboIntensity::Medium, TurboIntensity::Medium,
-        TurboIntensity::Medium, TurboIntensity::Medium, TurboIntensity::Medium, TurboIntensity::Medium,
+        TurboIntensity::Light, TurboIntensity::Light, TurboIntensity::Light, TurboIntensity::Light,
+        TurboIntensity::Light, TurboIntensity::Light, TurboIntensity::Light, TurboIntensity::Light,
+        TurboIntensity::Light, TurboIntensity::Light, TurboIntensity::Light, TurboIntensity::Light,
+        TurboIntensity::Light, TurboIntensity::Light, TurboIntensity::Light, TurboIntensity::Light,
+        TurboIntensity::Light, TurboIntensity::Light, TurboIntensity::Light, TurboIntensity::Light,
     };
     std::vector<std::wstring> freezeTargetExes;
 
@@ -72,37 +72,56 @@ struct TurboOptions {
     static TurboOptions PresetFor(TurboProfile targetProfile, bool cpuIsolationSupported) {
         TurboOptions o{};
         o.profile = targetProfile;
-        o.freezeBgApps = false; // ALWAYS opt-in, default OFF across every preset!
-        o.ultraLightMode = false;
+        o.freezeBgApps = false;      // ALWAYS opt-in across every preset!
+        o.ultraLightMode = false;    // ALWAYS opt-in across every preset!
+        o.cacheAndTempFlush = false; // Never sweep %TEMP% synchronously on preset activate!
+        o.etwFpsMonitor = false;     // Opt-in; only starts when game/emu is foreground!
+        o.intensities.fill(TurboIntensity::Light);
 
         if (targetProfile == TurboProfile::Game) {
-            o.cpuCoreIsolation = cpuIsolationSupported;
-            o.intensities.fill(TurboIntensity::Medium);
-            o.intensities[0] = TurboIntensity::Deep;
-            o.intensities[2] = TurboIntensity::Deep;
-            o.intensities[3] = TurboIntensity::Deep;
-            o.intensities[11] = TurboIntensity::Deep;
-        } else if (targetProfile == TurboProfile::Emulator) {
-            o.cpuCoreIsolation = cpuIsolationSupported;
-            o.intensities.fill(TurboIntensity::Medium);
-            o.intensities[0] = TurboIntensity::Deep;
-            o.intensities[2] = TurboIntensity::Deep;
-            o.intensities[12] = TurboIntensity::Deep;
-        } else if (targetProfile == TurboProfile::Livestream) {
-            // Preserve streaming/capture smoothness: no core isolation starvation & no aggressive bloat kill
-            o.cpuCoreIsolation = false;
-            o.deepBloatProcessCut = false;
-            o.gpuAndPopupLite = false;
+            o.cleanStandbyRam = true;
+            o.pauseBgServices = false;
+            o.highPerfPowerPlan = true;
+            o.timerAndQuantum = true;
             o.processAndIoIsolation = true;
             o.networkLowLatency = true;
-            o.gameQosDscp = true;
+            o.gpuAndPopupLite = false;
+            o.deepBloatProcessCut = false;
+            o.dynamicGamePriority = true;
+            o.cpuCoreIsolation = false;
             o.quietNotifications = true;
-            o.thermalGuard = true;
-            o.etwFpsMonitor = true;
             o.eventLowMemPurge = true;
+            o.thermalGuard = true;
+            o.gameQosDscp = true;
             o.batteryUnplugGuard = true;
-            o.intensities.fill(TurboIntensity::Medium);
+            o.intensities[0] = TurboIntensity::Light; // Never aggressive RAM dump by default
+            o.intensities[2] = TurboIntensity::Medium;
+            o.intensities[3] = TurboIntensity::Medium;
+            o.intensities[11] = TurboIntensity::Medium;
+        } else if (targetProfile == TurboProfile::Emulator) {
+            o = PresetFor(TurboProfile::Game, cpuIsolationSupported);
+            o.profile = TurboProfile::Emulator;
+            o.cpuCoreIsolation = cpuIsolationSupported;
+            o.intensities[12] = TurboIntensity::Medium;
+        } else if (targetProfile == TurboProfile::Livestream) {
+            // Preserve streaming/capture smoothness: light, zero explorer kill, zero bloat kill
+            o.cleanStandbyRam = false;
+            o.pauseBgServices = false;
+            o.highPerfPowerPlan = false;
+            o.timerAndQuantum = false;
+            o.processAndIoIsolation = true;
+            o.networkLowLatency = true;
+            o.gpuAndPopupLite = false;
+            o.deepBloatProcessCut = false;
+            o.dynamicGamePriority = false;
+            o.cpuCoreIsolation = false;
+            o.quietNotifications = true;
+            o.eventLowMemPurge = true;
+            o.thermalGuard = true;
+            o.gameQosDscp = true;
+            o.batteryUnplugGuard = true;
         } else if (targetProfile == TurboProfile::WorkStudy) {
+            // Ultra-safe default for thin laptops & 8 GB RAM
             o.cleanStandbyRam = true;
             o.pauseBgServices = false;
             o.highPerfPowerPlan = false;
@@ -110,20 +129,15 @@ struct TurboOptions {
             o.processAndIoIsolation = false;
             o.networkLowLatency = false;
             o.gpuAndPopupLite = false;
-            o.cacheAndTempFlush = true;
             o.autoTurboGames = false;
-            o.ultraLightMode = false;
             o.deepBloatProcessCut = false;
             o.dynamicGamePriority = false;
             o.cpuCoreIsolation = false;
-            o.freezeBgApps = false;
             o.quietNotifications = true;
             o.eventLowMemPurge = true;
             o.thermalGuard = true;
             o.gameQosDscp = false;
-            o.etwFpsMonitor = false;
             o.batteryUnplugGuard = true;
-            o.intensities.fill(TurboIntensity::Light);
         } else {
             o.profile = TurboProfile::Custom;
         }
@@ -205,6 +219,7 @@ struct TurboStatus {
     bool ultraLightActive = false;
     bool powerPlanChanged = false;
     uint64_t ramFreedMB = 0;
+    uint64_t ramAvailBeforeMB = 0;
     uint64_t ramUsedMB = 0;
     uint64_t ramTotalMB = 0;
     uint64_t ramAvailMB = 0;

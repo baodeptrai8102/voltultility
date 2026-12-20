@@ -1195,8 +1195,11 @@ private:
     std::unique_ptr<SettingsView>  settingsView_;
 
     // App settings & System Tray
-    AppSettingsRecord             appSettings_{};
-    bool                          trayIconAdded_  = false;
+    AppSettingsRecord                          appSettings_{};
+    TurboOptions                               lastTurboOptions_{};
+    bool                                       hasLastTurboOptions_ = false;
+    std::vector<std::pair<std::string, bool>>  lastHyperCoreDraft_;
+    bool                                       trayIconAdded_       = false;
     bool                          forceExit_      = false;
     ScopedIcon                    appBigIcon_;
     ScopedIcon                    appSmallIcon_;
