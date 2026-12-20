@@ -1,17 +1,16 @@
 {
-  "version": "3.3.0",
+  "version": "3.3.1",
   "releaseDate": "2026-12-20",
-  "downloadUrl": "https://github.com/baodeptrai8102/voltultility/releases/download/v3.3.0/SoraUtility_Setup.exe",
-  "sha256": "9901a21df121605285401294009ec7b70ca34fce9396041497818e2c29a2e7be",
+  "downloadUrl": "https://github.com/baodeptrai8102/voltultility/releases/download/v3.3.1/SoraUtility_Setup.exe",
+  "sha256": "f307b3565b4fffb9f17522ae6ad7b0fa386418980ce2feb5362f0cbc45188339",
   "assetName": "SoraUtility_Setup.exe",
-  "sizeBytes": 8814592,
+  "sizeBytes": 8843776,
   "mandatory": false,
   "isSetupPackage": true,
   "changelog": [
-    "Chính thức đổi tên toàn bộ ứng dụng sang Sora Utility (logo linh vật rồng trời mới); khi nâng cấp tự động đổi tệp thực thi sang SoraUtility.exe và chuyển thư mục cài đặt sang Sora Utility.",
-    "Thêm tính năng Hẹn giờ tắt máy an toàn (Tắt máy, Khởi động lại, Ngủ, Ngủ đông, Đăng xuất, Khóa máy) với chế độ Đếm ngược, Giờ cố định, Khi đóng game và Khi máy rảnh.",
-    "Đại tu giao diện Overdrive gọn gàng, sắc nét hơn và bổ sung công cụ chẩn đoán nhanh nguyên nhân lag/chậm ngay trên Trang chủ.",
-    "Tối ưu cuộn mượt bám pixel thiết bị trên toàn bộ các trang ở mức 100%, 125% và 150% DPI, giữ CPU Idle 0.0% khi nghỉ hoặc thu nhỏ xuống khay hệ thống.",
-    "Cải thiện hộp thoại cập nhật tự động (lọc sạch định dạng changelog, luôn thông báo khi có bản mới và hỗ trợ nâng cấp im lặng an toàn)."
+    "Mục Roblox trong Tối ưu theo Game hỗ trợ đầy đủ Fishstrap, Bloxstrap, Voidstrap, Froststrap và Roblox gốc, hiển thị đúng tên launcher đang cài và đường dẫn cấu hình gọn gàng.",
+    "Cập nhật ClientAppSettings.json theo cơ chế merge JSON an toàn, giữ nguyên 100% FastFlags tùy chỉnh của người dùng và tự động chặn ghi nếu tệp JSON lỗi cú pháp hoặc Roblox đang chạy.",
+    "Tách khóa sao lưu First-Touch Backup riêng cho từng launcher (Modifications, Versions và GlobalBasicSettings_13.xml) giúp khôi phục gốc chính xác tuyệt đối.",
+    "Giữ nguyên toàn bộ tính năng và bản sửa lỗi Sora Utility v3.3.0 (Hẹn giờ tắt máy, Overdrive, Trang chủ, Màn hình, Nguồn điện và tự động cập nhật)."
   ]
 }

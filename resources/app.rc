@@ -8,8 +8,8 @@
 IDI_VOLT_ICON ICON "../assets/volt.ico"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 3,3,0,0
- PRODUCTVERSION 3,3,0,0
+ FILEVERSION 3,3,1,0
+ PRODUCTVERSION 3,3,1,0
  FILEFLAGSMASK 0x3fL
 #ifdef _DEBUG
  FILEFLAGS 0x1L
@@ -26,11 +26,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Sora Utility"
             VALUE "FileDescription", "Sora Utility v3.3 — Windows Performance & Hybrid VSS"
-            VALUE "FileVersion", "3.3.0.0"
+            VALUE "FileVersion", "3.3.1.0"
             VALUE "InternalName", "SoraUtility"
             VALUE "OriginalFilename", "SoraUtility.exe"
             VALUE "ProductName", "Sora Utility v3.3"
-            VALUE "ProductVersion", "3.3.0.0"
+            VALUE "ProductVersion", "3.3.1.0"
         END
     END
     BLOCK "VarFileInfo"

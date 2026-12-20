@@ -9,8 +9,8 @@ IDR_AUTH_CONFIG_JSON RCDATA "default_auth_config.json"
 IDR_UPDATE_CONFIG_JSON RCDATA "default_update_config.json"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 3,3,0,0
- PRODUCTVERSION 3,3,0,0
+ FILEVERSION 3,3,1,0
+ PRODUCTVERSION 3,3,1,0
  FILEFLAGSMASK 0x3fL
 #ifdef _DEBUG
  FILEFLAGS 0x1L
@@ -27,12 +27,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Sora Utility\0"
             VALUE "FileDescription", "Sora Utility v3.3 Setup — Native C++20 Installer\0"
-            VALUE "FileVersion", "3.3.0.0\0"
+            VALUE "FileVersion", "3.3.1.0\0"
             VALUE "InternalName", "SoraUtility_Setup\0"
             VALUE "LegalCopyright", "Copyright (C) 2026 Sora Utility\0"
             VALUE "OriginalFilename", "SoraUtility_Setup.exe\0"
             VALUE "ProductName", "Sora Utility v3.3\0"
-            VALUE "ProductVersion", "3.3.0.0\0"
+            VALUE "ProductVersion", "3.3.1.0\0"
         END
     END
     BLOCK "VarFileInfo"
