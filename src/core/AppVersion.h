@@ -4,13 +4,13 @@ namespace volt {
 
 inline constexpr int kVoltVersionMajor = 3;
 inline constexpr int kVoltVersionMinor = 3;
-inline constexpr int kVoltVersionPatch = 2;
+inline constexpr int kVoltVersionPatch = 3;
 
 inline constexpr char    kVoltShortVersion[]   = "3.3";
-inline constexpr char    kVoltVersionString[]  = "3.3.2";
-inline constexpr wchar_t kVoltVersionWide[]    = L"3.3.2";
-inline constexpr wchar_t kVoltVersionDisplay[] = L"v3.3.2";
-inline constexpr wchar_t kVoltVersionFull[]    = L"3.3.2.0";
+inline constexpr char    kVoltVersionString[]  = "3.3.3";
+inline constexpr wchar_t kVoltVersionWide[]    = L"3.3.3";
+inline constexpr wchar_t kVoltVersionDisplay[] = L"v3.3.3";
+inline constexpr wchar_t kVoltVersionFull[]    = L"3.3.3.0";
 
 inline constexpr char kVoltDefaultGithubOwner[] = "baodeptrai8102";
 inline constexpr char kVoltDefaultGithubRepo[]  = "baodeptrai8102/voltultility";

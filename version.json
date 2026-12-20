@@ -1,16 +1,16 @@
 {
-  "version": "3.3.2",
+  "version": "3.3.3",
   "releaseDate": "2026-12-20",
-  "downloadUrl": "https://github.com/baodeptrai8102/voltultility/releases/download/v3.3.2/SoraUtility_Setup.exe",
-  "sha256": "e61acaf1eada2dd10e990d456f1258fe441963774ec89441ad833d0874d6f762",
+  "downloadUrl": "https://github.com/baodeptrai8102/voltultility/releases/download/v3.3.3/SoraUtility_Setup.exe",
+  "sha256": "4fc3288990f0ebf131494bef27c8fb3aad5d18695e07c049c25cfe48aa1483a3",
   "assetName": "SoraUtility_Setup.exe",
-  "sizeBytes": 8858624,
+  "sizeBytes": 8876544,
   "mandatory": false,
   "isSetupPackage": true,
   "changelog": [
-    "Đại tu tab Overdrive: bỏ xả RAM nặng gây giật/lag, chuyển sang xả nhẹ Standby RAM một lượt, hồ sơ mặc định an toàn cho laptop (WorkStudy 5/20 mô-đun, tắt Siêu nhẹ & đóng băng nền mặc định) và chỉnh PERFEPP/PROCTHROTTLEMIN hợp lý hơn để không kẹt xung cao khi nghỉ.",
-    "Báo cáo RAM trung thực Trước → Sau trên cả Toast lẫn giao diện Overdrive, đồng thời giảm tần suất và siết điều kiện dọn RAM nền (chỉ chạy khi dưới 1024 MB và ổn định, cooldown 90 giây).",
-    "Sửa triệt để các lỗi dịch vụ MSIX/updater, powercfg trên máy bị khóa firmware, bộ điều hợp mạng ảo chưa bật, kiểm chứng hoàn tác HyperCore và tắt tự thu gọn Working Set khi app đang hoạt động.",
-    "Tối ưu bộ nhớ đệm Direct2D trên Trang chủ để mượt hơn và bổ sung thông báo Toast đầy đủ cho mọi công tắc bật/tắt trên toàn bộ các tab."
+    "Tối ưu tốc độ tải cập nhật: tải song song 4–6 luồng bằng HTTP Range trực tiếp từ CDN, bật HTTP/2 trên WinHTTP và tăng buffer đọc/ghi lên 512 KB.",
+    "Tự retry & resume đúng phân đoạn khi mất mạng hoặc kẹt tốc độ thấp (< 30 KB/s quá 5s), tự fallback mượt về 1 luồng kèm băm SHA-256 trực tiếp trong lúc tải.",
+    "Cải thiện hiển thị tiến độ cập nhật: hiển thị rõ tốc độ KB/s khi dưới 1 MB/s, làm mượt theo cửa sổ 1.5s và bổ sung thời gian còn lại ước tính (ETA).",
+    "Giữ nguyên toàn bộ cải tiến v3.3.2 (đại tu Overdrive an toàn cho laptop, sửa lỗi dịch vụ MSIX/updater, powercfg, bộ điều hợp mạng ảo, kiểm chứng HyperCore và Toast đầy đủ)."
   ]
 }
