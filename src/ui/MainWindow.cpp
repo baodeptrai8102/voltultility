@@ -615,7 +615,7 @@ MainWindow::MainWindow() {
             if (homeView_) {
                 homeView_->SetSelectedMetric(kind);
                 const HomeLiveSample sample = homeTelemetry_.SampleFastNow();
-                homeView_->SetMetricSnapshot(sample, homeTelemetry_.GetRingStats(kind));
+                PushAllHomeMetricSnapshots(sample);
             }
             if (kind == HomeMetricKind::Ping) {
                 EnqueueUtilityHomePing();
@@ -2661,11 +2661,11 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 const HomeLiveSample sample = homeTelemetry_.SampleFastNow();
                 homeTelemetry_.PushSample(sample);
                 ++homeSampleTickCount_;
-                if (homeMetric_ == HomeMetricKind::Ping && (homeSampleTickCount_ % 3u == 1u)) {
+                if (activeTab_ == 0 && (homeSampleTickCount_ % 3u == 1u)) {
                     EnqueueUtilityHomePing();
                 }
                 if (homeView_) {
-                    homeView_->SetMetricSnapshot(sample, homeTelemetry_.GetRingStats(homeMetric_));
+                    PushAllHomeMetricSnapshots(sample);
                 }
                 ::InvalidateRect(hwnd_, nullptr, FALSE);
                 return 0;
@@ -2727,15 +2727,12 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 return 0;
             }
             if (wParam == kTimerProToolsCorePoll) {
+                const bool isVisibleActive = (hwnd_ != nullptr && ::IsWindowVisible(hwnd_) && !::IsIconic(hwnd_));
                 const bool shouldPoll =
                     appStage_ == AppStage::MainApp &&
                     activeTab_ == 2 &&
                     !closing_.load() &&
-                    hwnd_ != nullptr &&
-                    ::IsWindowVisible(hwnd_) &&
-                    !::IsIconic(hwnd_) &&
-                    windowFocused_ &&
-                    (::GetForegroundWindow() == hwnd_) &&
+                    isVisibleActive &&
                     tweaksView_ != nullptr &&
                     tweaksView_->GetActiveSidebarIndex() == TweaksView::kSidebarProToolsIndex &&
                     tweaksView_->ProToolsView().IsPerCoreMonitorVisible();
@@ -4907,7 +4904,7 @@ void MainWindow::SwitchTab(int tabIndex) {
             if (sample.cpuValid) {
                 homeTelemetry_.PushSample(sample);
             }
-            homeView_->SetMetricSnapshot(sample, homeTelemetry_.GetRingStats(homeMetric_));
+            PushAllHomeMetricSnapshots(sample);
         }
         RefreshOverviewLiveRam();
     } else if (activeTab_ == 1) {
@@ -5017,14 +5014,11 @@ bool MainWindow::IsActiveModalOpen() const noexcept {
 }
 
 bool MainWindow::ShouldRunHomeLiveTimer() const noexcept {
+    const bool isVisibleActive = (hwnd_ != nullptr && ::IsWindowVisible(hwnd_) && !::IsIconic(hwnd_));
     return appStage_ == AppStage::MainApp &&
            activeTab_ == 0 &&
            !closing_.load() &&
-           hwnd_ != nullptr &&
-           ::IsWindowVisible(hwnd_) &&
-           !::IsIconic(hwnd_) &&
-           windowFocused_ &&
-           (::GetForegroundWindow() == hwnd_) &&
+           isVisibleActive &&
            homeLiveEnabled_;
 }
 
@@ -7818,6 +7812,18 @@ void MainWindow::OnTurboDone() {
     if (hwnd_) {
         ::InvalidateRect(hwnd_, nullptr, FALSE);
     }
+}
+
+void MainWindow::PushAllHomeMetricSnapshots(const HomeLiveSample& sample) noexcept {
+    if (!homeView_) {
+        return;
+    }
+    homeView_->SetAllMetricSnapshots(
+        sample,
+        homeTelemetry_.GetRingStats(HomeMetricKind::Cpu),
+        homeTelemetry_.GetRingStats(HomeMetricKind::Gpu),
+        homeTelemetry_.GetRingStats(HomeMetricKind::Ram),
+        homeTelemetry_.GetRingStats(HomeMetricKind::Ping));
 }
 
 void MainWindow::RefreshOverviewLiveRam() noexcept {
@@ -11367,10 +11373,10 @@ void MainWindow::OnUtilityDone() {
 
             case UtilityRequestKind::HomePing: {
                 homeTelemetry_.PushPingSample(ev.pingMs);
-                if (homeView_ && homeMetric_ == HomeMetricKind::Ping) {
+                if (homeView_) {
                     HomeLiveSample s = homeTelemetry_.SampleFastNow();
                     s.pingMs = ev.pingMs;
-                    homeView_->SetMetricSnapshot(s, homeTelemetry_.GetRingStats(HomeMetricKind::Ping));
+                    PushAllHomeMetricSnapshots(s);
                 }
                 break;
             }
@@ -11457,7 +11463,7 @@ void MainWindow::OnUtilityDone() {
                     homeView_->SetBusyAction(L"");
                     const HomeLiveSample s = homeTelemetry_.SampleFastNow();
                     homeTelemetry_.PushSample(s);
-                    homeView_->SetMetricSnapshot(s, homeTelemetry_.GetRingStats(homeMetric_));
+                    PushAllHomeMetricSnapshots(s);
                 }
                 RefreshOverviewLiveRam();
                 if (ev.ramPurge.success) {
@@ -13583,7 +13589,7 @@ void MainWindow::EnsureMainAppInitialized() {
         HomeLiveSample initSample{};
         initSample.cpuValid   = false;
         initSample.cpuFreqGHz = HomeTelemetry::QueryRealCpuClockGHz();
-        homeView_->SetMetricSnapshot(initSample, homeTelemetry_.GetRingStats(homeMetric_));
+        PushAllHomeMetricSnapshots(initSample);
     }
     if (turboView_) {
         const TurboPrefsRecord savedPrefs = BackupManager::Instance().LoadTurboPrefs();
@@ -14521,15 +14527,12 @@ void MainWindow::OnUpdateDownloadDone() {
 }
 
 void MainWindow::SyncProToolsCoreTimer() noexcept {
+    const bool isVisibleActive = (hwnd_ != nullptr && ::IsWindowVisible(hwnd_) && !::IsIconic(hwnd_));
     const bool shouldRun =
         appStage_ == AppStage::MainApp &&
         activeTab_ == 2 &&
         !closing_.load() &&
-        hwnd_ != nullptr &&
-        ::IsWindowVisible(hwnd_) &&
-        !::IsIconic(hwnd_) &&
-        windowFocused_ &&
-        (::GetForegroundWindow() == hwnd_) &&
+        isVisibleActive &&
         tweaksView_ != nullptr &&
         tweaksView_->GetActiveSidebarIndex() == TweaksView::kSidebarProToolsIndex &&
         tweaksView_->ProToolsView().IsPerCoreMonitorVisible();
@@ -16525,8 +16528,30 @@ void MainWindow::HandleV33CaptureTimer() {
         return;
     }
 
-    // Phase 4: Capture 04_home_v33.png -> run continuous zero-jitter scroll benchmark on TweaksView -> capture consecutive FrameA/FrameB -> write log & exit
+    // Phase 4: Wait briefly for primed CPU % (>= 1 valid sample) -> capture 04_home_v33.png
     if (v33CapturePhase_ == 4) {
+        const HomeLiveSample liveS = homeTelemetry_.SampleFastNow();
+        if (liveS.cpuValid) {
+            homeTelemetry_.PushSample(liveS);
+            PushAllHomeMetricSnapshots(liveS);
+        }
+        const bool cpuReady = liveS.cpuValid || (homeTelemetry_.GetRingStats(HomeMetricKind::Cpu).count > 0);
+        const bool timedOut = (nowTick - v33CapturePhaseTick_) >= 4500ULL;
+        if (!cpuReady && !timedOut) {
+            ::SetTimer(hwnd_, kV33CaptureTimerId, 300u, nullptr);
+            return;
+        }
+        {
+            std::ostringstream cs;
+            cs << std::fixed << std::setprecision(1)
+               << "HomeCpuCapture_Valid=" << (liveS.cpuValid ? 1 : 0)
+               << " Pct=" << liveS.cpuPct
+               << " GHz=" << liveS.cpuFreqGHz
+               << " RingCount=" << homeTelemetry_.GetRingStats(HomeMetricKind::Cpu).count;
+            v33CaptureLogLines_.push_back(cs.str());
+        }
+        Render();
+        ::DwmFlush();
         captureShot(L"04_home_v33.png", "Shot4_HomeV33");
 
         ::KillTimer(hwnd_, kV33CaptureTimerId);
@@ -16650,6 +16675,68 @@ void MainWindow::HandleV33CaptureTimer() {
         }
         StopAnimPacerIfIdle();
         const bool animAtIdle = NeedsAnim();
+
+        // Extra captures for Display (both sub-tabs), Emulator, Partition, Repair, and Settings
+        auto captureTab = [&](int tabIdx, const wchar_t* fileName, const char* tag) {
+            SwitchTab(tabIdx);
+            bottomDock_.SetActiveTab(tabIdx, false);
+            tabTransActive_ = false;
+            ReleaseTabOffscreenTargets();
+            Render();
+            ::DwmFlush();
+            captureShot(fileName, tag);
+        };
+        if (displayView_) {
+            displayView_->SetMonitors(displayEngine_.EnumDisplaysSync());
+            displayView_->SetColorSettings(displayEngine_.LoadColorPrefs());
+            displayView_->SetSubTab(0);
+        }
+        SwitchTab(3);
+        bottomDock_.SetActiveTab(3, false);
+        tabTransActive_ = false;
+        ReleaseTabOffscreenTargets();
+        if (displayView_) {
+            displayView_->SetBusy(false);
+        }
+        Render();
+        ::DwmFlush();
+        captureShot(L"07_display_res.png", "Shot7_DisplayRes");
+        if (displayView_) {
+            displayView_->SetSubTab(1);
+            displayView_->SetBusy(false);
+        }
+        Render();
+        ::DwmFlush();
+        captureShot(L"08_display_color.png", "Shot8_DisplayColor");
+        captureTab(4, L"09_emulator.png", "Shot9_Emulator");
+        captureTab(5, L"10_partition.png", "Shot10_Partition");
+        captureTab(6, L"11_repair.png", "Shot11_Repair");
+        captureTab(7, L"12_settings.png", "Shot12_Settings");
+        if (tweaksView_) {
+            SwitchTab(2);
+            bottomDock_.SetActiveTab(2, false);
+            tabTransActive_ = false;
+            ReleaseTabOffscreenTargets();
+            tweaksView_->SelectSidebarSection(TweaksView::kSidebarPowerIndex);
+            tweaksView_->PowerView().SetSnapshot(PowerProfileEngine::QueryFullPowerSnapshotSync());
+            tweaksView_->PowerView().SetBusy(false);
+            Render();
+            ::DwmFlush();
+            captureShot(L"13_power.png", "Shot13_Power");
+
+            const CompatProfile capProf = CompatProfileEngine::Instance().GetOrScanSync(true);
+            const LegacyRiskyNotice capRisky = HyperCoreOrchestrator::Instance().DetectLegacyRiskyEnabledItemsSync(tweakEngine_);
+            tweaksView_->SetCorporateManagedBanner(capProf.isCorporateManaged);
+            tweaksView_->SetLegacyRiskyNotice(capRisky.count);
+            tweaksView_->SelectSidebarSection(TweaksView::kSidebarOverviewIndex);
+            Render();
+            ::DwmFlush();
+            captureShot(L"14_tweaks_banner.png", "Shot14_TweaksBanner");
+        }
+        SwitchTab(0);
+        bottomDock_.SetActiveTab(0, false);
+        tabTransActive_ = false;
+        ReleaseTabOffscreenTargets();
 
         int winPxW = lastShotW;
         int winPxH = lastShotH;

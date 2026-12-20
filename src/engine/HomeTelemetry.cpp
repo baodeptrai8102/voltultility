@@ -646,6 +646,9 @@ void HomeTelemetry::ResetSamplingBaseline() noexcept {
         std::lock_guard<std::mutex> sampleLock(sampleMutex_);
         cpuPrimed_ = false;
         lastSampleTickMs_ = 0ULL;
+        hasLastCpuSample_ = false;
+        lastCpuPct_ = 0.0f;
+        lastGpuPct_ = 0.0f;
         sysTimePrimed_ = false;
         lastSysTimeTickMs_ = 0ULL;
         prevIdleTime_ = 0ULL;
@@ -720,6 +723,8 @@ HomeLiveSample HomeTelemetry::SampleFastNow() {
                             std::isfinite(cpuVal.doubleValue)) {
                             sample.cpuPct = std::clamp(static_cast<float>(cpuVal.doubleValue), 0.0f, 100.0f);
                             sample.cpuValid = true;
+                            lastCpuPct_ = sample.cpuPct;
+                            hasLastCpuSample_ = true;
                         }
                     }
 
@@ -782,6 +787,7 @@ HomeLiveSample HomeTelemetry::SampleFastNow() {
                                 }
                             }
                             sample.gpuPct = std::clamp(static_cast<float>(peakEngine), 0.0f, 100.0f);
+                            lastGpuPct_ = sample.gpuPct;
                         }
                     }
                 }
@@ -819,8 +825,19 @@ HomeLiveSample HomeTelemetry::SampleFastNow() {
                             (static_cast<double>(dBusy) * 100.0) / static_cast<double>(dTotal);
                         sample.cpuPct = std::clamp(static_cast<float>(busyPct), 0.0f, 100.0f);
                         sample.cpuValid = true;
+                        lastCpuPct_ = sample.cpuPct;
+                        hasLastCpuSample_ = true;
                     }
                 }
+            }
+        }
+        // Preserve last valid CPU/GPU sample when polled inside the throttle window (< 500ms)
+        // so concurrent callers (Ping/TabSwitch/TrimRam) never flash "--%" over a primed reading.
+        if (!sample.cpuValid && hasLastCpuSample_) {
+            sample.cpuPct = lastCpuPct_;
+            sample.cpuValid = true;
+            if (sample.gpuPct <= 0.0f && lastGpuPct_ > 0.0f) {
+                sample.gpuPct = lastGpuPct_;
             }
         }
     }

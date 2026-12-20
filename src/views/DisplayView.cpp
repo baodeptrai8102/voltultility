@@ -111,10 +111,10 @@ const wchar_t* AspectFilterLabel(AspectFilter f) noexcept {
 
 const wchar_t* ScalingShortLabel(DisplayScalingMode m) noexcept {
     switch (m) {
-        case DisplayScalingMode::Stretched:   return L"Stretched";
-        case DisplayScalingMode::AspectRatio: return L"Aspect Ratio";
+        case DisplayScalingMode::Stretched:   return L"Kéo đầy khung";
+        case DisplayScalingMode::AspectRatio: return L"Giữ tỷ lệ";
         case DisplayScalingMode::NoScaling:
-        default:                              return L"No Scaling";
+        default:                              return L"Nguyên gốc 1:1";
     }
 }
 
@@ -427,20 +427,21 @@ DisplayView::LayoutMetrics DisplayView::ComputeLayout(const D2D1_RECT_F& bounds)
     const float y0 = (std::max)(2.0f, bounds.top - 6.0f);
     const float yBottom = (std::max)(y0 + 380.0f, bounds.bottom - kBottomClearance);
 
-    // 1. Unified Header (h = 44px)
+    // 1. Unified Header (h = 44px — generous pill widths so Vietnamese never clips)
     constexpr float kHeaderH = 44.0f;
     m.headerRect = D2D1::RectF(x0, y0, x1, y0 + kHeaderH);
-    m.titleRect = D2D1::RectF(x0, y0, x0 + 98.0f, y0 + kHeaderH);
+    m.titleRect = D2D1::RectF(x0, y0, x0 + 106.0f, y0 + kHeaderH);
 
     const float pillH = 34.0f;
     const float pillTop = y0 + (kHeaderH - pillH) * 0.5f;
-    const float tabW = (innerW < 920.0f) ? 142.0f : 158.0f;
+    const float tab0W = (innerW < 920.0f) ? 156.0f : 178.0f;
+    const float tab1W = (innerW < 920.0f) ? 152.0f : 172.0f;
     const float tab0Left = m.titleRect.right + 10.0f;
-    m.subTabRects[0] = D2D1::RectF(tab0Left, pillTop, tab0Left + tabW, pillTop + pillH);
-    m.subTabRects[1] = D2D1::RectF(m.subTabRects[0].right + 8.0f, pillTop, m.subTabRects[0].right + 8.0f + tabW, pillTop + pillH);
+    m.subTabRects[0] = D2D1::RectF(tab0Left, pillTop, tab0Left + tab0W, pillTop + pillH);
+    m.subTabRects[1] = D2D1::RectF(m.subTabRects[0].right + 8.0f, pillTop, m.subTabRects[0].right + 8.0f + tab1W, pillTop + pillH);
 
-    // Right side of header (strictly anchored from x1 inward, clamped >= subTabRects[1].right + 12)
-    const float refreshW = 104.0f;
+    // Right side of header (strictly anchored from x1 inward)
+    const float refreshW = 116.0f;
     m.refreshBtnRect = D2D1::RectF(x1 - refreshW, pillTop, x1, pillTop + pillH);
 
     const float minRightX = m.subTabRects[1].right + 12.0f;
@@ -448,7 +449,7 @@ DisplayView::LayoutMetrics DisplayView::ComputeLayout(const D2D1_RECT_F& bounds)
 
     if (monitors_.size() > 1) {
         const size_t count = (std::min)(monitors_.size(), static_cast<size_t>(4));
-        const float swW = 62.0f;
+        const float swW = 66.0f;
         const float swGap = 6.0f;
         const float swGroupW = static_cast<float>(count) * swW + static_cast<float>(count - 1) * swGap;
         float px = (std::max)(minRightX, rightCursor - swGroupW);
@@ -462,90 +463,82 @@ DisplayView::LayoutMetrics DisplayView::ComputeLayout(const D2D1_RECT_F& bounds)
     }
 
     const float availChipW = rightCursor - minRightX;
-    if (availChipW >= 150.0f) {
+    if (availChipW >= 180.0f) {
         const float maxChipW = (monitors_.size() > 1)
                                    ? (std::clamp)(innerW * 0.25f, 220.0f, 320.0f)
-                                   : (std::clamp)(innerW * 0.36f, 320.0f, 450.0f);
+                                   : (std::clamp)(innerW * 0.34f, 300.0f, 430.0f);
         const float chipW = (std::min)(availChipW, maxChipW);
         m.monitorChipRect = D2D1::RectF(rightCursor - chipW, pillTop, rightCursor, pillTop + pillH);
     }
 
     // 2. Main Body (headerBottom + 10 .. yBottom)
     const float bodyTop = m.headerRect.bottom + 10.0f;
-    const float availH = (std::max)(320.0f, yBottom - bodyTop);
     constexpr float kColGap = 14.0f;
 
-    // --- Sub-Tab 0: REVERSED 2-Column VOLT Studio Display (100% proportional from innerW & availH) ---
+    // --- Sub-Tab 0: Compact Top Preview + 56% / 44% Asymmetric Split + Sticky Action Bar ---
     {
-        // LEFT COLUMN: VOLT Viewport Monitor (~486px on 1260x780), RIGHT COLUMN: 01/02/03 (~716px on 1260x780)
-        const float leftW = std::floor((innerW - kColGap) * 0.405f);
-        const float lx0 = x0;
-        const float lx1 = lx0 + leftW;
-        const float rx0 = lx1 + kColGap;
-        const float rx1 = x1;
+        const float actionBarH = 50.0f;
+        const float actionBarTop = yBottom - actionBarH;
+        m.actionBarRect = D2D1::RectF(x0, actionBarTop, x1, yBottom);
+        const float btnH = 34.0f;
+        const float btnY = actionBarTop + (actionBarH - btnH) * 0.5f;
+        m.applyModeBtnRect = D2D1::RectF(m.actionBarRect.right - 16.0f - 140.0f, btnY, m.actionBarRect.right - 16.0f, btnY + btnH);
+        m.restoreNativeBtnRect = D2D1::RectF(m.applyModeBtnRect.left - 10.0f - 134.0f, btnY, m.applyModeBtnRect.left - 10.0f, btnY + btnH);
+        m.modeHintRect = D2D1::RectF(m.actionBarRect.left + 16.0f, actionBarTop, m.restoreNativeBtnRect.left - 16.0f, yBottom);
 
-        m.previewCardRect = D2D1::RectF(lx0, bodyTop, lx1, yBottom);
+        // Compact top preview card ("Hiện tại -> Sẽ đổi" moves into header badge!)
+        const float mainAvailH = (std::max)(300.0f, actionBarTop - 12.0f - bodyTop);
+        const float topCanvasCardH = (std::clamp)(std::floor(mainAvailH * 0.34f), 162.0f, 186.0f);
+        m.previewCardRect = D2D1::RectF(x0, bodyTop, x1, bodyTop + topCanvasCardH);
+
         const float pInL = m.previewCardRect.left + 16.0f;
         const float pInR = m.previewCardRect.right - 16.0f;
+        m.compareStripRect = D2D1::RectF(m.previewCardRect.right - 520.0f, m.previewCardRect.top + 9.0f,
+                                         m.previewCardRect.right - 16.0f, m.previewCardRect.top + 35.0f);
+        m.previewCanvasRect = D2D1::RectF(pInL, m.previewCardRect.top + 44.0f, pInR, m.previewCardRect.bottom - 12.0f);
 
-        const float btnH = 42.0f;
-        const float btnTop = m.previewCardRect.bottom - 16.0f - btnH;
-        const float restoreW = std::floor((pInR - pInL - 10.0f) * 0.41f);
-        m.restoreNativeBtnRect = D2D1::RectF(pInL, btnTop, pInL + restoreW, btnTop + btnH);
-        m.applyModeBtnRect = D2D1::RectF(m.restoreNativeBtnRect.right + 10.0f, btnTop, pInR, btnTop + btnH);
+        // Bottom half: 56% LEFT (2-col Resolution Grid) | 44% RIGHT (Hz Grid + Segmented Scaling + Game Note)
+        const float colsTop = m.previewCardRect.bottom + 12.0f;
+        const float colsBot = actionBarTop - 12.0f;
+        const float leftW = std::floor((innerW - kColGap) * 0.56f);
+        m.resCardRect = D2D1::RectF(x0, colsTop, x0 + leftW, colsBot);
 
-        m.modeHintRect = D2D1::RectF(pInL, btnTop - 22.0f, pInR, btnTop - 4.0f);
+        const float rightX = m.resCardRect.right + kColGap;
+        const float rightH = (std::max)(220.0f, colsBot - colsTop);
+        const float hzH = (std::clamp)(std::floor(rightH * 0.42f), 124.0f, 152.0f);
+        const float noteH = 66.0f;
+        const float rightGap = 10.0f;
+        m.hzCardRect = D2D1::RectF(rightX, colsTop, x1, colsTop + hzH);
+        m.scalingCardRect = D2D1::RectF(rightX, m.hzCardRect.bottom + rightGap, x1, colsBot - rightGap - noteH);
+        m.quickResNoteRect = D2D1::RectF(rightX, colsBot - noteH, x1, colsBot);
 
-        const float cmpH = (availH >= 520.0f) ? 74.0f : 66.0f;
-        const float cmpBot = m.modeHintRect.top - 6.0f;
-        m.compareStripRect = D2D1::RectF(pInL, cmpBot - cmpH, pInR, cmpBot);
-
-        m.previewCanvasRect = D2D1::RectF(
-            pInL,
-            m.previewCardRect.top + 50.0f,
-            pInR,
-            (std::max)(m.previewCardRect.top + 130.0f, m.compareStripRect.top - 12.0f));
-
-        // RIGHT COLUMN: 3 Numbered Vertical Cards (01, 02, 03), gap = 12px
-        constexpr float kCardGap = 12.0f;
-        const float hzCardH = (availH >= 530.0f) ? 136.0f : ((availH >= 460.0f) ? 128.0f : 114.0f);
-        const float scalingCardH = (availH >= 530.0f) ? 132.0f : ((availH >= 460.0f) ? 124.0f : 112.0f);
-        const float resCardH = (std::max)(140.0f, availH - hzCardH - scalingCardH - kCardGap * 2.0f);
-
-        m.resCardRect = D2D1::RectF(rx0, bodyTop, rx1, bodyTop + resCardH);
-        m.hzCardRect = D2D1::RectF(rx0, m.resCardRect.bottom + kCardGap, rx1, m.resCardRect.bottom + kCardGap + hzCardH);
-        m.scalingCardRect = D2D1::RectF(rx0, m.hzCardRect.bottom + kCardGap, rx1, yBottom);
-
-        // Card 01 Aspect Filter Pills (right-aligned cleanly inside resCardRect)
-        const std::array<float, kAspectCount> aspectWidths = {54.0f, 44.0f, 40.0f, 50.0f, 46.0f};
-        float totalAspectW = 0.0f;
-        for (float w : aspectWidths) {
-            totalAspectW += w;
-        }
-        totalAspectW += static_cast<float>(kAspectCount - 1) * 5.0f;
-        float ax = m.resCardRect.right - 14.0f - totalAspectW;
-        const float ay = m.resCardRect.top + 11.0f;
+        // Left (56%): Aspect filter strip directly beneath header
+        const float filterY = m.resCardRect.top + 44.0f;
+        const float fAvailW = (m.resCardRect.right - 14.0f) - (m.resCardRect.left + 14.0f);
+        const float fGap = 6.0f;
+        const float fPillW = std::floor((fAvailW - fGap * static_cast<float>(kAspectCount - 1)) / static_cast<float>(kAspectCount));
         for (int i = 0; i < kAspectCount; ++i) {
-            m.aspectPillRects[static_cast<size_t>(i)] = D2D1::RectF(ax, ay, ax + aspectWidths[static_cast<size_t>(i)], ay + 24.0f);
-            ax += aspectWidths[static_cast<size_t>(i)] + 5.0f;
+            const float fx = m.resCardRect.left + 14.0f + static_cast<float>(i) * (fPillW + fGap);
+            const float fr = (i == kAspectCount - 1) ? (m.resCardRect.right - 14.0f) : (fx + fPillW);
+            m.aspectPillRects[static_cast<size_t>(i)] = D2D1::RectF(fx, filterY, fr, filterY + 26.0f);
         }
 
-        // Card 01 Scrollable 3-column resolution grid (gains extra visible rows on 780px height!)
+        // Left (56%): Smooth-scrollable 2-COLUMN resolution grid
         constexpr float kScrollTrackW = 6.0f;
         m.resGridViewport = D2D1::RectF(
             m.resCardRect.left + 14.0f,
-            m.resCardRect.top + 48.0f,
+            filterY + 34.0f,
             m.resCardRect.right - 22.0f,
             m.resCardRect.bottom - 12.0f);
 
         m.resCellGapX = 8.0f;
-        m.resCellGapY = 8.0f;
-        const float gridW = (std::max)(180.0f, m.resGridViewport.right - m.resGridViewport.left);
-        m.resCellW = std::floor((gridW - m.resCellGapX * 2.0f) / 3.0f);
-        m.resCellH = (availH >= 530.0f) ? 42.0f : 38.0f;
+        m.resCellGapY = 6.0f;
+        const float resGridW = (std::max)(200.0f, m.resGridViewport.right - m.resGridViewport.left);
+        m.resCellW = (std::max)(110.0f, std::floor((resGridW - m.resCellGapX) * 0.5f));
+        m.resCellH = 34.0f;
 
         const size_t itemCount = filteredResIndices_.size();
-        const size_t rowCount = (itemCount + 2) / 3;
+        const size_t rowCount = (itemCount + 1u) / 2u;
         m.resContentH = (rowCount > 0)
                             ? (static_cast<float>(rowCount) * m.resCellH + static_cast<float>(rowCount - 1) * m.resCellGapY + 2.0f)
                             : 0.0f;
@@ -566,101 +559,99 @@ DisplayView::LayoutMetrics DisplayView::ComputeLayout(const D2D1_RECT_F& bounds)
             m.resScrollThumb = D2D1::RectF(m.resScrollTrack.left, thumbTop, m.resScrollTrack.right, thumbTop + thumbH);
         }
 
-        // Card 02: Refresh Rate Hz pills (ALL real hardware Hz min -> max, 1 roomy row up to 5 or 2 compact rows)
+        // Right Top (44%): Refresh Rate (Hz) parallel horizontal pills (auto 1-2 rows)
+        m.hzTwoRows = false;
         if (const DisplayResolutionGroup* grp = SelectedResGroup()) {
-            const size_t nHz = (std::min)(grp->refreshRates.size(), static_cast<size_t>(12));
+            const size_t nHz = (std::min)(grp->refreshRates.size(), static_cast<size_t>(10));
             if (nHz > 0) {
                 const float areaL = m.hzCardRect.left + 14.0f;
                 const float areaR = m.hzCardRect.right - 14.0f;
                 const float areaTop = m.hzCardRect.top + 48.0f;
                 const float areaBot = m.hzCardRect.bottom - 12.0f;
-                const float areaW = areaR - areaL;
-                const float areaH = areaBot - areaTop;
-                m.hzTwoRows = (nHz > 5);
-                const size_t perRow = m.hzTwoRows ? ((nHz + 1) / 2) : nHz;
-                const float gapX = 10.0f;
-                const float gapY = 6.0f;
-                const float idealPillW = (areaW - gapX * static_cast<float>(perRow - 1)) / static_cast<float>(perRow);
-                const float maxSingleW = m.hzTwoRows ? 138.0f : 168.0f;
-                const float hzPillW = (std::clamp)(std::floor(idealPillW), 78.0f, maxSingleW);
-                const float hzPillH = m.hzTwoRows ? std::floor((areaH - gapY) * 0.5f) : (std::min)(68.0f, areaH);
-                const float startY = m.hzTwoRows ? areaTop : (areaTop + (areaH - hzPillH) * 0.5f);
-
+                const float areaW = (std::max)(120.0f, areaR - areaL);
+                const float areaH = (std::max)(36.0f, areaBot - areaTop);
+                const size_t cols = (nHz <= 3) ? nHz : ((nHz <= 6) ? 3u : 4u);
+                const size_t rows = (nHz + cols - 1u) / cols;
+                m.hzTwoRows = (rows > 1u);
+                const float gapX = 8.0f;
+                const float gapY = 8.0f;
+                const float pw = std::floor((areaW - gapX * static_cast<float>(cols - 1u)) / static_cast<float>(cols));
+                const float ph = (std::clamp)(
+                    std::floor((areaH - gapY * static_cast<float>(rows - 1u)) / static_cast<float>(rows)),
+                    30.0f,
+                    44.0f);
+                m.hzRowH = ph;
                 m.hzPillRects.reserve(nHz);
                 for (size_t i = 0; i < nHz; ++i) {
-                    const size_t r = i / perRow;
-                    const size_t c = i % perRow;
-                    const float px = areaL + static_cast<float>(c) * (hzPillW + gapX);
-                    const float py = startY + static_cast<float>(r) * (hzPillH + gapY);
-                    m.hzPillRects.push_back(D2D1::RectF(px, py, (std::min)(areaR, px + hzPillW), py + hzPillH));
+                    const size_t r = i / cols;
+                    const size_t c = i % cols;
+                    const float px = areaL + static_cast<float>(c) * (pw + gapX);
+                    const float py = areaTop + static_cast<float>(r) * (ph + gapY);
+                    const float pr = (c == cols - 1u || i == nHz - 1u) ? (std::min)(areaR, px + pw) : (px + pw);
+                    m.hzPillRects.push_back(D2D1::RectF(px, py, pr, py + ph));
                 }
             }
         }
 
-        // Card 03: Co giãn (GPU Scaling) 3-segment toggle + description
+        // Right Mid (44%): Segmented 3-button horizontal Scaling control + concise explanation
         {
             const float segL = m.scalingCardRect.left + 14.0f;
             const float segR = m.scalingCardRect.right - 14.0f;
-            const float segTop = m.scalingCardRect.top + 46.0f;
-            const float segH = (availH >= 460.0f) ? 38.0f : 34.0f;
-            const float segGap = 10.0f;
-            const float segW = std::floor((segR - segL - segGap * 2.0f) / 3.0f);
+            const float segTop = m.scalingCardRect.top + 48.0f;
+            const float segH = 36.0f;
+            const float segGap = 6.0f;
+            const float segW = std::floor(((segR - segL) - segGap * 2.0f) / 3.0f);
             for (int i = 0; i < kScalingCount; ++i) {
                 const float sx = segL + static_cast<float>(i) * (segW + segGap);
-                m.scalingBtnRects[static_cast<size_t>(i)] = D2D1::RectF(sx, segTop, (i == kScalingCount - 1) ? segR : (sx + segW), segTop + segH);
+                const float sr = (i == kScalingCount - 1) ? segR : (sx + segW);
+                m.scalingBtnRects[static_cast<size_t>(i)] = D2D1::RectF(sx, segTop, sr, segTop + segH);
             }
             m.scalingDescRect = D2D1::RectF(segL, segTop + segH + 8.0f, segR, m.scalingCardRect.bottom - 10.0f);
         }
     }
 
-    // --- Sub-Tab 1: Màu sắc & Gamma (100% proportional from innerW & availH) ---
+    // --- Sub-Tab 1: Màu sắc & Gamma (Top Horizontal 4-Preset Row + Bottom 52% / 48% Split) ---
     {
-        const float leftW = std::floor((innerW - kColGap) * 0.585f);
-        const float lx0 = x0;
-        const float lx1 = lx0 + leftW;
-        const float rx0 = lx1 + kColGap;
-        const float rx1 = x1;
+        const float presetStripH = 88.0f;
+        m.presetStripRect = D2D1::RectF(x0, bodyTop, x1, bodyTop + presetStripH);
+        const float pGap = 12.0f;
+        const float pW = std::floor((innerW - pGap * static_cast<float>(kPresetCount - 1)) / static_cast<float>(kPresetCount));
+        for (int i = 0; i < kPresetCount; ++i) {
+            const float px = x0 + static_cast<float>(i) * (pW + pGap);
+            const float pr = (i == kPresetCount - 1) ? x1 : (px + pW);
+            m.presetCardRects[static_cast<size_t>(i)] = D2D1::RectF(px, bodyTop, pr, bodyTop + presetStripH);
+        }
 
-        m.colorLeftCardRect = D2D1::RectF(lx0, bodyTop, lx1, yBottom);
-        m.colorRightCardRect = D2D1::RectF(rx0, bodyTop, rx1, yBottom);
+        const float lowerTop = m.presetStripRect.bottom + 14.0f;
+        const float leftW = std::floor((innerW - kColGap) * 0.52f);
+        m.colorLeftCardRect  = D2D1::RectF(x0, lowerTop, x0 + leftW, yBottom);
+        m.colorRightCardRect = D2D1::RectF(m.colorLeftCardRect.right + kColGap, lowerTop, x1, yBottom);
 
         const float cL = m.colorLeftCardRect.left + 18.0f;
         const float cR = m.colorLeftCardRect.right - 18.0f;
 
-        const float btnH = 42.0f;
+        const float btnH = 40.0f;
         const float btnTop = m.colorLeftCardRect.bottom - 16.0f - btnH;
-        const float resetW = (std::clamp)(std::floor((cR - cL - 10.0f) * 0.30f), 156.0f, 196.0f);
+        const float resetW = (std::clamp)(std::floor((cR - cL - 10.0f) * 0.36f), 148.0f, 190.0f);
         m.resetColorBtnRect = D2D1::RectF(cL, btnTop, cL + resetW, btnTop + btnH);
-        m.saveColorBtnRect = D2D1::RectF(cL + resetW + 10.0f, btnTop, cR, btnTop + btnH);
+        m.saveColorBtnRect  = D2D1::RectF(cL + resetW + 10.0f, btnTop, cR, btnTop + btnH);
 
-        const float slidersTop = m.colorLeftCardRect.top + 52.0f;
-        const float rowH = (std::clamp)(std::floor((availH - 230.0f) / 4.0f), 46.0f, 60.0f);
-        const float trackOffsetY = (std::min)(rowH - 16.0f, 34.0f);
+        const float slidersTop = m.colorLeftCardRect.top + 56.0f;
+        const float slidersAvail = (std::max)(220.0f, btnTop - 16.0f - slidersTop);
+        const float rowH = std::floor(slidersAvail / 4.0f);
+        const float trackOffsetY = (std::min)(rowH - 18.0f, 38.0f);
         for (int i = 0; i < kSliderCount; ++i) {
             const float ry = slidersTop + static_cast<float>(i) * rowH;
             m.sliderRowRects[static_cast<size_t>(i)] = D2D1::RectF(cL, ry, cR, ry + rowH - 2.0f);
             m.sliderTrackRects[static_cast<size_t>(i)] = D2D1::RectF(cL + 2.0f, ry + trackOffsetY, cR - 2.0f, ry + trackOffsetY + 6.0f);
         }
 
-        const float previewTop = slidersTop + static_cast<float>(kSliderCount) * rowH + 10.0f;
-        const float previewBot = btnTop - 14.0f;
-        m.colorPreviewPanelRect = D2D1::RectF(cL, previewTop, cR, (std::max)(previewTop + 72.0f, previewBot));
-
-        // Right Column: 02 Quick Presets + Anti-Blackout Safety Card
+        // Right column: wide Color/Gamma/LUT preview panel + slim anti-blackout safety line at bottom
         const float rL = m.colorRightCardRect.left + 16.0f;
         const float rR = m.colorRightCardRect.right - 16.0f;
-        const float safeH = (availH >= 520.0f) ? 80.0f : 72.0f;
-        const float safeBot = m.colorRightCardRect.bottom - 16.0f;
-        m.safetyNoteRect = D2D1::RectF(rL, safeBot - safeH, rR, safeBot);
-
-        const float presetTop = m.colorRightCardRect.top + 52.0f;
-        const float presetAvailH = (std::max)(200.0f, m.safetyNoteRect.top - 12.0f - presetTop);
-        const float presetGap = (availH >= 530.0f) ? 12.0f : 9.0f;
-        const float presetH = std::floor((presetAvailH - presetGap * static_cast<float>(kPresetCount - 1)) / static_cast<float>(kPresetCount));
-        for (int i = 0; i < kPresetCount; ++i) {
-            const float py = presetTop + static_cast<float>(i) * (presetH + presetGap);
-            m.presetCardRects[static_cast<size_t>(i)] = D2D1::RectF(rL, py, rR, py + presetH);
-        }
+        const float safeH = 54.0f;
+        m.safetyNoteRect = D2D1::RectF(rL, m.colorRightCardRect.bottom - 16.0f - safeH, rR, m.colorRightCardRect.bottom - 16.0f);
+        m.colorPreviewPanelRect = D2D1::RectF(rL, m.colorRightCardRect.top + 52.0f, rR, m.safetyNoteRect.top - 12.0f);
     }
 
     // --- Mandatory 15-Second Rollback Confirmation Modal (centered dynamically in bounds) ---
@@ -692,8 +683,8 @@ DisplayView::LayoutMetrics DisplayView::ComputeLayout(const D2D1_RECT_F& bounds)
 }
 
 D2D1_RECT_F DisplayView::ComputeResItemRect(const LayoutMetrics& m, size_t filteredPos) const noexcept {
-    const size_t row = filteredPos / 3;
-    const size_t col = filteredPos % 3;
+    const size_t row = filteredPos / 2u;
+    const size_t col = filteredPos % 2u;
     const float x = m.resGridViewport.left + static_cast<float>(col) * (m.resCellW + m.resCellGapX);
     const float y = m.resGridViewport.top + static_cast<float>(row) * (m.resCellH + m.resCellGapY) - resScroll_.CurrentY();
     return D2D1::RectF(x, y, x + m.resCellW, y + m.resCellH);
@@ -1482,105 +1473,51 @@ void DisplayView::RenderViewportMonitorCard(ID2D1RenderTarget* rt, const LayoutM
     DrawCard(rt, m.previewCardRect, Theme::RADIUS_CARD, alpha, false);
     DrawTechBrackets(rt, m.previewCardRect, hasDiff, alpha);
 
-    // Header: "Sora Viewport Monitor" left | "Native W×H" pill right
-    DrawTextStr(rt, L"Sora Viewport Monitor", fmtCardTitle_,
-                D2D1::RectF(m.previewCardRect.left + 18.0f, m.previewCardRect.top + 13.0f, m.previewCardRect.right - 140.0f, m.previewCardRect.top + 37.0f),
+    // Header: "Khung xem trước màn hình" left | compact "Hiện tại → Sẽ đổi" badge right
+    DrawTextStr(rt, L"Khung xem trước màn hình", fmtCardTitle_,
+                D2D1::RectF(m.previewCardRect.left + 18.0f, m.previewCardRect.top + 10.0f, m.compareStripRect.left - 12.0f, m.previewCardRect.top + 35.0f),
                 Theme::TEXT_PRIMARY, alpha);
 
-    const std::wstring nativeStr = mon
-                                       ? (L"Native " + std::to_wstring(mon->nativeW) + L"×" + std::to_wstring(mon->nativeH))
-                                       : L"Chưa có tín hiệu";
-    const D2D1_RECT_F nativePill = D2D1::RectF(
-        m.previewCardRect.right - 134.0f,
-        m.previewCardRect.top + 14.0f,
-        m.previewCardRect.right - 16.0f,
-        m.previewCardRect.top + 36.0f);
-    FillRR(rt, nativePill, 7.0f, Theme::HEADER_PILL_BG, alpha);
-    DrawRR(rt, nativePill, 7.0f, Theme::HEADER_PILL_BORDER, alpha, 1.0f);
-    DrawTextStr(rt, nativeStr, fmtBadge_, nativePill, Theme::HEADER_PILL_TEXT, alpha,
-                DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+    {
+        const D2D1_RECT_F& sr = m.compareStripRect;
+        FillRR(rt, sr, 8.0f, hasDiff ? Theme::POWER_SEL_BG : Theme::HEADER_PILL_BG, alpha);
+        DrawRR(rt, sr, 8.0f, hasDiff ? Theme::CARD_ON_BORDER : Theme::HEADER_PILL_BORDER, alpha, 1.0f);
+        const std::wstring curStr = mon
+            ? (std::to_wstring(mon->currentW) + L"×" + std::to_wstring(mon->currentH) + L" @ " + std::to_wstring(mon->currentHz) + L"Hz")
+            : L"Đang quét...";
+        const std::wstring badgeTxt = hasDiff
+            ? (L"Hiện tại: " + curStr + L"  →  Sẽ đổi: " + std::to_wstring(selectedW_) + L"×" + std::to_wstring(selectedH_) + L" @ " + std::to_wstring(selectedHz_) + L"Hz")
+            : (L"Hiện tại: " + curStr + L"  •  Gốc " + (mon ? (std::to_wstring(mon->nativeW) + L"×" + std::to_wstring(mon->nativeH)) : L"--"));
+        DrawTextStr(rt, badgeTxt, fmtBadge_,
+                    D2D1::RectF(sr.left + 10.0f, sr.top, sr.right - 10.0f, sr.bottom),
+                    hasDiff ? Theme::ACCENT_TEXT : Theme::HEADER_PILL_TEXT, alpha,
+                    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+    }
 
     if (brSolid_) {
         brSolid_->SetColor(Theme::WithAlpha(Theme::DIVIDER_SOFT, alpha));
-        rt->DrawLine(D2D1::Point2F(m.previewCardRect.left + 16.0f, m.previewCardRect.top + 43.0f),
-                     D2D1::Point2F(m.previewCardRect.right - 16.0f, m.previewCardRect.top + 43.0f),
+        rt->DrawLine(D2D1::Point2F(m.previewCardRect.left + 16.0f, m.previewCardRect.top + 40.0f),
+                     D2D1::Point2F(m.previewCardRect.right - 16.0f, m.previewCardRect.top + 40.0f),
                      brSolid_, 1.0f);
     }
 
-    // Blueprint Dot Grid Canvas
+    // Compact Centered Blueprint Preview Canvas
     RenderBlueprintPreviewCanvas(rt, m, alpha);
 
-    // 1-Row Arrow Comparison Strip (Hiện tại -> Mới)
-    {
-        const D2D1_RECT_F& sr = m.compareStripRect;
-        FillRR(rt, sr, 11.0f, hasDiff ? Theme::POWER_SEL_BG : Theme::BG_CARD_TINT, alpha);
-        DrawRR(rt, sr, 11.0f, hasDiff ? Theme::CARD_ON_BORDER : Theme::BORDER_DEFAULT, alpha, hasDiff ? 1.25f : 1.0f);
+    // Sticky Bottom Action Bar (above Floating Dock)
+    DrawCard(rt, m.actionBarRect, 12.0f, alpha, false);
+    DrawShieldCheckIcon(rt, m.actionBarRect.left + 22.0f, (m.actionBarRect.top + m.actionBarRect.bottom) * 0.5f, 16.0f, Theme::STATUS_OK, alpha);
+    DrawTextStr(rt, L"Tự hoàn tác sau 15 giây nếu không xác nhận.", fmtSmall_,
+                D2D1::RectF(m.modeHintRect.left + 22.0f, m.modeHintRect.top, m.modeHintRect.right, m.modeHintRect.bottom),
+                Theme::TEXT_SECONDARY, alpha, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
 
-        const float midX = (sr.left + sr.right) * 0.5f;
-        const float midY = (sr.top + sr.bottom) * 0.5f;
-        const float arrowZoneHalf = 18.0f;
-
-        const D2D1_RECT_F leftBox = D2D1::RectF(sr.left + 12.0f, sr.top + 6.0f, midX - arrowZoneHalf, sr.bottom - 6.0f);
-        const D2D1_RECT_F rightBox = D2D1::RectF(midX + arrowZoneHalf, sr.top + 6.0f, sr.right - 12.0f, sr.bottom - 6.0f);
-
-        // Left: Hiện tại
-        DrawTextStr(rt, L"HIỆN TẠI", fmtBadge_,
-                    D2D1::RectF(leftBox.left, leftBox.top + 1.0f, leftBox.right, leftBox.top + 16.0f),
-                    Theme::TEXT_MUTED, alpha);
-        const std::wstring curMain = mon
-                                         ? (std::to_wstring(mon->currentW) + L"×" + std::to_wstring(mon->currentH))
-                                         : L"--";
-        const std::wstring curSub = mon
-                                        ? (std::to_wstring(mon->currentHz) + L" Hz • " + ScalingShortLabel(mon->currentScaling))
-                                        : L"Đang quét...";
-        DrawTextStr(rt, curMain, fmtMetric_,
-                    D2D1::RectF(leftBox.left, leftBox.top + 16.0f, leftBox.right, leftBox.top + 37.0f),
-                    Theme::TEXT_PRIMARY, alpha);
-        DrawTextStr(rt, curSub, fmtBadge_,
-                    D2D1::RectF(leftBox.left, leftBox.top + 38.0f, leftBox.right, leftBox.bottom),
-                    Theme::TEXT_SECONDARY, alpha);
-
-        // Center arrow badge
-        if (brSolid_) {
-            const D2D1_COLOR_F circleBg = hasDiff ? Theme::ACCENT_SOFT_BG : Theme::BG_CARD_TOP;
-            brSolid_->SetColor(Theme::WithAlpha(circleBg, alpha));
-            rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(midX, midY), 12.5f, 12.5f), brSolid_);
-            brSolid_->SetColor(Theme::WithAlpha(hasDiff ? Theme::CARD_ON_BORDER : Theme::BORDER_DEFAULT, alpha));
-            rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(midX, midY), 12.5f, 12.5f), brSolid_, 1.0f);
-        }
-        DrawRightArrowIcon(rt, midX, midY, 13.0f, hasDiff ? Theme::VERTICAL_BAR_ACTIVE : Theme::TEXT_MUTED, alpha);
-
-        // Right: Mới
-        DrawTextStr(rt, L"MỚI", fmtBadge_,
-                    D2D1::RectF(rightBox.left, rightBox.top + 1.0f, rightBox.right, rightBox.top + 16.0f),
-                    hasDiff ? Theme::ACCENT_TEXT : Theme::TEXT_MUTED, alpha);
-        const std::wstring tgtMain = (mon && hasDiff)
-                                         ? (std::to_wstring(selectedW_) + L"×" + std::to_wstring(selectedH_))
-                                         : L"Không thay đổi";
-        const std::wstring tgtSub = (mon && hasDiff)
-                                        ? (std::to_wstring(selectedHz_) + L" Hz • " + ScalingShortLabel(selectedScaling_))
-                                        : L"Khớp cấu hình hiện tại";
-        DrawTextStr(rt, tgtMain, fmtMetric_,
-                    D2D1::RectF(rightBox.left, rightBox.top + 16.0f, rightBox.right, rightBox.top + 37.0f),
-                    hasDiff ? Theme::ACCENT_TEXT : Theme::TEXT_SECONDARY, alpha);
-        DrawTextStr(rt, tgtSub, fmtBadge_,
-                    D2D1::RectF(rightBox.left, rightBox.top + 38.0f, rightBox.right, rightBox.bottom),
-                    hasDiff ? Theme::ACCENT_TEXT : Theme::TEXT_MUTED, alpha);
-    }
-
-    // Safety reminder line
-    DrawTextStr(rt, L"An toàn tuyệt đối: Tự động hoàn tác sau 15 giây nếu không xác nhận.", fmtBadge_,
-                m.modeHintRect, Theme::TEXT_SECONDARY, alpha,
-                DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
-
-    // Bottom buttons: Khôi phục gốc + Áp dụng cài đặt
     const bool noMon = (mon == nullptr) || busy_;
     DrawSecondaryBtn(rt, m.restoreNativeBtnRect, L"Khôi phục gốc",
                      hover_.kind == HitKind::RestoreNativeBtn,
                      pressed_.kind == HitKind::RestoreNativeBtn,
                      noMon, alpha);
     DrawPrimaryBtn(rt, m.applyModeBtnRect,
-                   busy_ ? L"Đang áp dụng..." : L"Áp dụng cài đặt",
+                   busy_ ? L"Đang áp dụng..." : L"Áp dụng",
                    hover_.kind == HitKind::ApplyModeBtn,
                    pressed_.kind == HitKind::ApplyModeBtn,
                    noMon || selectedW_ == 0, alpha);
@@ -1615,9 +1552,9 @@ void DisplayView::RenderBlueprintPreviewCanvas(ID2D1RenderTarget* rt, const Layo
     const float canvasW = canvas.right - canvas.left;
     const float canvasH = canvas.bottom - canvas.top;
 
-    // Fit proportional physical monitor bezel nicely inside Blueprint canvas
-    const float availW = (std::max)(120.0f, canvasW - 56.0f);
-    const float availH = (std::max)(80.0f, canvasH - 76.0f);
+    // Fit proportional physical monitor bezel cleanly inside compact canvas with gap above caption pill
+    const float availW = (std::max)(110.0f, canvasW - 60.0f);
+    const float availH = (std::max)(40.0f, canvasH - 64.0f);
     float screenW = availW;
     float screenH = screenW / panelAspect;
     if (screenH > availH) {
@@ -1626,7 +1563,7 @@ void DisplayView::RenderBlueprintPreviewCanvas(ID2D1RenderTarget* rt, const Layo
     }
 
     const float cx = (canvas.left + canvas.right) * 0.5f;
-    const float monitorCenterY = canvas.top + 16.0f + availH * 0.5f;
+    const float monitorCenterY = canvas.top + 8.0f + availH * 0.5f;
     const D2D1_RECT_F screenRect = D2D1::RectF(
         std::floor(cx - screenW * 0.5f),
         std::floor(monitorCenterY - screenH * 0.5f),
@@ -1716,15 +1653,17 @@ void DisplayView::RenderBlueprintPreviewCanvas(ID2D1RenderTarget* rt, const Layo
                     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
     }
 
-    // Bottom caption pill inside canvas
+    // Centered compact caption pill neatly below monitor pedestal
     const std::wstring caption = std::to_wstring(selW) + L" × " + std::to_wstring(selH) +
                                  L"  •  " + std::to_wstring(selectedHz_) + L" Hz  •  " +
                                  ScalingShortLabel(selectedScaling_);
+    const float capW = (std::min)(280.0f, (canvas.right - canvas.left) - 40.0f);
+    const float capCx = (canvas.left + canvas.right) * 0.5f;
     const D2D1_RECT_F capPill = D2D1::RectF(
-        canvas.left + 20.0f,
-        canvas.bottom - 30.0f,
-        canvas.right - 20.0f,
-        canvas.bottom - 8.0f);
+        std::floor(capCx - capW * 0.5f),
+        canvas.bottom - 26.0f,
+        std::floor(capCx + capW * 0.5f),
+        canvas.bottom - 5.0f);
     FillRR(rt, capPill, 8.0f, Theme::BG_CARD_TOP, alpha * 0.94f);
     DrawRR(rt, capPill, 8.0f, Theme::BORDER_DEFAULT, alpha, 1.0f);
     DrawTextStr(rt, caption, fmtBadge_, capPill, Theme::TEXT_PRIMARY, alpha,
@@ -1734,15 +1673,15 @@ void DisplayView::RenderBlueprintPreviewCanvas(ID2D1RenderTarget* rt, const Layo
 void DisplayView::RenderResolutionTab(ID2D1RenderTarget* rt, const LayoutMetrics& m, float alpha) const {
     const DisplayMonitorInfo* mon = ActiveMonitor();
 
-    // LEFT COLUMN: VOLT Viewport Monitor
+    // TOP: Wide Centered Preview Card + Sticky Bottom Action Bar
     RenderViewportMonitorCard(rt, m, alpha);
 
-    // RIGHT COLUMN — Card 01: Độ phân giải
+    // COL 1: Độ phân giải (filter row + 1-column scrollable list)
     DrawCard(rt, m.resCardRect, Theme::RADIUS_CARD, alpha, false);
     DrawModuleHeader(rt, m.resCardRect.left + 14.0f, m.resCardRect.top + 10.0f,
-                     m.aspectPillRects[0].left - 8.0f, L"01", L"Độ phân giải", alpha);
+                     m.resCardRect.right - 14.0f, L"01", L"Độ phân giải", alpha);
 
-    // Aspect Filter Pills
+    // Aspect Filter Pills (full row directly under header)
     for (int i = 0; i < kAspectCount; ++i) {
         const D2D1_RECT_F& pr = m.aspectPillRects[static_cast<size_t>(i)];
         const bool active = (static_cast<int>(aspectFilter_) == i);
@@ -1757,14 +1696,7 @@ void DisplayView::RenderResolutionTab(ID2D1RenderTarget* rt, const LayoutMetrics
                     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
     }
 
-    if (brSolid_) {
-        brSolid_->SetColor(Theme::WithAlpha(Theme::DIVIDER_SOFT, alpha));
-        rt->DrawLine(D2D1::Point2F(m.resCardRect.left + 14.0f, m.resCardRect.top + 42.0f),
-                     D2D1::Point2F(m.resCardRect.right - 14.0f, m.resCardRect.top + 42.0f),
-                     brSolid_, 1.0f);
-    }
-
-    // Smooth-scrollable 3-column resolution grid (PushAxisAlignedClip ONLY, ZERO PushLayer)
+    // Smooth-scrollable 1-column resolution list (rounded 8px rows, ZERO PushLayer)
     rt->PushAxisAlignedClip(m.resGridViewport, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     if (!mon || filteredResIndices_.empty()) {
         DrawTextStr(rt, L"Không có độ phân giải phù hợp bộ lọc này.", fmtSmall_, m.resGridViewport,
@@ -1787,30 +1719,30 @@ void DisplayView::RenderResolutionTab(ID2D1RenderTarget* rt, const LayoutMetrics
             const D2D1_COLOR_F bd = isSel
                                         ? Theme::CARD_ON_BORDER
                                         : (hovered ? Theme::CARD_HOVER_BORDER : Theme::BORDER_DEFAULT);
-            FillRR(rt, cell, 9.0f, bg, alpha);
-            DrawRR(rt, cell, 9.0f, bd, alpha, isSel ? 1.35f : 1.0f);
+            FillRR(rt, cell, 8.0f, bg, alpha);
+            DrawRR(rt, cell, 8.0f, bd, alpha, isSel ? 1.3f : 1.0f);
             if (isSel) {
                 DrawActiveVerticalBar(rt, cell, alpha);
             }
 
-            const float textLeft = isSel ? (cell.left + 13.0f) : (cell.left + 10.0f);
-            const float rightReserve = isNative ? 44.0f : (isCurrent ? 22.0f : 10.0f);
+            const float textLeft = isSel ? (cell.left + 14.0f) : (cell.left + 12.0f);
+            const float rightReserve = isNative ? 46.0f : (isCurrent ? 68.0f : 12.0f);
             const std::wstring resStr = std::to_wstring(grp.width) + L" × " + std::to_wstring(grp.height);
 
             DrawTextStr(rt, resStr, fmtSmallSemi_,
                         D2D1::RectF(textLeft, cell.top, cell.right - rightReserve, cell.bottom),
                         isSel ? Theme::ACCENT_TEXT : Theme::TEXT_PRIMARY, alpha,
-                        (isNative || isSel || isCurrent) ? DWRITE_TEXT_ALIGNMENT_LEADING : DWRITE_TEXT_ALIGNMENT_CENTER,
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
                         DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
 
             if (isNative) {
-                const D2D1_RECT_F tagR = D2D1::RectF(cell.right - 40.0f, cell.top + 10.0f, cell.right - 7.0f, cell.bottom - 10.0f);
+                const D2D1_RECT_F tagR = D2D1::RectF(cell.right - 42.0f, cell.top + 7.0f, cell.right - 8.0f, cell.bottom - 7.0f);
                 FillRR(rt, tagR, 5.0f, Theme::STATUS_OK_BG, alpha);
                 DrawTextStr(rt, L"Gốc", fmtBadge_, tagR, Theme::STATUS_OK, alpha,
                             DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
             } else if (isCurrent && brSolid_) {
                 brSolid_->SetColor(Theme::WithAlpha(Theme::TURBO_DOT_ACTIVE, alpha));
-                rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cell.right - 13.0f, (cell.top + cell.bottom) * 0.5f), 3.0f, 3.0f), brSolid_);
+                rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cell.right - 14.0f, (cell.top + cell.bottom) * 0.5f), 3.0f, 3.0f), brSolid_);
             }
         }
     }
@@ -1825,18 +1757,17 @@ void DisplayView::RenderResolutionTab(ID2D1RenderTarget* rt, const LayoutMetrics
         FillRR(rt, m.resScrollThumb, 3.0f, thumbCol, alpha);
     }
 
-    // RIGHT COLUMN — Card 02: Tần số quét (Hz) (ALL real hardware Hz ascending min -> max)
+    // COL 2: Tần số quét (Hz) — Vertical Radio Stack
     DrawCard(rt, m.hzCardRect, Theme::RADIUS_CARD, alpha, false);
     const DisplayResolutionGroup* selGrp = SelectedResGroup();
     const size_t hzCount = selGrp ? selGrp->refreshRates.size() : 0;
 
-    const D2D1_RECT_F hzBadgeR = D2D1::RectF(m.hzCardRect.right - 156.0f, m.hzCardRect.top + 11.0f, m.hzCardRect.right - 14.0f, m.hzCardRect.top + 34.0f);
+    const D2D1_RECT_F hzBadgeR = D2D1::RectF(m.hzCardRect.right - 92.0f, m.hzCardRect.top + 11.0f, m.hzCardRect.right - 14.0f, m.hzCardRect.top + 34.0f);
     DrawModuleHeader(rt, m.hzCardRect.left + 14.0f, m.hzCardRect.top + 10.0f,
                      hzBadgeR.left - 8.0f, L"02", L"Tần số quét (Hz)", alpha);
 
-    const std::wstring hzBadge = std::to_wstring(hzCount) + L" mức phần cứng thật";
     FillRR(rt, hzBadgeR, 7.0f, Theme::HEADER_PILL_BG, alpha);
-    DrawTextStr(rt, hzBadge, fmtBadge_, hzBadgeR, Theme::HEADER_PILL_TEXT, alpha,
+    DrawTextStr(rt, std::to_wstring(hzCount) + L" mức thật", fmtBadge_, hzBadgeR, Theme::HEADER_PILL_TEXT, alpha,
                 DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
 
     if (brSolid_) {
@@ -1851,7 +1782,7 @@ void DisplayView::RenderResolutionTab(ID2D1RenderTarget* rt, const LayoutMetrics
         const bool isCurrentRes = (mon && selectedW_ == mon->currentW && selectedH_ == mon->currentH);
 
         for (size_t i = 0; i < m.hzPillRects.size() && i < selGrp->refreshRates.size(); ++i) {
-            const uint32_t hz = selGrp->refreshRates[i]; // Ascending: min -> max
+            const uint32_t hz = selGrp->refreshRates[i];
             const D2D1_RECT_F& pr = m.hzPillRects[i];
             const bool isSel = (hz == selectedHz_);
             const bool isMax = (hz == maxHzForRes);
@@ -1859,83 +1790,52 @@ void DisplayView::RenderResolutionTab(ID2D1RenderTarget* rt, const LayoutMetrics
             const bool hovered = (hover_.kind == HitKind::HzPill && hover_.index == static_cast<int>(i));
 
             const D2D1_COLOR_F bg = isSel
-                                        ? Theme::ACCENT_SOFT_BG
+                                        ? Theme::VERTICAL_BAR_ACTIVE
                                         : (hovered ? Theme::BG_SURFACE_HOVER : Theme::BG_CARD_TINT);
             const D2D1_COLOR_F bd = isSel
                                         ? Theme::VERTICAL_BAR_ACTIVE
                                         : (hovered ? Theme::CARD_HOVER_BORDER : Theme::BORDER_DEFAULT);
-            FillRR(rt, pr, 10.0f, bg, alpha);
-            DrawRR(rt, pr, 10.0f, bd, alpha, isSel ? 1.5f : 1.0f);
-            if (isSel) {
-                DrawActiveVerticalBar(rt, pr, alpha);
-            }
+            FillRR(rt, pr, 9.0f, bg, alpha);
+            DrawRR(rt, pr, 9.0f, bd, alpha, isSel ? 1.4f : 1.0f);
 
-            const std::wstring hzText = std::to_wstring(hz) + L" Hz";
-            const float inL = isSel ? (pr.left + 13.0f) : (pr.left + 11.0f);
-
-            if (!m.hzTwoRows) {
-                // Spacious 1-row tactile card (h = 64px): Bold Hz + "Tối đa" micro-pill top; emerald dot + "Đang dùng" / hint bottom
-                const float pillW = pr.right - pr.left;
-                const float maxTagW = (isMax && pillW >= 106.0f) ? 46.0f : 0.0f;
-                DrawTextStr(rt, hzText, fmtHzBig_,
-                            D2D1::RectF(inL, pr.top + 8.0f, pr.right - (maxTagW > 0.0f ? (maxTagW + 10.0f) : 8.0f), pr.top + 33.0f),
-                            isSel ? Theme::ACCENT_TEXT : Theme::TEXT_PRIMARY, alpha);
-
-                if (maxTagW > 0.0f) {
-                    const D2D1_RECT_F maxPill = D2D1::RectF(pr.right - maxTagW - 7.0f, pr.top + 10.0f, pr.right - 7.0f, pr.top + 28.0f);
-                    FillRR(rt, maxPill, 5.0f, isSel ? Theme::BG_CARD_TOP : Theme::HEADER_PILL_BG, alpha);
-                    DrawRR(rt, maxPill, 5.0f, Theme::HEADER_PILL_BORDER, alpha, 1.0f);
-                    DrawTextStr(rt, L"Tối đa", fmtBadge_, maxPill, Theme::HEADER_PILL_TEXT, alpha,
-                                DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
-                }
-
-                // Bottom micro-status line
-                const float subY = pr.top + 36.0f;
-                if (isActiveHw) {
-                    if (brSolid_) {
-                        brSolid_->SetColor(Theme::WithAlpha(Theme::TURBO_DOT_ACTIVE, alpha));
-                        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(inL + 3.5f, subY + 9.0f), 3.1f, 3.1f), brSolid_);
-                    }
-                    DrawTextStr(rt, L"Đang dùng", fmtBadge_,
-                                D2D1::RectF(inL + 10.0f, subY, pr.right - 7.0f, pr.bottom - 6.0f),
-                                Theme::STATUS_OK, alpha);
-                } else {
-                    DrawTextStr(rt, RefreshRateHintLabel(hz, maxHzForRes), fmtBadge_,
-                                D2D1::RectF(inL, subY, pr.right - 7.0f, pr.bottom - 6.0f),
-                                isSel ? Theme::ACCENT_TEXT : Theme::TEXT_MUTED, alpha);
-                }
+            const D2D1_COLOR_F fg = isSel ? Theme::TEXT_ON_ACCENT : Theme::TEXT_PRIMARY;
+            const std::wstring hzTxt = std::to_wstring(hz) + L" Hz";
+            const bool hasTag = isMax || isActiveHw;
+            if (hasTag && (pr.bottom - pr.top) >= 34.0f) {
+                DrawTextStr(rt, hzTxt, fmtSmallSemi_,
+                            D2D1::RectF(pr.left + 4.0f, pr.top + 3.0f, pr.right - 4.0f, pr.bottom - 14.0f),
+                            fg, alpha, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+                const std::wstring_view tag = isActiveHw ? L"Đang dùng" : L"Tối đa";
+                DrawTextStr(rt, tag, fmtBadge_,
+                            D2D1::RectF(pr.left + 4.0f, pr.bottom - 16.0f, pr.right - 4.0f, pr.bottom - 2.0f),
+                            isSel ? Theme::WithAlpha(Theme::TEXT_ON_ACCENT, 0.9f) : (isActiveHw ? Theme::STATUS_OK : Theme::HEADER_PILL_TEXT),
+                            alpha, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
             } else {
-                // Compact 2-row pill (6..12 real hardware rates)
-                float textStart = inL;
-                if (isActiveHw && brSolid_) {
-                    brSolid_->SetColor(Theme::WithAlpha(Theme::TURBO_DOT_ACTIVE, alpha));
-                    rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(textStart + 3.0f, (pr.top + pr.bottom) * 0.5f), 2.8f, 2.8f), brSolid_);
-                    textStart += 9.0f;
-                }
-                const float pillW = pr.right - pr.left;
-                const float maxTagW = (isMax && pillW >= 96.0f) ? 40.0f : 0.0f;
-                DrawTextStr(rt, hzText, fmtSmallSemi_,
-                            D2D1::RectF(textStart, pr.top, pr.right - (maxTagW > 0.0f ? (maxTagW + 8.0f) : 6.0f), pr.bottom),
-                            isSel ? Theme::ACCENT_TEXT : Theme::TEXT_PRIMARY, alpha);
-                if (maxTagW > 0.0f) {
-                    const D2D1_RECT_F maxPill = D2D1::RectF(pr.right - maxTagW - 5.0f, pr.top + 7.0f, pr.right - 5.0f, pr.bottom - 7.0f);
-                    FillRR(rt, maxPill, 5.0f, isSel ? Theme::BG_CARD_TOP : Theme::HEADER_PILL_BG, alpha);
-                    DrawTextStr(rt, L"Tối đa", fmtBadge_, maxPill, Theme::HEADER_PILL_TEXT, alpha,
-                                DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
-                }
+                DrawTextStr(rt, hzTxt, fmtSmallSemi_, pr, fg, alpha,
+                            DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
             }
         }
     } else {
-        DrawTextStr(rt, L"Chọn độ phân giải để xem tất cả tần số quét phần cứng thật.", fmtSmall_,
+        DrawTextStr(rt, L"Chọn độ phân giải để xem tất cả tần số quét thật.", fmtSmall_,
                     D2D1::RectF(m.hzCardRect.left + 16.0f, m.hzCardRect.top + 48.0f, m.hzCardRect.right - 16.0f, m.hzCardRect.bottom - 10.0f),
                     Theme::TEXT_MUTED, alpha);
     }
 
-    // RIGHT COLUMN — Card 03: Co giãn (GPU Scaling)
+    // Right Mid (44%): Tỷ lệ hiển thị — Segmented 3 horizontal buttons + explanation
     DrawCard(rt, m.scalingCardRect, Theme::RADIUS_CARD, alpha, false);
     DrawModuleHeader(rt, m.scalingCardRect.left + 14.0f, m.scalingCardRect.top + 10.0f,
-                     m.scalingCardRect.right - 14.0f, L"03", L"Co giãn (GPU Scaling)", alpha);
+                     m.scalingCardRect.right - 14.0f, L"03", L"Tỷ lệ hiển thị", alpha);
 
+    if (brSolid_) {
+        brSolid_->SetColor(Theme::WithAlpha(Theme::DIVIDER_SOFT, alpha));
+        rt->DrawLine(D2D1::Point2F(m.scalingCardRect.left + 14.0f, m.scalingCardRect.top + 41.0f),
+                     D2D1::Point2F(m.scalingCardRect.right - 14.0f, m.scalingCardRect.top + 41.0f),
+                     brSolid_, 1.0f);
+    }
+
+    constexpr std::array<std::wstring_view, 3> kSegLabels = {
+        L"Kéo đầy", L"Giữ tỷ lệ", L"1:1"
+    };
     for (int i = 0; i < kScalingCount; ++i) {
         const D2D1_RECT_F& sr = m.scalingBtnRects[static_cast<size_t>(i)];
         const bool active = (static_cast<int>(selectedScaling_) == i);
@@ -1943,26 +1843,72 @@ void DisplayView::RenderResolutionTab(ID2D1RenderTarget* rt, const LayoutMetrics
 
         const D2D1_COLOR_F bg = active
                                     ? Theme::ACCENT_SOFT_BG
-                                    : (hovered ? Theme::BG_SURFACE_HOVER : Theme::BG_SURFACE_SUBTLE);
+                                    : (hovered ? Theme::BG_SURFACE_HOVER : Theme::BG_CARD_TINT);
         const D2D1_COLOR_F bd = active
                                     ? Theme::VERTICAL_BAR_ACTIVE
                                     : (hovered ? Theme::BORDER_ACTIVE : Theme::BORDER_DEFAULT);
-        FillRR(rt, sr, 9.0f, bg, alpha);
-        DrawRR(rt, sr, 9.0f, bd, alpha, active ? 1.5f : 1.0f);
-        if (active) {
-            DrawActiveVerticalBar(rt, sr, alpha);
-        }
-        DrawTextStr(rt, ScalingShortLabel(static_cast<DisplayScalingMode>(i)), fmtSmallSemi_, sr,
-                    active ? Theme::ACCENT_TEXT : Theme::TEXT_SECONDARY, alpha,
+        FillRR(rt, sr, 8.0f, bg, alpha);
+        DrawRR(rt, sr, 8.0f, bd, alpha, active ? 1.4f : 1.0f);
+
+        DrawTextStr(rt, kSegLabels[static_cast<size_t>(i)], fmtSmallSemi_, sr,
+                    active ? Theme::ACCENT_TEXT : Theme::TEXT_PRIMARY, alpha,
                     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
     }
 
     DrawTextStr(rt, ScalingDescText(selectedScaling_), fmtSmall_, m.scalingDescRect,
                 Theme::TEXT_SECONDARY, alpha, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true);
+
+    // Right Bottom (44%): Compact Popular Game Resolutions Note Card
+    DrawCard(rt, m.quickResNoteRect, 12.0f, alpha, false);
+    DrawTextStr(rt, L"Độ phân giải game phổ biến", fmtBadge_,
+                D2D1::RectF(m.quickResNoteRect.left + 14.0f, m.quickResNoteRect.top + 8.0f, m.quickResNoteRect.right - 14.0f, m.quickResNoteRect.top + 26.0f),
+                Theme::HEADER_PILL_TEXT, alpha);
+    DrawTextStr(rt, L"•  1920×1080 (Full HD chuẩn)\n•  2560×1440 (2K sắc nét)   •   1280×1024 (4:3 thi đấu FPS)", fmtSmall_,
+                D2D1::RectF(m.quickResNoteRect.left + 14.0f, m.quickResNoteRect.top + 26.0f, m.quickResNoteRect.right - 14.0f, m.quickResNoteRect.bottom - 6.0f),
+                Theme::TEXT_SECONDARY, alpha, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
 }
 
 void DisplayView::RenderColorTab(ID2D1RenderTarget* rt, const LayoutMetrics& m, float alpha) const {
-    // ---- Left Card: 01 Tinh chỉnh màu sắc trực tiếp ----
+    // ---- TOP ROW (Full width): 4 Color Preset Cards side-by-side ----
+    for (int i = 0; i < kPresetCount; ++i) {
+        const D2D1_RECT_F& pr = m.presetCardRects[static_cast<size_t>(i)];
+        const bool active = (colorSettings_.presetIndex == i);
+        const bool hovered = (hover_.kind == HitKind::PresetCard && hover_.index == i);
+
+        const D2D1_COLOR_F bg = active
+                                    ? Theme::CARD_ON_TOP
+                                    : (hovered ? Theme::BG_SURFACE_HOVER : Theme::BG_CARD_TOP);
+        const D2D1_COLOR_F bd = active
+                                    ? Theme::VERTICAL_BAR_ACTIVE
+                                    : (hovered ? Theme::CARD_HOVER_BORDER : Theme::BORDER_DEFAULT);
+        FillRR(rt, pr, 12.0f, bg, alpha);
+        DrawRR(rt, pr, 12.0f, bd, alpha, active ? 1.5f : 1.0f);
+
+        const DisplayColorSettings presetCfg = DisplayEngine::GetPreset(i);
+        const D2D1_RECT_F swatchOuter = D2D1::RectF(pr.left + 12.0f, pr.top + 16.0f, pr.left + 44.0f, pr.top + 48.0f);
+        FillRR(rt, swatchOuter, 8.0f, ApplyLutToSwatch(Theme::ACCENT_PRIMARY, presetCfg), alpha);
+        FillRR(rt, D2D1::RectF(swatchOuter.left + 14.0f, swatchOuter.top + 4.0f, swatchOuter.right - 4.0f, swatchOuter.bottom - 4.0f),
+               5.0f, ApplyLutToSwatch(Theme::DISK_SEG_JUNK, presetCfg), alpha);
+        DrawRR(rt, swatchOuter, 8.0f, Theme::BORDER_DEFAULT, alpha, 1.0f);
+
+        const float tL = swatchOuter.right + 10.0f;
+        const float tR = active ? (pr.right - 68.0f) : (pr.right - 12.0f);
+        DrawTextStr(rt, DisplayEngine::GetPresetName(i), fmtBodySemi_,
+                    D2D1::RectF(tL, pr.top + 13.0f, tR, pr.top + 35.0f),
+                    active ? Theme::ACCENT_TEXT : Theme::TEXT_PRIMARY, alpha);
+        DrawTextStr(rt, PresetSubtitle(i), fmtBadge_,
+                    D2D1::RectF(pr.left + 12.0f, pr.top + 54.0f, pr.right - 12.0f, pr.bottom - 10.0f),
+                    Theme::TEXT_SECONDARY, alpha);
+
+        if (active) {
+            const D2D1_RECT_F actBadge = D2D1::RectF(pr.right - 64.0f, pr.top + 15.0f, pr.right - 10.0f, pr.top + 33.0f);
+            FillRR(rt, actBadge, 6.0f, Theme::STATUS_OK_BG, alpha);
+            DrawTextStr(rt, L"Đang bật", fmtBadge_, actBadge, Theme::STATUS_OK, alpha,
+                        DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+        }
+    }
+
+    // ---- BOTTOM LEFT (52%): 4 Sliders + 2 Action Buttons ----
     DrawCard(rt, m.colorLeftCardRect, Theme::RADIUS_CARD, alpha, false);
     DrawTechBrackets(rt, m.colorLeftCardRect, HasNonDefaultColor(), alpha);
 
@@ -1987,8 +1933,8 @@ void DisplayView::RenderColorTab(ID2D1RenderTarget* rt, const LayoutMetrics& m, 
 
     const std::array<std::wstring_view, kSliderCount> sliderTitles = {
         L"Gamma",
-        L"Độ sáng hiển thị",
-        L"Độ tương phản",
+        L"Độ sáng",
+        L"Tương phản",
         L"Nhiệt độ màu"
     };
     const std::array<std::wstring_view, kSliderCount> sliderHints = {
@@ -2012,13 +1958,13 @@ void DisplayView::RenderColorTab(ID2D1RenderTarget* rt, const LayoutMetrics& m, 
         const bool isHover = (hover_.kind == HitKind::ColorSlider && hover_.index == i);
 
         DrawTextStr(rt, sliderTitles[static_cast<size_t>(i)], fmtBodySemi_,
-                    D2D1::RectF(rowR.left, rowR.top + 2.0f, rowR.left + 165.0f, rowR.top + 24.0f),
+                    D2D1::RectF(rowR.left, rowR.top + 4.0f, rowR.left + 132.0f, rowR.top + 26.0f),
                     Theme::TEXT_PRIMARY, alpha);
         DrawTextStr(rt, sliderHints[static_cast<size_t>(i)], fmtBadge_,
-                    D2D1::RectF(rowR.left + 168.0f, rowR.top + 3.0f, rowR.right - 92.0f, rowR.top + 23.0f),
+                    D2D1::RectF(rowR.left + 134.0f, rowR.top + 5.0f, rowR.right - 92.0f, rowR.top + 25.0f),
                     Theme::TEXT_MUTED, alpha);
 
-        const D2D1_RECT_F valPill = D2D1::RectF(rowR.right - 84.0f, rowR.top + 2.0f, rowR.right, rowR.top + 23.0f);
+        const D2D1_RECT_F valPill = D2D1::RectF(rowR.right - 84.0f, rowR.top + 4.0f, rowR.right, rowR.top + 25.0f);
         FillRR(rt, valPill, 6.0f, (isDrag || isHover) ? Theme::ACCENT_SOFT_BG : Theme::BG_SURFACE_SUBTLE, alpha);
         DrawTextStr(rt, sliderReadouts[static_cast<size_t>(i)], fmtSmallSemi_, valPill,
                     (isDrag || isHover) ? Theme::ACCENT_TEXT : Theme::TEXT_PRIMARY, alpha,
@@ -2041,9 +1987,6 @@ void DisplayView::RenderColorTab(ID2D1RenderTarget* rt, const LayoutMetrics& m, 
         if (brSolid_) {
             brSolid_->SetColor(Theme::WithAlpha(Theme::TEXT_MUTED, 0.60f * alpha));
             rt->DrawLine(D2D1::Point2F(neutralX, trackR.top - 2.5f), D2D1::Point2F(neutralX, trackR.bottom + 2.5f), brSolid_, 1.2f);
-        }
-
-        if (brSolid_) {
             const float rThumb = (isDrag || isHover) ? 8.5f : 7.5f;
             if (isDrag || isHover) {
                 brSolid_->SetColor(Theme::WithAlpha(Theme::DISP_SLIDER_FILL, 0.18f * alpha));
@@ -2056,11 +1999,7 @@ void DisplayView::RenderColorTab(ID2D1RenderTarget* rt, const LayoutMetrics& m, 
         }
     }
 
-    // Live Color-Tone & Gamma LUT Curve Preview Panel
-    RenderColorToneAndLutPreview(rt, m.colorPreviewPanelRect, alpha);
-
-    // Bottom buttons: Đặt lại màu gốc + Lưu cấu hình màu
-    DrawSecondaryBtn(rt, m.resetColorBtnRect, L"Đặt lại màu gốc",
+    DrawSecondaryBtn(rt, m.resetColorBtnRect, L"Đặt lại gốc",
                      hover_.kind == HitKind::ResetColorBtn,
                      pressed_.kind == HitKind::ResetColorBtn,
                      busy_, alpha);
@@ -2069,10 +2008,10 @@ void DisplayView::RenderColorTab(ID2D1RenderTarget* rt, const LayoutMetrics& m, 
                    pressed_.kind == HitKind::SaveColorBtn,
                    busy_, alpha);
 
-    // ---- Right Card: 02 Hồ sơ màu nhanh ----
+    // ---- BOTTOM RIGHT (48%): Wide Color Swatch + LUT RGB Curve Preview + Anti-Blackout Line ----
     DrawCard(rt, m.colorRightCardRect, Theme::RADIUS_CARD, alpha, false);
     DrawModuleHeader(rt, m.colorRightCardRect.left + 16.0f, m.colorRightCardRect.top + 11.0f,
-                     m.colorRightCardRect.right - 16.0f, L"02", L"Hồ sơ màu nhanh", alpha);
+                     m.colorRightCardRect.right - 16.0f, L"02", L"Xem trước dải màu & Đường cong LUT (RGB)", alpha);
 
     if (brSolid_) {
         brSolid_->SetColor(Theme::WithAlpha(Theme::DIVIDER_SOFT, alpha));
@@ -2081,63 +2020,19 @@ void DisplayView::RenderColorTab(ID2D1RenderTarget* rt, const LayoutMetrics& m, 
                      brSolid_, 1.0f);
     }
 
-    for (int i = 0; i < kPresetCount; ++i) {
-        const D2D1_RECT_F& pr = m.presetCardRects[static_cast<size_t>(i)];
-        const bool active = (colorSettings_.presetIndex == i);
-        const bool hovered = (hover_.kind == HitKind::PresetCard && hover_.index == i);
+    RenderColorToneAndLutPreview(rt, m.colorPreviewPanelRect, alpha);
 
-        const D2D1_COLOR_F bg = active
-                                    ? Theme::CARD_ON_TOP
-                                    : (hovered ? Theme::BG_SURFACE_HOVER : Theme::BG_CARD_TINT);
-        const D2D1_COLOR_F bd = active
-                                    ? Theme::CARD_ON_BORDER
-                                    : (hovered ? Theme::CARD_HOVER_BORDER : Theme::BORDER_DEFAULT);
-        FillRR(rt, pr, 11.0f, bg, alpha);
-        DrawRR(rt, pr, 11.0f, bd, alpha, active ? 1.4f : 1.0f);
-        if (active) {
-            DrawActiveVerticalBar(rt, pr, alpha);
-        }
-
-        // Left visual tone swatch reflecting the preset's real LUT transformation
-        const DisplayColorSettings presetCfg = DisplayEngine::GetPreset(i);
-        const float swLeft = active ? (pr.left + 15.0f) : (pr.left + 12.0f);
-        const D2D1_RECT_F swatchOuter = D2D1::RectF(swLeft, pr.top + 13.0f, swLeft + 38.0f, pr.bottom - 13.0f);
-        const D2D1_COLOR_F swSky = ApplyLutToSwatch(Theme::ACCENT_PRIMARY, presetCfg);
-        const D2D1_COLOR_F swWarm = ApplyLutToSwatch(Theme::DISK_SEG_JUNK, presetCfg);
-        FillRR(rt, swatchOuter, 9.0f, swSky, alpha);
-        const D2D1_RECT_F swatchInner = D2D1::RectF(swatchOuter.left + 17.0f, swatchOuter.top + 4.0f, swatchOuter.right - 4.0f, swatchOuter.bottom - 4.0f);
-        FillRR(rt, swatchInner, 6.0f, swWarm, alpha);
-        DrawRR(rt, swatchOuter, 9.0f, Theme::BORDER_DEFAULT, alpha, 1.0f);
-
-        const float tL = swatchOuter.right + 12.0f;
-        const float tR = active ? (pr.right - 84.0f) : (pr.right - 12.0f);
-        DrawTextStr(rt, DisplayEngine::GetPresetName(i), fmtBodySemi_,
-                    D2D1::RectF(tL, pr.top + 11.0f, tR, pr.top + 33.0f),
-                    active ? Theme::ACCENT_TEXT : Theme::TEXT_PRIMARY, alpha);
-        DrawTextStr(rt, PresetSubtitle(i), fmtSmall_,
-                    D2D1::RectF(tL, pr.top + 33.0f, pr.right - 12.0f, pr.bottom - 9.0f),
-                    Theme::TEXT_SECONDARY, alpha);
-
-        if (active) {
-            const D2D1_RECT_F actBadge = D2D1::RectF(pr.right - 78.0f, pr.top + 12.0f, pr.right - 12.0f, pr.top + 32.0f);
-            FillRR(rt, actBadge, 6.0f, Theme::STATUS_OK_BG, alpha);
-            DrawTextStr(rt, L"Đang bật", fmtBadge_, actBadge, Theme::STATUS_OK, alpha,
-                        DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
-        }
-    }
-
-    // Bottom Safety Note Card
     const D2D1_RECT_F& sr = m.safetyNoteRect;
-    FillRR(rt, sr, 11.0f, Theme::STATUS_OK_BG, alpha);
-    DrawRR(rt, sr, 11.0f, Theme::BTN_OK_BORDER, alpha, 1.0f);
-    DrawShieldCheckIcon(rt, sr.left + 22.0f, sr.top + 23.0f, 18.0f, Theme::STATUS_OK, alpha);
+    FillRR(rt, sr, 9.0f, Theme::STATUS_OK_BG, alpha);
+    DrawRR(rt, sr, 9.0f, Theme::BTN_OK_BORDER, alpha, 1.0f);
+    DrawShieldCheckIcon(rt, sr.left + 20.0f, (sr.top + sr.bottom) * 0.5f, 16.0f, Theme::STATUS_OK, alpha);
     DrawTextStr(rt, L"Bảo vệ chống tối đen & hoàn tác LUT gốc 100%", fmtSmallSemi_,
-                D2D1::RectF(sr.left + 38.0f, sr.top + 11.0f, sr.right - 12.0f, sr.top + 29.0f),
+                D2D1::RectF(sr.left + 36.0f, sr.top + 7.0f, sr.right - 12.0f, sr.top + 25.0f),
                 Theme::STATUS_OK, alpha);
-    DrawTextStr(rt, L"Giới hạn sàn an toàn ngăn đen màn hình tuyệt đối. Nhấn \"Đặt lại màu gốc\" bất cứ lúc nào để khôi phục bảng màu ban đầu.",
+    DrawTextStr(rt, L"Giới hạn sàn an toàn ngăn đen màn hình. Nhấn \"Đặt lại gốc\" để về bảng màu ban đầu.",
                 fmtBadge_,
-                D2D1::RectF(sr.left + 38.0f, sr.top + 30.0f, sr.right - 12.0f, sr.bottom - 8.0f),
-                Theme::TEXT_SECONDARY, alpha, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true);
+                D2D1::RectF(sr.left + 36.0f, sr.top + 25.0f, sr.right - 12.0f, sr.bottom - 6.0f),
+                Theme::TEXT_SECONDARY, alpha, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
 }
 
 void DisplayView::RenderColorToneAndLutPreview(ID2D1RenderTarget* rt,

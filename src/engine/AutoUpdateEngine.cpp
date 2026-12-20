@@ -2345,6 +2345,7 @@ bool AutoUpdateEngine::ApplyUpdateAndRestart(const UpdateReleaseInfo& info,
 
 bool AutoUpdateEngine::RunGate5SelfTestSync(const std::string& mockBaseUrl,
                                             std::wstring& outReport) {
+    BackupManager::ScopedSuppressErrorLog suppressMockErrors;
     std::string report;
     report.reserve(4096);
     report += "VOLT Engine " + std::string(kVoltVersionString) + " — Wave 48 Official Repo & 3-Tier Auto-Update Gate 5 Self-Test\n";

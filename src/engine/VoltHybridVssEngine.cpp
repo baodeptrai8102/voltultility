@@ -3817,6 +3817,15 @@ std::vector<HybridRestorePoint> VoltHybridVssEngine::ListAllRestorePointsSync() 
                 continue;
             }
             pt.sha256Verified = VerifySnapshotIntegrityUnlocked(pt.id, nullptr);
+            if (!pt.sha256Verified) {
+                // Legacy snapshot created before Wave 52 (BCD binary verification schema).
+                if (pt.name.find(L"(Bản cũ)") == std::wstring::npos) {
+                    pt.name += L" (Bản cũ)";
+                }
+            } else if (VerifySnapshotIntegrityUnlocked(pt.id, nullptr, SnapshotVerifyMode::StrictWithBcdIfCaptured) == false &&
+                       pt.name.find(L"(Bản cũ)") == std::wstring::npos) {
+                pt.name += L" (Bản cũ)";
+            }
             if (pt.sizeBytes == 0) {
                 pt.sizeBytes = ComputeDirectorySizeBytes(snapDir);
             }
@@ -3979,7 +3988,10 @@ HybridOpResult VoltHybridVssEngine::RestoreBackupSync(const HybridRestorePoint& 
         res.failedChecks = 1;
         res.message = L"Bản sao lưu không đạt kiểm chứng toàn vẹn SHA-256 — đã dừng để bảo vệ máy.";
         res.detail = shaErr;
-        BackupManager::Instance().LogError("VoltHybridVss", "VerifySnapshotIntegrity", ERROR_CRC, WideToUtf8(shaErr));
+        static std::unordered_set<std::string> loggedBadSnapIds;
+        if (loggedBadSnapIds.insert(target.id).second) {
+            BackupManager::Instance().LogError("VoltHybridVss", "VerifySnapshotIntegrity", ERROR_CRC, WideToUtf8(shaErr));
+        }
         return res;
     }
     const bool bcdBinaryValid = isFull ? VerifySnapshotBcdBinaryUnlocked(snapDir) : false;

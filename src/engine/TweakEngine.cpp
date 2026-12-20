@@ -4794,10 +4794,51 @@ int QuerySingleActionState(const std::string& tweakId,
             const std::wstring subKey = a.subKey.empty()
                                             ? std::wstring(L"SYSTEM\\CurrentControlSet\\Control\\FileSystem")
                                             : a.subKey;
-            auto v = WinRegistry::ReadDword(a.hive, subKey, a.valueName);
-            if (!v.has_value() && ::_wcsicmp(a.valueName.c_str(), L"NtfsDisableDeleteNotify") == 0) {
-                v = WinRegistry::ReadDword(a.hive, subKey, L"DisableDeleteNotify");
+            if (::_wcsicmp(a.valueName.c_str(), L"NtfsDisableDeleteNotify") == 0) {
+                auto vNtfs = WinRegistry::ReadDword(a.hive, subKey, L"NtfsDisableDeleteNotify");
+                if (!vNtfs.has_value()) {
+                    vNtfs = WinRegistry::ReadDword(a.hive, subKey, L"DisableDeleteNotify");
+                }
+                auto vRefs = WinRegistry::ReadDword(a.hive, subKey, L"ReFsDisableDeleteNotify");
+                // Live fsutil query authoritative check when subprocess allowed (handles default absent=0).
+                if (!fastNoSubproc) {
+                    const CommandResult q = RunHidden(
+                        GetSystem32Tool(L"fsutil.exe"), L"behavior query DisableDeleteNotify", 5000);
+                    if (q.launched && !q.timedOut && q.exitCode == 0) {
+                        const std::string out = ToLowerAscii(q.stdoutText);
+                        auto parseZero = [&](const char* marker, bool& outFound, bool& outIsZero) {
+                            outFound = false;
+                            outIsZero = false;
+                            const size_t pos = out.find(marker);
+                            if (pos == std::string::npos) return;
+                            const size_t eq = out.find('=', pos);
+                            if (eq == std::string::npos) return;
+                            size_t p = eq + 1;
+                            while (p < out.size() && (out[p] == ' ' || out[p] == '\t')) ++p;
+                            if (p < out.size() && std::isdigit(static_cast<unsigned char>(out[p]))) {
+                                outFound = true;
+                                outIsZero = (out[p] == '0');
+                            }
+                        };
+                        bool ntfsFound = false, ntfsZero = false;
+                        bool refsFound = false, refsZero = false;
+                        parseZero("ntfs disabledeletenotify", ntfsFound, ntfsZero);
+                        parseZero("refs disabledeletenotify", refsFound, refsZero);
+                        if (ntfsFound) {
+                            const bool wantZero = (a.dwordApply == 0u);
+                            const bool matches = refsFound ? ((ntfsZero && refsZero) == wantZero) : (ntfsZero == wantZero);
+                            return matches ? 1 : 0;
+                        }
+                    }
+                }
+                const DWORD effNtfs = vNtfs.value_or(0u);
+                const DWORD effRefs = vRefs.value_or(0u);
+                if (a.dwordApply == 0u) {
+                    return (effNtfs == 0u && effRefs == 0u) ? 1 : 0;
+                }
+                return (effNtfs == a.dwordApply) ? 1 : 0;
             }
+            auto v = WinRegistry::ReadDword(a.hive, subKey, a.valueName);
             if (!v.has_value()) {
                 return 0;
             }
@@ -5922,7 +5963,7 @@ OpResult ExecuteSingleAction(const std::string& id,
             if (!ReadAcPowerIndex(subG, setG, curVal)) {
                 backup.LogError(id, "PowerCfgAc(Probe)", ERROR_NOT_SUPPORTED,
                                 "Power GUID not supported on active scheme: " + WideToUtf8(subCanon + L"/" + setCanon));
-                return {false, ERROR_NOT_SUPPORTED, L"Máy không hỗ trợ thông số nguồn này"};
+                return {false, ERROR_NOT_SUPPORTED, L"Máy không hỗ trợ thông số ẩn này"};
             }
             backup.RecordCustomOriginalOnce(origKey, std::to_string(curVal));
 
@@ -5983,7 +6024,7 @@ OpResult ExecuteSingleAction(const std::string& id,
             if (!ReadDcPowerIndex(subG, setG, curVal)) {
                 backup.LogError(id, "PowerCfgDc(Probe)", ERROR_NOT_SUPPORTED,
                                 "DC Power GUID not supported on active scheme: " + WideToUtf8(subCanon + L"/" + setCanon));
-                return {false, ERROR_NOT_SUPPORTED, L"Máy không hỗ trợ thông số nguồn này"};
+                return {false, ERROR_NOT_SUPPORTED, L"Máy không hỗ trợ thông số ẩn này"};
             }
             backup.RecordCustomOriginalOnce(origKey, std::to_string(curVal));
 
@@ -7489,10 +7530,17 @@ OpResult ExecuteSingleAction(const std::string& id,
                     }
                     DWORD chErr = ERROR_SUCCESS;
                     if (!ChangeNetAdapterStateByInstId(instId, DICS_DISABLE, chErr)) {
-                        if (started) {
+                        // Ghost/virtual Wi-Fi Direct adapters (VWIFIMP_WFD) can return 0xE000020B
+                        // (ERROR_NO_SUCH_DEVINST) even when enumerated; skip cleanly without failing.
+                        const bool isGhostWfd =
+                            ContainsAsciiNoCaseW(instId, L"vwifimp_wfd") &&
+                            (chErr == 0xE000020Bu || chErr == ERROR_ACCESS_DENIED);
+                        if (!isGhostWfd && started) {
                             lastErr = chErr;
                             ++stillStartedFailures;
                             backup.LogError(id, "SetupDiCallClassInstaller(DICS_DISABLE)", chErr, WideToUtf8(instId));
+                        } else if (isGhostWfd) {
+                            ++alreadyDisabled;
                         }
                         continue;
                     }

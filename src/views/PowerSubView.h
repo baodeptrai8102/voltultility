@@ -94,11 +94,11 @@ private:
         float contentHeight = 0.0f;
         float maxScroll = 0.0f;
 
-        // Block 01: Chế độ nguồn điện (2x2 presets)
+        // 2-Column Parallel Aero-Tech Layout (46% Left / 54% Right — no 01/02/03 stack!)
+        // Left Column (46%): Stacked System Plans list + 2x3 Auto-Timeout table
         D2D1_RECT_F block01Rect{};
         std::array<D2D1_RECT_F, kPresetCount> presetCards{};
 
-        // Block 02: Thời gian chờ màn hình & Chế độ ngủ (4 dropdowns)
         D2D1_RECT_F block02Rect{};
         float block02ColMidX = 0.0f;
         D2D1_RECT_F block02LeftHeader{};
@@ -106,9 +106,12 @@ private:
         std::array<D2D1_RECT_F, kDropdownCount> dropdownLabels{};
         std::array<D2D1_RECT_F, kDropdownCount> dropdownRects{};
 
-        // Block 03: Tăng tốc xung nhịp CPU (2x3 boost modes)
+        // Right Column (54%): Horizontal 6-step CPU Boost selector + Dynamic Explanation + Real Power Hint
         D2D1_RECT_F block03Rect{};
         std::array<D2D1_RECT_F, kBoostModeCount> boostCards{};
+        D2D1_RECT_F boostSliderTrack{};
+        D2D1_RECT_F boostExplainBox{};
+        D2D1_RECT_F powerHintStrip{};
 
         // Floating Dropdown Popup Menu (rendered outside scroll clip)
         D2D1_RECT_F popupRect{};

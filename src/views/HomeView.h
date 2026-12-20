@@ -13,6 +13,14 @@
 
 namespace volt {
 
+struct HomeDriveRowInfo {
+    wchar_t  letter     = L'C';
+    uint64_t totalBytes = 0;
+    uint64_t freeBytes  = 0;
+    uint64_t junkBytes  = 0;
+    int      usedPct    = 0;
+};
+
 struct HomeViewCallbacks {
     std::function<void(HomeMetricKind)> onSelectMetric;
     std::function<void(bool)> onToggleLive;
@@ -39,7 +47,7 @@ public:
     HomeView();
     ~HomeView() override;
 
-    // Public wiring & state updaters (used by MainWindow)
+    // Public wiring & state updaters (compatible with MainWindow)
     void SetCallbacks(HomeViewCallbacks cbs);
     void SetSnapshot(const HardwareSnapshot& snap);
     void SetHardwareInfo(const HardwareSnapshot& snap) { SetSnapshot(snap); }
@@ -59,6 +67,11 @@ public:
     void SetSelectedMetric(HomeMetricKind kind);
     HomeMetricKind GetSelectedMetric() const noexcept { return selectedMetric_; }
     void SetMetricSnapshot(const HomeLiveSample& sample, const MetricRingStats& ring);
+    void SetAllMetricSnapshots(const HomeLiveSample& sample,
+                               const MetricRingStats& cpuRing,
+                               const MetricRingStats& gpuRing,
+                               const MetricRingStats& ramRing,
+                               const MetricRingStats& pingRing);
     void SetPowerPlanState(const PowerPlanState& state);
     void SetFixedDrives(const std::vector<wchar_t>& drives, wchar_t selectedDrive);
     wchar_t GetSelectedDrive() const noexcept { return selectedDrive_; }
@@ -81,154 +94,134 @@ public:
     void DiscardDeviceResources() noexcept { OnDiscardDeviceResources(); }
 
 private:
-    static constexpr int kMaxDrivePills = 4;
+    static constexpr int kMaxDriveRows = 4;
 
     enum class HitKind : int {
         None = 0,
-        HeaderTurboPill,
-        MetricTab,
         LiveTogglePill,
-        PerfAuditBtn,
-        PerfActionBtn,
-        PerfRerunBtn,
-        PerfCloseBtn,
-        QuickAction,
-        PowerPlanCard,
-        DrivePill,
-        DiskCleanBtn,
-        OpenPartitionsBtn,
-        StatusTweaksChip,
-        StatusRestoreChip,
-        StatusShutdownChip,
-        CheckUpdatesBtn,
-        OpenDiscordBtn,
-        OpenLegalBtn
+        KpiCard,
+        OpenTweaksBtn,
+        StatusRestoreRow,
+        StatusShutdownRow,
+        DriveRow,
+        DriveCleanBtn,
+        OpenPartitionsLink,
+        PowerPlanRow,
+        QuickActionBtn,
+        LinkUpdate,
+        LinkDiscord,
+        LinkLegal
     };
 
     struct HitResult {
-        HitKind kind = HitKind::None;
-        int index = -1;
+        HitKind kind  = HitKind::None;
+        int     index = -1;
+        bool operator==(const HitResult& o) const noexcept { return kind == o.kind && index == o.index; }
+        bool operator!=(const HitResult& o) const noexcept { return !(*this == o); }
     };
 
     struct LayoutMetrics {
+        // Compact header line
         D2D1_RECT_F headerRect{};
-        D2D1_RECT_F headerTurboPill{};
-        D2D1_RECT_F headerOsPill{};
-
-        // Left Column (w = 650px): L1 Live Perf, L2 Quick Actions, L3 Power Plans
-        D2D1_RECT_F l1Card{};
-        std::array<D2D1_RECT_F, 4> metricTabRects{};
         D2D1_RECT_F liveToggleRect{};
-        D2D1_RECT_F perfAuditBtn{};
-        D2D1_RECT_F perfOverlayRect{};
-        D2D1_RECT_F perfCloseBtn{};
-        D2D1_RECT_F perfActionBtn{};
-        D2D1_RECT_F perfRerunBtn{};
-        D2D1_RECT_F chartPlotRect{};
 
-        D2D1_RECT_F l2Card{};
-        std::array<D2D1_RECT_F, 4> quickActionRects{};
+        // Tier 1: 4 equal KPI sparkline cards (CPU | GPU | RAM | Mạng)
+        std::array<D2D1_RECT_F, 4> kpiCards{};
 
-        D2D1_RECT_F l3Card{};
-        std::array<D2D1_RECT_F, 4> powerPlanRects{};
+        // Tier 2: 3 balanced columns (34% | 33% | 33%)
+        D2D1_RECT_F statusCard{};
+        std::array<D2D1_RECT_F, 4> statusRows{};
+        D2D1_RECT_F openTweaksBtn{};
 
-        // Right Column (w = 428px): R1 Disk Breakdown, R2 OS & Status, R3 Updates & Community
-        D2D1_RECT_F r1Card{};
-        int drivePillCount = 0;
-        std::array<D2D1_RECT_F, kMaxDrivePills> drivePillRects{};
-        D2D1_RECT_F diskCleanBtn{};
-        D2D1_RECT_F diskBarRect{};
-        D2D1_RECT_F diskInfoFreeBox{};
-        D2D1_RECT_F diskInfoCleanBox{};
-        D2D1_RECT_F diskPartitionsBtn{};
+        D2D1_RECT_F drivesCard{};
+        D2D1_RECT_F openPartitionsLink{};
+        int driveRowCount = 0;
+        std::array<D2D1_RECT_F, kMaxDriveRows> driveRows{};
+        std::array<D2D1_RECT_F, kMaxDriveRows> driveCleanBtns{};
 
-        D2D1_RECT_F r2Card{};
-        D2D1_RECT_F statusTweaksChip{};
-        D2D1_RECT_F statusRestoreChip{};
-        D2D1_RECT_F statusShutdownChip{};
+        D2D1_RECT_F powerCard{};
+        std::array<D2D1_RECT_F, 4> powerRows{};
 
-        D2D1_RECT_F r3Card{};
-        D2D1_RECT_F openLegalBtn{};
-        D2D1_RECT_F checkUpdatesBtn{};
-        D2D1_RECT_F openDiscordBtn{};
+        // Tier 3: Horizontal quick strip + compact right info strip
+        D2D1_RECT_F tier3LeftCard{};
+        std::array<D2D1_RECT_F, 4> quickBtns{};
+        D2D1_RECT_F tier3RightCard{};
+        D2D1_RECT_F linkUpdate{};
+        D2D1_RECT_F linkDiscord{};
+        D2D1_RECT_F linkLegal{};
     };
 
     LayoutMetrics ComputeLayout(const D2D1_RECT_F& bounds) const noexcept;
-    HitResult HitTest(float x, float y, const LayoutMetrics& m) const noexcept;
+    HitResult     HitTest(float x, float y, const LayoutMetrics& m) const noexcept;
+    void          RefreshDriveRowSpaces();
 
     void EnsureCachedResources(const UiResources& ui) const noexcept;
-    void RebuildSplineGeometryIfNeeded(ID2D1Factory* factory, const D2D1_RECT_F& plotRect) const noexcept;
     void ReleaseCachedResources() noexcept;
-    void RebuildHeaderStrings();
+    void DrawAeroCard(const UiResources& ui, const D2D1_RECT_F& rect, float radius = 14.0f) const noexcept;
+    void DrawSparkline(const UiResources& ui,
+                       const D2D1_RECT_F& plotRect,
+                       const MetricRingStats& ring,
+                       float maxVal,
+                       const D2D1_COLOR_F& lineColor,
+                       const D2D1_COLOR_F& fillColor) const noexcept;
 
     void RenderHeader(const UiResources& ui, const LayoutMetrics& m) const;
-    void RenderL1Performance(const UiResources& ui, const LayoutMetrics& m) const;
-    void RenderL2QuickActions(const UiResources& ui, const LayoutMetrics& m) const;
-    void RenderL3PowerPlans(const UiResources& ui, const LayoutMetrics& m) const;
-    void RenderR1Disk(const UiResources& ui, const LayoutMetrics& m) const;
-    void RenderR2OsStatus(const UiResources& ui, const LayoutMetrics& m) const;
-    void RenderR3Updates(const UiResources& ui, const LayoutMetrics& m) const;
+    void RenderTier1Kpis(const UiResources& ui, const LayoutMetrics& m) const;
+    void RenderTier2StatusCard(const UiResources& ui, const LayoutMetrics& m) const;
+    void RenderTier2DrivesCard(const UiResources& ui, const LayoutMetrics& m) const;
+    void RenderTier2PowerCard(const UiResources& ui, const LayoutMetrics& m) const;
+    void RenderTier3Strip(const UiResources& ui, const LayoutMetrics& m) const;
 
     HomeViewCallbacks cbs_{};
-    HardwareSnapshot snap_{};
-    std::wstring hwSummaryLine_;
-    std::wstring osShortBadge_;
-    std::wstring osNameDisplay_;
-    std::wstring osBuildDisplay_;
-    int enabledTweaks_ = 0;
-    int totalTweaks_ = 173;
-    int restorePointCount_ = 0;
-    bool turboActive_ = false;
+    HardwareSnapshot  snap_{};
+    std::wstring      osNameDisplay_;
+    std::wstring      osBuildDisplay_;
+    int               enabledTweaks_     = 0;
+    int               totalTweaks_       = 173;
+    int               restorePointCount_ = 0;
+    bool              turboActive_       = false;
 
-    bool liveEnabled_ = true;
-    HomeMetricKind selectedMetric_ = HomeMetricKind::Cpu;
-    HomeLiveSample latestSample_{};
-    MetricRingStats ringStats_{};
-    PowerPlanState powerState_{};
+    bool                           liveEnabled_    = true;
+    HomeMetricKind                 selectedMetric_ = HomeMetricKind::Cpu;
+    HomeLiveSample                 latestSample_{};
+    std::array<MetricRingStats, 4> rings_{};
+    double                         ramUsedGB_      = 0.0;
+    double                         ramTotalGB_     = 0.0;
+    uint32_t                       totalProcs_     = 0;
+    PowerPlanState                 powerState_{};
 
-    std::vector<wchar_t> fixedDrives_{L'C'};
-    wchar_t selectedDrive_ = L'C';
-    DiskBreakdownResult diskBreakdown_{};
-    bool diskScanning_ = true;
-    uint64_t lastCleanedEpochSec_ = 0;
-    bool cleanReminderDue_ = false;
-    std::wstring busyActionLabel_;
-    bool shutdownActive_ = false;
-    std::wstring shutdownShortLabel_ = L"Chưa hẹn";
-    PerfDiagnosisReport perfReport_{};
-    bool hasPerfReport_ = false;
-    bool perfAuditing_ = false;
-    bool perfPanelOpen_ = false;
+    std::vector<wchar_t>          fixedDrives_{L'C'};
+    std::vector<HomeDriveRowInfo> driveRows_;
+    wchar_t                       selectedDrive_  = L'C';
+    DiskBreakdownResult           diskBreakdown_{};
+    bool                          diskScanning_   = false;
+    uint64_t                      lastCleanedEpochSec_ = 0;
+    bool                          cleanReminderDue_    = false;
+    std::wstring                  busyActionLabel_;
+    bool                          shutdownActive_      = false;
+    std::wstring                  shutdownShortLabel_  = L"Chưa đặt";
+    PerfDiagnosisReport           perfReport_{};
+    bool                          hasPerfReport_       = false;
+    bool                          perfAuditing_        = false;
 
     HitResult hover_{};
     HitResult pressed_{};
 
-    // Cached D2D / DWrite resources (ZERO per-frame allocations!)
-    mutable bool brushesReady_ = false;
-    mutable bool splineDirty_ = true;
-    mutable D2D1_RECT_F cachedSplinePlotRect_{};
-    mutable D2D1_POINT_2F cachedSplineEndPt_{};
-    mutable bool hasSplineEndPt_ = false;
-    mutable float cachedSplineYMax_ = 100.0f;
-
-    mutable ID2D1StrokeStyle* roundStrokeStyle_ = nullptr;
-    mutable ID2D1PathGeometry* splineLineGeo_ = nullptr;
-    mutable ID2D1PathGeometry* splineAreaGeo_ = nullptr;
-    mutable ID2D1PathGeometry* discordClydeGeo_ = nullptr;
-    mutable float discordLabelWidth_ = 100.0f;
-
-    mutable IDWriteTextFormat* fontHeader20Bold_ = nullptr;
-    mutable IDWriteTextFormat* fontCardHead145Bold_ = nullptr;
-    mutable IDWriteTextFormat* fontMetric26Bold_ = nullptr;
-    mutable IDWriteTextFormat* fontMetric22Bold_ = nullptr;
-    mutable IDWriteTextFormat* fontBtn12Semi_ = nullptr;
-    mutable IDWriteTextFormat* fontMicro105_ = nullptr;
-
-    mutable ID2D1LinearGradientBrush* brCardBg_ = nullptr;
-    mutable ID2D1LinearGradientBrush* brCardOn_ = nullptr;
-    mutable ID2D1LinearGradientBrush* brIceBtn_ = nullptr;
-    mutable ID2D1LinearGradientBrush* brIceBtnHover_ = nullptr;
-    mutable ID2D1LinearGradientBrush* brGraphFill_ = nullptr;
+    mutable IDWriteFactory*    cachedDw_        = nullptr;
+    mutable ID2D1Factory*      cachedFactory_   = nullptr;
+    mutable ID2D1StrokeStyle*  roundStroke_     = nullptr;
+    mutable ID2D1PathGeometry* geoFooterUpdate_ = nullptr;
+    mutable ID2D1PathGeometry* geoFooterDiscord_ = nullptr;
+    mutable ID2D1PathGeometry* geoFooterLegal_  = nullptr;
+    mutable IDWriteTextFormat* fontPageTitle_   = nullptr;
+    mutable IDWriteTextFormat* fontCardTitle_   = nullptr;
+    mutable IDWriteTextFormat* fontKpiLabel_    = nullptr;
+    mutable IDWriteTextFormat* fontKpiVal_      = nullptr;
+    mutable IDWriteTextFormat* fontKpiSub_      = nullptr;
+    mutable IDWriteTextFormat* fontBody_        = nullptr;
+    mutable IDWriteTextFormat* fontBodySemi_    = nullptr;
+    mutable IDWriteTextFormat* fontSmall_       = nullptr;
+    mutable IDWriteTextFormat* fontMicro_       = nullptr;
 };
 
 } // namespace volt

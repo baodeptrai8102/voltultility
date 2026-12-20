@@ -42,24 +42,24 @@ struct PresetMeta {
 
 constexpr std::array<PresetMeta, 4> kPresets = {{
     {
-        PowerPlanPreset::UltimatePerformance,
-        L"Sora Hiệu năng tối đa",
-        L"Mở khóa toàn bộ hiệu năng CPU/GPU & giảm trễ tối đa."
-    },
-    {
-        PowerPlanPreset::HighPerformance,
-        L"Hiệu năng cao",
-        L"Ưu tiên tốc độ xử lý cao khi chơi game và làm việc nặng."
+        PowerPlanPreset::PowerSaver,
+        L"Tiết kiệm điện",
+        L"Hạ xung nhịp và kéo dài thời lượng pin."
     },
     {
         PowerPlanPreset::Balanced,
         L"Cân bằng",
-        L"Tự động cân đối mượt mà giữa hiệu năng và điện năng."
+        L"Tự động điều chỉnh hiệu năng theo tải."
     },
     {
-        PowerPlanPreset::PowerSaver,
-        L"Tiết kiệm điện",
-        L"Hạ xung nhịp và tắt tăng tốc để kéo dài thời lượng pin."
+        PowerPlanPreset::HighPerformance,
+        L"Hiệu năng cao",
+        L"Ưu tiên tốc độ cao khi chơi game & làm việc."
+    },
+    {
+        PowerPlanPreset::UltimatePerformance,
+        L"Hiệu năng tối đa",
+        L"Mở khóa tối đa hiệu năng CPU & giảm độ trễ."
     }
 }};
 
@@ -690,119 +690,113 @@ PowerSubView::LayoutMetrics PowerSubView::ComputeLayout(const D2D1_RECT_F& conte
     const float y0 = contentBounds.top;
     const float y1 = contentBounds.bottom;
 
-    // 1. Fixed Top Header (h = 52px)
-    m.headerRect = D2D1::RectF(x0, y0, x1, y0 + kHeaderH);
+    // 1. Single-Line Top Header (h = 46px): Title + Pill | Create Ultimate & Open Windows
+    m.headerRect = D2D1::RectF(x0, y0, x1, y0 + 46.0f);
     {
         const float btnH = 34.0f;
-        const float btnTop = y0 + (kHeaderH - btnH) * 0.5f;
-        const float optW = 104.0f;
-        const float ultW = 196.0f;
+        const float btnTop = y0 + (46.0f - btnH) * 0.5f;
+        const float optW = 114.0f;
+        const float ultW = 152.0f;
         const float gap = 8.0f;
         m.btnOpenOptions = D2D1::RectF(x1 - optW, btnTop, x1, btnTop + btnH);
         m.btnCreateUltimate = D2D1::RectF(m.btnOpenOptions.left - gap - ultW, btnTop,
                                           m.btnOpenOptions.left - gap, btnTop + btnH);
     }
 
-    // 2. Scrollable Viewport below header (strictly bounded within contentBounds)
-    const float vpTop = m.headerRect.bottom + kHeaderBodyGap;
-    const float vpBot = (std::max)(vpTop + 1.0f, y1);
-    const float contentRight = (std::max)(x0 + 240.0f, x1 - kScrollbarLaneW);
+    // 2. Non-overlapping 2-Column Parallel Body (46% Left / 54% Right)
+    const float vpTop = m.headerRect.bottom + 12.0f;
+    const float vpBot = (std::max)(vpTop + 200.0f, y1 - 4.0f);
+    const float contentRight = x1;
     m.scrollViewport = D2D1::RectF(x0, vpTop, contentRight, vpBot);
 
-    const float scrollY = scroll_.CurrentY();
-    const float cardX0 = x0 + 2.0f;
-    const float cardX1 = contentRight - 2.0f;
-    float curY = vpTop - scrollY + 2.0f;
+    const float colGap = 14.0f;
+    const float fullW = (std::max)(480.0f, contentRight - x0);
+    const float leftW = std::floor((fullW - colGap) * 0.46f);
+    const float bodyH = (std::max)(340.0f, vpBot - vpTop);
 
-    // Block 01: Chế độ nguồn điện (2x2 presets)
+    // Left Column (46%): Card 1 System Power Plans (4 unified rows) + Card 2 Auto-Timeout Table (2x3)
+    const float planCardH = (std::clamp)(std::floor(bodyH * 0.57f), 258.0f, 304.0f);
+    m.block01Rect = D2D1::RectF(x0, vpTop, x0 + leftW, vpTop + planCardH);
     {
-        const float b01H = kBlockHeaderH + 8.0f + 2.0f * kPresetCardH + kPresetGap + kBlockPadBot;
-        m.block01Rect = D2D1::RectF(cardX0, curY, cardX1, curY + b01H);
-
-        const float gx0 = cardX0 + kBlockPadX;
-        const float gx1 = cardX1 - kBlockPadX;
-        const float colW = (std::max)(100.0f, (gx1 - gx0 - kPresetGap) * 0.5f);
-        const float gy0 = curY + kBlockHeaderH + 8.0f;
+        const float listTop = m.block01Rect.top + 46.0f;
+        const float listBot = m.block01Rect.bottom - 8.0f;
+        const float rowH = (std::max)(48.0f, (listBot - listTop) / static_cast<float>(kPresetCount));
         for (int i = 0; i < kPresetCount; ++i) {
-            const int row = i / 2;
-            const int col = i % 2;
-            const float cx = gx0 + static_cast<float>(col) * (colW + kPresetGap);
-            const float cy = gy0 + static_cast<float>(row) * (kPresetCardH + kPresetGap);
-            m.presetCards[static_cast<size_t>(i)] = D2D1::RectF(cx, cy, cx + colW, cy + kPresetCardH);
+            const float ry = listTop + static_cast<float>(i) * rowH;
+            m.presetCards[static_cast<size_t>(i)] = D2D1::RectF(
+                m.block01Rect.left + 1.0f,
+                ry,
+                m.block01Rect.right - 1.0f,
+                ry + rowH);
         }
-        curY += b01H + kBlockGap;
     }
 
-    // Block 02: Thời gian chờ màn hình & Chế độ ngủ (2 balanced columns, 4 dropdowns)
+    const float timeTop = m.block01Rect.bottom + colGap;
+    m.block02Rect = D2D1::RectF(x0, timeTop, x0 + leftW, vpBot);
     {
-        const float b02H = kBlockHeaderH + 10.0f + 22.0f + 18.0f + kDropdownH + kBlockPadBot + 6.0f;
-        m.block02Rect = D2D1::RectF(cardX0, curY, cardX1, curY + b02H);
+        const float tx0 = m.block02Rect.left + 14.0f;
+        const float tx1 = m.block02Rect.right - 14.0f;
+        const float labelColW = (std::clamp)(std::floor((tx1 - tx0) * 0.34f), 96.0f, 128.0f);
+        const float ddAreaW = (tx1 - tx0) - labelColW - 12.0f;
+        const float ddW = (std::max)(78.0f, (ddAreaW - 10.0f) * 0.5f);
+        const float colDcX = tx0 + labelColW + 6.0f;
+        const float colAcX = colDcX + ddW + 10.0f;
+        m.block02ColMidX = colAcX - 5.0f;
 
-        const float ix0 = cardX0 + kBlockPadX;
-        const float ix1 = cardX1 - kBlockPadX;
-        const float midGap = 24.0f;
-        const float halfW = (std::max)(120.0f, (ix1 - ix0 - midGap) * 0.5f);
-        m.block02ColMidX = ix0 + halfW + midGap * 0.5f;
+        const float hdrTop = m.block02Rect.top + 46.0f;
+        m.block02LeftHeader  = D2D1::RectF(colDcX, hdrTop, colDcX + ddW, hdrTop + 20.0f);
+        m.block02RightHeader = D2D1::RectF(colAcX, hdrTop, tx1, hdrTop + 20.0f);
 
-        const float colHdrTop = curY + kBlockHeaderH + 8.0f;
-        m.block02LeftHeader = D2D1::RectF(ix0, colHdrTop, ix0 + halfW, colHdrTop + 22.0f);
-        m.block02RightHeader = D2D1::RectF(ix1 - halfW, colHdrTop, ix1, colHdrTop + 22.0f);
+        const float row0Top = hdrTop + 26.0f;
+        const float availRowsH = (std::max)(88.0f, m.block02Rect.bottom - 12.0f - row0Top);
+        const float rowPitch = (std::max)(44.0f, availRowsH * 0.5f);
+        const float ddH = (std::min)(36.0f, rowPitch - 8.0f);
 
-        const float lblTop = colHdrTop + 26.0f;
-        const float ddTop = lblTop + 18.0f;
-        const float ddGap = 10.0f;
-        const float ddW = (std::max)(60.0f, (halfW - ddGap) * 0.5f);
+        // Row 0: Tắt màn hình (0=DC, 1=AC)
+        const float r0DdY = row0Top + (rowPitch - ddH) * 0.5f;
+        m.dropdownLabels[0] = D2D1::RectF(tx0, row0Top, colDcX - 6.0f, row0Top + rowPitch);
+        m.dropdownRects[0]  = D2D1::RectF(colDcX, r0DdY, colDcX + ddW, r0DdY + ddH);
+        m.dropdownLabels[1] = D2D1::RectF(colAcX, hdrTop, tx1, hdrTop + 20.0f);
+        m.dropdownRects[1]  = D2D1::RectF(colAcX, r0DdY, tx1, r0DdY + ddH);
 
-        // Left: Tắt màn hình (0=DC, 1=AC)
-        m.dropdownLabels[0] = D2D1::RectF(ix0, lblTop, ix0 + ddW, ddTop);
-        m.dropdownRects[0]  = D2D1::RectF(ix0, ddTop, ix0 + ddW, ddTop + kDropdownH);
-        m.dropdownLabels[1] = D2D1::RectF(ix0 + ddW + ddGap, lblTop, ix0 + halfW, ddTop);
-        m.dropdownRects[1]  = D2D1::RectF(ix0 + ddW + ddGap, ddTop, ix0 + halfW, ddTop + kDropdownH);
-
-        // Right: Chế độ ngủ (2=DC, 3=AC)
-        const float rx0 = ix1 - halfW;
-        m.dropdownLabels[2] = D2D1::RectF(rx0, lblTop, rx0 + ddW, ddTop);
-        m.dropdownRects[2]  = D2D1::RectF(rx0, ddTop, rx0 + ddW, ddTop + kDropdownH);
-        m.dropdownLabels[3] = D2D1::RectF(rx0 + ddW + ddGap, lblTop, ix1, ddTop);
-        m.dropdownRects[3]  = D2D1::RectF(rx0 + ddW + ddGap, ddTop, ix1, ddTop + kDropdownH);
-
-        curY += b02H + kBlockGap;
+        // Row 1: Chế độ ngủ (2=DC, 3=AC)
+        const float row1Top = row0Top + rowPitch;
+        const float r1DdY = row1Top + (rowPitch - ddH) * 0.5f;
+        m.dropdownLabels[2] = D2D1::RectF(tx0, row1Top, colDcX - 6.0f, row1Top + rowPitch);
+        m.dropdownRects[2]  = D2D1::RectF(colDcX, r1DdY, colDcX + ddW, r1DdY + ddH);
+        m.dropdownLabels[3] = D2D1::RectF(colDcX, hdrTop, colDcX + ddW, hdrTop + 20.0f);
+        m.dropdownRects[3]  = D2D1::RectF(colAcX, r1DdY, tx1, r1DdY + ddH);
     }
 
-    // Block 03: Tăng tốc xung nhịp CPU (2 cols x 3 rows, modes 0..5)
+    // Right Column (54%): Horizontal 6-Step CPU Boost Selector + Dynamic Explanation Box + Real AC/DC Hint Strip
+    const float rx0 = m.block01Rect.right + colGap;
+    m.block03Rect = D2D1::RectF(rx0, vpTop, contentRight, vpBot);
     {
-        const float b03H = kBlockHeaderH + 8.0f + 3.0f * kBoostCardH + 2.0f * kBoostGap + kBlockPadBot;
-        m.block03Rect = D2D1::RectF(cardX0, curY, cardX1, curY + b03H);
+        const float ix0 = m.block03Rect.left + 18.0f;
+        const float ix1 = m.block03Rect.right - 18.0f;
+        const float innerW = (std::max)(260.0f, ix1 - ix0);
 
-        const float gx0 = cardX0 + kBlockPadX;
-        const float gx1 = cardX1 - kBlockPadX;
-        const float colW = (std::max)(100.0f, (gx1 - gx0 - kBoostGap) * 0.5f);
-        const float gy0 = curY + kBlockHeaderH + 8.0f;
+        const float stepsTop = m.block03Rect.top + 66.0f;
+        const float stepH = 66.0f;
+        const float stepGap = 8.0f;
+        const float stepW = (innerW - stepGap * static_cast<float>(kBoostModeCount - 1)) / static_cast<float>(kBoostModeCount);
+        m.boostSliderTrack = D2D1::RectF(ix0 + stepW * 0.5f, stepsTop + 18.0f, ix1 - stepW * 0.5f, stepsTop + 22.0f);
         for (int i = 0; i < kBoostModeCount; ++i) {
-            const int row = i / 2;
-            const int col = i % 2;
-            const float cx = gx0 + static_cast<float>(col) * (colW + kBoostGap);
-            const float cy = gy0 + static_cast<float>(row) * (kBoostCardH + kBoostGap);
-            m.boostCards[static_cast<size_t>(i)] = D2D1::RectF(cx, cy, cx + colW, cy + kBoostCardH);
+            const float sx = ix0 + static_cast<float>(i) * (stepW + stepGap);
+            const float sr = (i == kBoostModeCount - 1) ? ix1 : (sx + stepW);
+            m.boostCards[static_cast<size_t>(i)] = D2D1::RectF(sx, stepsTop, sr, stepsTop + stepH);
         }
-        curY += b03H;
+
+        const float hintH = 54.0f;
+        m.powerHintStrip = D2D1::RectF(ix0, m.block03Rect.bottom - 16.0f - hintH, ix1, m.block03Rect.bottom - 16.0f);
+        m.boostExplainBox = D2D1::RectF(ix0, stepsTop + stepH + 18.0f, ix1, m.powerHintStrip.top - 14.0f);
     }
 
-    // Total scroll height
-    const float vpH = (std::max)(1.0f, vpBot - vpTop);
-    m.contentHeight = (curY + scrollY - vpTop) + kBottomScrollPad;
-    m.maxScroll = (std::max)(0.0f, m.contentHeight - vpH);
-
-    // Scrollbar metrics
-    m.scrollTrack = D2D1::RectF(x1 - kScrollbarLaneW + 3.0f, vpTop + 4.0f, x1 - 1.0f, vpBot - 4.0f);
-    if (m.maxScroll > 0.5f) {
-        const float trackH = (std::max)(20.0f, m.scrollTrack.bottom - m.scrollTrack.top);
-        const float visRatio = (std::clamp)(vpH / (std::max)(vpH, m.contentHeight), 0.16f, 1.0f);
-        const float thumbH = (std::max)(30.0f, trackH * visRatio);
-        const float ratio = (std::clamp)(scrollY / m.maxScroll, 0.0f, 1.0f);
-        const float thumbTop = m.scrollTrack.top + (trackH - thumbH) * ratio;
-        m.scrollThumb = D2D1::RectF(m.scrollTrack.left, thumbTop, m.scrollTrack.right, thumbTop + thumbH);
-    }
+    // Zero scrolling needed for the new 2-column dashboard
+    m.contentHeight = vpBot - vpTop;
+    m.maxScroll = 0.0f;
+    m.scrollTrack = D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
+    m.scrollThumb = D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
 
     // Floating Dropdown Popup Menu (auto-flips above anchor & clamps strictly within contentBounds)
     if (IsPopupOpen()) {
@@ -1011,53 +1005,60 @@ void PowerSubView::Render(const UiResources& ui, const D2D1_RECT_F& contentBound
 void PowerSubView::RenderHeader(const UiResources& ui, const LayoutMetrics& m) const {
     const float x0 = m.headerRect.left;
     const float y0 = m.headerRect.top;
-    const float leftMax = (std::max)(x0 + 180.0f, m.btnCreateUltimate.left - 14.0f);
+    const float cy = (m.headerRect.top + m.headerRect.bottom) * 0.5f;
+    const float leftMax = (std::max)(x0 + 200.0f, m.btnCreateUltimate.left - 12.0f);
 
     IDWriteTextFormat* titleFmt = fontTitle20Bold_ ? fontTitle20Bold_ : ui.fontTitle;
+    const float titleW = (std::min)(210.0f, leftMax - x0);
     DrawTextTrimmed(
         ui,
         L"Quản lý nguồn điện",
         titleFmt,
-        D2D1::RectF(x0, y0 - 1.0f, leftMax, y0 + 26.0f),
-        Theme::TITLE_GENZ);
-
-    // Active scheme pastel pill right below title
-    const std::wstring schemeName = snapshot_.plan.activeFriendlyName.empty()
-        ? std::wstring(L"Cân bằng")
-        : snapshot_.plan.activeFriendlyName;
-    const std::wstring pillText = L"Đang dùng: " + schemeName;
-    const float textW = draw::MeasureTextWidth(ui, pillText, ui.fontBadge, (std::max)(80.0f, leftMax - x0 - 26.0f));
-    const float pillW = (std::min)(leftMax - x0, (std::max)(110.0f, textW + 26.0f));
-    const D2D1_RECT_F pillR = D2D1::RectF(x0, y0 + 29.0f, x0 + pillW, y0 + 51.0f);
-    draw::FillRoundRect(ui, pillR, Theme::RADIUS_BADGE, Theme::HEADER_PILL_BG);
-    draw::DrawRoundRect(ui, pillR, Theme::RADIUS_BADGE, Theme::HEADER_PILL_BORDER, 1.0f);
-    const float pcy = (pillR.top + pillR.bottom) * 0.5f;
-    draw::FillCircle(ui, pillR.left + 10.0f, pcy, 3.0f, Theme::TURBO_DOT_READY);
-    draw::DrawTextEllipsis(
-        ui,
-        pillText,
-        ui.fontBadge,
-        D2D1::RectF(pillR.left + 18.0f, pillR.top, pillR.right - 6.0f, pillR.bottom),
-        Theme::HEADER_PILL_TEXT,
+        D2D1::RectF(x0, y0, x0 + titleW, m.headerRect.bottom),
+        Theme::TITLE_GENZ,
         DWRITE_TEXT_ALIGNMENT_LEADING,
-        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-        false);
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+    // Inline active scheme pill right next to title (single-line header!)
+    const float pillLeft = x0 + titleW + 10.0f;
+    if (pillLeft + 90.0f < leftMax) {
+        const std::wstring schemeName = snapshot_.plan.activeFriendlyName.empty()
+            ? std::wstring(L"Cân bằng")
+            : snapshot_.plan.activeFriendlyName;
+        const std::wstring pillText = L"Đang dùng: " + schemeName;
+        const float maxPillW = leftMax - pillLeft;
+        const float textW = draw::MeasureTextWidth(ui, pillText, ui.fontBadge, (std::max)(60.0f, maxPillW - 26.0f));
+        const float pillW = (std::min)(maxPillW, (std::max)(98.0f, textW + 26.0f));
+        const D2D1_RECT_F pillR = D2D1::RectF(pillLeft, cy - 11.5f, pillLeft + pillW, cy + 11.5f);
+        draw::FillRoundRect(ui, pillR, Theme::RADIUS_BADGE, Theme::HEADER_PILL_BG);
+        draw::DrawRoundRect(ui, pillR, Theme::RADIUS_BADGE, Theme::HEADER_PILL_BORDER, 1.0f);
+        draw::FillCircle(ui, pillR.left + 10.0f, cy, 3.0f, Theme::TURBO_DOT_READY);
+        draw::DrawTextEllipsis(
+            ui,
+            pillText,
+            ui.fontBadge,
+            D2D1::RectF(pillR.left + 18.0f, pillR.top, pillR.right - 8.0f, pillR.bottom),
+            Theme::HEADER_PILL_TEXT,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false);
+    }
 
     IDWriteTextFormat* btnFmt = fontBtn12Semi_ ? fontBtn12Semi_ : ui.fontSmall;
 
-    // Right Button 1: Tạo Ultimate Performance (Tactile Ice-Blue)
+    // Right Button 1: Tạo gói tối đa
     {
         const bool hov = !busy_ && hover_.kind == HitKind::BtnCreateUltimate;
         const bool prs = !busy_ && pressed_.kind == HitKind::BtnCreateUltimate;
         DrawTactileIceButton(ui, m.btnCreateUltimate, 9.0f, hov, prs, busy_, brIceBtn_, brIceBtnHover_);
 
-        const std::wstring_view lbl = busy_ ? L"Đang áp dụng..." : L"Tạo Ultimate Performance";
+        const std::wstring_view lbl = busy_ ? L"Đang tạo..." : L"Tạo gói tối đa";
         const D2D1_COLOR_F txtCol = busy_
             ? Theme::TEXT_MUTED
             : ((hov || prs) ? Theme::TURBO_PURGE_ICE_HOVER_TEXT : Theme::TURBO_PURGE_ICE_TEXT);
         const float bcy = (m.btnCreateUltimate.top + m.btnCreateUltimate.bottom) * 0.5f;
-        const D2D1_RECT_F icoR = D2D1::RectF(m.btnCreateUltimate.left + 10.0f, bcy - 6.0f,
-                                             m.btnCreateUltimate.left + 22.0f, bcy + 6.0f);
+        const D2D1_RECT_F icoR = D2D1::RectF(m.btnCreateUltimate.left + 12.0f, bcy - 6.0f,
+                                             m.btnCreateUltimate.left + 24.0f, bcy + 6.0f);
         icons::DrawSparkleMini(ui, icoR, busy_ ? Theme::TEXT_MUTED : Theme::TURBO_PURGE_ICE_ICON);
         DrawTextTrimmed(
             ui,
@@ -1069,7 +1070,7 @@ void PowerSubView::RenderHeader(const UiResources& ui, const LayoutMetrics& m) c
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     }
 
-    // Right Button 2: Mở tùy chọn (clean white secondary button)
+    // Right Button 2: Mở Windows
     {
         const bool hov = hover_.kind == HitKind::BtnOpenPowerOptions;
         const bool prs = pressed_.kind == HitKind::BtnOpenPowerOptions;
@@ -1082,7 +1083,7 @@ void PowerSubView::RenderHeader(const UiResources& ui, const LayoutMetrics& m) c
         draw::DrawRoundRect(ui, m.btnOpenOptions, 9.0f, bd, 1.0f);
         DrawTextTrimmed(
             ui,
-            L"Mở tùy chọn",
+            L"Mở Windows",
             btnFmt,
             m.btnOpenOptions,
             fg,
@@ -1168,11 +1169,21 @@ void PowerSubView::RenderBlockHeader(const UiResources& ui,
 
 void PowerSubView::RenderBlock01Presets(const UiResources& ui, const LayoutMetrics& m) const {
     RenderElevatedCard(ui, m.block01Rect, kBlockRadius);
-    RenderBlockHeader(ui, m.block01Rect, L"01", L"Chế độ nguồn điện", L"Tối ưu sâu AC/DC & Overlay");
+
+    // Clean single title header (no 01 badge!)
+    const float divY = m.block01Rect.top + 44.0f;
+    DrawTextTrimmed(
+        ui,
+        L"Gói nguồn hệ thống",
+        fontBlockTitle14Bold_ ? fontBlockTitle14Bold_ : ui.fontCardTitle,
+        D2D1::RectF(m.block01Rect.left + 16.0f, m.block01Rect.top + 2.0f, m.block01Rect.right - 16.0f, divY),
+        Theme::TITLE_GENZ);
+    draw::DrawLine(ui, m.block01Rect.left + 1.0f, divY, m.block01Rect.right - 1.0f, divY, Theme::ROW_DIVIDER, 1.0f);
 
     IDWriteTextFormat* titleFmt = fontCardTitle13Semi_ ? fontCardTitle13Semi_ : ui.fontBody;
     IDWriteTextFormat* descFmt = fontDesc115_ ? fontDesc115_ : ui.fontSmall;
-    const std::array<ID2D1PathGeometry*, 4> presetGeos = {geoGauge_, geoTrend_, geoScale_, geoLeaf_};
+    // Order matches kPresets: PowerSaver(Leaf), Balanced(Scale), HighPerformance(Trend), Ultimate(Gauge)
+    const std::array<ID2D1PathGeometry*, 4> presetGeos = {geoLeaf_, geoScale_, geoTrend_, geoGauge_};
 
     for (int i = 0; i < kPresetCount; ++i) {
         const size_t idx = static_cast<size_t>(i);
@@ -1182,188 +1193,336 @@ void PowerSubView::RenderBlock01Presets(const UiResources& ui, const LayoutMetri
         const bool hovered = !busy_ && !IsPopupOpen() && hover_.kind == HitKind::PresetCard && hover_.index == i;
 
         if (selected) {
-            draw::FillRoundRect(ui, r, 12.0f, Theme::POWER_SEL_BG);
-            draw::DrawRoundRect(ui, r, 12.0f, Theme::VERTICAL_BAR_ACTIVE, 1.5f);
-            // 3px rounded vertical active indicator bar on left
+            draw::FillRoundRect(ui, r, 0.0f, Theme::POWER_SEL_BG);
+            // Solid #2563EB left vertical indicator bar
             draw::FillRoundRect(
                 ui,
-                D2D1::RectF(r.left + 2.0f, r.top + 11.0f, r.left + 5.0f, r.bottom - 11.0f),
-                1.5f,
+                D2D1::RectF(r.left + 1.0f, r.top + 8.0f, r.left + 4.5f, r.bottom - 8.0f),
+                1.75f,
                 Theme::VERTICAL_BAR_ACTIVE);
-        } else {
-            draw::FillRoundRect(ui, r, 12.0f, hovered ? Theme::TURBO_FEAT_HOVER_BG : Theme::BG_CARD);
-            draw::DrawRoundRect(ui, r, 12.0f, hovered ? Theme::TURBO_CARD20_HOVER_BORDER : Theme::TURBO_CARD20_BORDER, 1.0f);
+        } else if (hovered) {
+            draw::FillRoundRect(ui, r, 0.0f, Theme::TURBO_FEAT_HOVER_BG);
         }
 
-        // 34x34 Vector Icon Box
         const float cy = (r.top + r.bottom) * 0.5f;
-        const D2D1_RECT_F icoBox = D2D1::RectF(r.left + 13.0f, cy - 17.0f, r.left + 47.0f, cy + 17.0f);
+        const D2D1_RECT_F icoBox = D2D1::RectF(r.left + 16.0f, cy - 16.0f, r.left + 48.0f, cy + 16.0f);
         draw::FillRoundRect(ui, icoBox, 9.0f, selected ? Theme::CARD_ON_ICON_BG : Theme::TURBO_FEAT_ICON_BG);
         draw::DrawRoundRect(ui, icoBox, 9.0f, selected ? Theme::TURBO_ICONBOX_ON_BORDER : Theme::BORDER_DEFAULT, 1.0f);
 
         const float icx = (icoBox.left + icoBox.right) * 0.5f;
         const float icy = (icoBox.top + icoBox.bottom) * 0.5f;
         const D2D1_COLOR_F icoCol = selected ? Theme::VERTICAL_BAR_ACTIVE : Theme::CARD_OFF_ICON_STROKE;
-        DrawTranslatedGeo(ui, presetGeos[idx], icx, icy, icoCol, 1.65f, roundStrokeStyle_);
-        if (i == 0) {
-            // Center pivot dot for speedometer gauge
-            draw::FillCircle(ui, icx, icy + 2.2f, 1.5f, icoCol);
+        DrawTranslatedGeo(ui, presetGeos[idx], icx, icy, icoCol, 1.6f, roundStrokeStyle_);
+        if (i == 3) {
+            draw::FillCircle(ui, icx, icy + 2.2f, 1.4f, icoCol);
         }
 
-        // Title + 2-line description
-        const float textLeft = icoBox.right + 11.0f;
-        const float textRight = r.right - 28.0f;
+        const float textLeft = icoBox.right + 12.0f;
+        const float badgeReserve = selected ? 86.0f : 18.0f;
+        const float textRight = r.right - badgeReserve;
         DrawTextTrimmed(
             ui,
             meta.title,
             titleFmt,
-            D2D1::RectF(textLeft, r.top + 8.0f, textRight, r.top + 27.0f),
-            selected ? Theme::SIDEBAR_ACTIVE_TEXT : Theme::CARD_BENTO_TITLE);
+            D2D1::RectF(textLeft, r.top + 7.0f, textRight, cy + 1.0f),
+            selected ? Theme::SIDEBAR_ACTIVE_TEXT : Theme::CARD_BENTO_TITLE,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         DrawTextTrimmed(
             ui,
             meta.desc,
             descFmt,
-            D2D1::RectF(textLeft, r.top + 27.0f, textRight, r.bottom - 6.0f),
+            D2D1::RectF(textLeft, cy - 1.0f, r.right - (selected ? 82.0f : 14.0f), r.bottom - 6.0f),
             Theme::CARD_BENTO_DESC,
             DWRITE_TEXT_ALIGNMENT_LEADING,
-            DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
-        // Right crisp blue dot when active
-        const float dotCx = r.right - 15.0f;
         if (selected) {
-            draw::FillCircle(ui, dotCx, cy, 7.0f, Theme::ACCENT_SOFT_BG);
-            draw::FillCircle(ui, dotCx, cy, 4.0f, Theme::VERTICAL_BAR_ACTIVE);
-        } else {
-            draw::DrawCircle(ui, dotCx, cy, 4.0f, Theme::CHECKBOX_BORDER, 1.2f);
+            const D2D1_RECT_F badgeR = D2D1::RectF(r.right - 76.0f, cy - 10.0f, r.right - 12.0f, cy + 10.0f);
+            draw::FillRoundRect(ui, badgeR, 6.0f, Theme::BG_CARD);
+            draw::DrawRoundRect(ui, badgeR, 6.0f, Theme::CARD_ON_BORDER, 1.0f);
+            DrawTextTrimmed(
+                ui,
+                L"Đang bật",
+                ui.fontBadge,
+                badgeR,
+                Theme::VERTICAL_BAR_ACTIVE,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        }
+
+        // Crisp 1px horizontal divider separating consecutive unified rows
+        if (i < kPresetCount - 1) {
+            draw::DrawLine(ui, r.left + 14.0f, r.bottom, r.right - 14.0f, r.bottom, Theme::ROW_DIVIDER, 1.0f);
         }
     }
 }
 
 void PowerSubView::RenderBlock02Timeouts(const UiResources& ui, const LayoutMetrics& m) const {
     RenderElevatedCard(ui, m.block02Rect, kBlockRadius);
-    const std::wstring_view hint = snapshot_.isBatteryPresent
-        ? std::wstring_view(L"Pin & Sạc độc lập")
-        : std::wstring_view(L"Chế độ nguồn AC/DC");
-    RenderBlockHeader(ui, m.block02Rect, L"02", L"Thời gian chờ màn hình & Chế độ ngủ", hint);
 
-    // Subtle vertical divider between Left (Tắt màn hình) and Right (Chế độ ngủ)
+    // Clean header (no 02 badge!)
+    const float divY = m.block02Rect.top + 42.0f;
+    DrawTextTrimmed(
+        ui,
+        L"Thời gian chờ tự động",
+        fontBlockTitle14Bold_ ? fontBlockTitle14Bold_ : ui.fontCardTitle,
+        D2D1::RectF(m.block02Rect.left + 16.0f, m.block02Rect.top + 2.0f, m.block02Rect.right - 16.0f, divY),
+        Theme::TITLE_GENZ);
+    draw::DrawLine(ui, m.block02Rect.left + 1.0f, divY, m.block02Rect.right - 1.0f, divY, Theme::ROW_DIVIDER, 1.0f);
+
+    // Table column headers: Hạng mục | Dùng pin | Cắm sạc
+    DrawTextTrimmed(
+        ui, L"Hạng mục", ui.fontBadge,
+        D2D1::RectF(m.block02Rect.left + 14.0f, m.block02LeftHeader.top, m.dropdownLabels[0].right, m.block02LeftHeader.bottom),
+        Theme::TEXT_MUTED);
+    DrawTextTrimmed(
+        ui, L"Dùng pin", ui.fontBadge, m.block02LeftHeader, Theme::TEXT_MUTED,
+        DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    DrawTextTrimmed(
+        ui, L"Cắm sạc", ui.fontBadge, m.block02RightHeader, Theme::TEXT_MUTED,
+        DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+    IDWriteTextFormat* secFmt = fontBtn12Semi_ ? fontBtn12Semi_ : ui.fontSmall;
+    IDWriteTextFormat* valFmt = fontBtn12Semi_ ? fontBtn12Semi_ : ui.fontSmall;
+
+    // Row 0: Tắt màn hình
+    const float r0Cy = (m.dropdownLabels[0].top + m.dropdownLabels[0].bottom) * 0.5f;
+    DrawTranslatedGeo(ui, geoMonitor_, m.dropdownLabels[0].left + 8.0f, r0Cy, Theme::ICON_STROKE, 1.4f, roundStrokeStyle_);
+    DrawTextTrimmed(
+        ui, L"Tắt màn hình", secFmt,
+        D2D1::RectF(m.dropdownLabels[0].left + 22.0f, m.dropdownLabels[0].top, m.dropdownLabels[0].right, m.dropdownLabels[0].bottom),
+        Theme::TEXT_PRIMARY);
+
+    // Divider between table rows
     draw::DrawLine(
         ui,
-        m.block02ColMidX,
-        m.block02Rect.top + kBlockHeaderH + 12.0f,
-        m.block02ColMidX,
-        m.block02Rect.bottom - 14.0f,
+        m.block02Rect.left + 14.0f,
+        m.dropdownLabels[0].bottom,
+        m.block02Rect.right - 14.0f,
+        m.dropdownLabels[0].bottom,
         Theme::ROW_DIVIDER,
         1.0f);
 
-    IDWriteTextFormat* secFmt = fontCardTitle13Semi_ ? fontCardTitle13Semi_ : ui.fontBody;
-    IDWriteTextFormat* valFmt = fontBtn12Semi_ ? fontBtn12Semi_ : ui.fontSmall;
-
-    // Left column heading: Monitor icon + Tắt màn hình
-    const float lCy = (m.block02LeftHeader.top + m.block02LeftHeader.bottom) * 0.5f;
-    DrawTranslatedGeo(ui, geoMonitor_, m.block02LeftHeader.left + 8.0f, lCy, Theme::ICON_STROKE, 1.5f, roundStrokeStyle_);
+    // Row 1: Chế độ ngủ
+    const float r1Cy = (m.dropdownLabels[2].top + m.dropdownLabels[2].bottom) * 0.5f;
+    DrawTranslatedGeo(ui, geoMoon_, m.dropdownLabels[2].left + 8.0f, r1Cy, Theme::ICON_STROKE, 1.4f, roundStrokeStyle_);
     DrawTextTrimmed(
-        ui,
-        L"Tắt màn hình",
-        secFmt,
-        D2D1::RectF(m.block02LeftHeader.left + 22.0f, m.block02LeftHeader.top,
-                    m.block02LeftHeader.right, m.block02LeftHeader.bottom),
+        ui, L"Chế độ ngủ", secFmt,
+        D2D1::RectF(m.dropdownLabels[2].left + 22.0f, m.dropdownLabels[2].top, m.dropdownLabels[2].right, m.dropdownLabels[2].bottom),
         Theme::TEXT_PRIMARY);
-
-    // Right column heading: Moon icon + Chế độ ngủ
-    const float rCy = (m.block02RightHeader.top + m.block02RightHeader.bottom) * 0.5f;
-    DrawTranslatedGeo(ui, geoMoon_, m.block02RightHeader.left + 8.0f, rCy, Theme::ICON_STROKE, 1.5f, roundStrokeStyle_);
-    DrawTextTrimmed(
-        ui,
-        L"Chế độ ngủ",
-        secFmt,
-        D2D1::RectF(m.block02RightHeader.left + 22.0f, m.block02RightHeader.top,
-                    m.block02RightHeader.right, m.block02RightHeader.bottom),
-        Theme::TEXT_PRIMARY);
-
-    constexpr std::array<std::wstring_view, 4> kDdLabels = {
-        L"Dùng pin", L"Cắm sạc", L"Dùng pin", L"Cắm sạc"
-    };
 
     for (int i = 0; i < kDropdownCount; ++i) {
         const size_t idx = static_cast<size_t>(i);
-        DrawTextTrimmed(ui, kDdLabels[idx], ui.fontBadge, m.dropdownLabels[idx], Theme::TEXT_SECONDARY);
-
         const D2D1_RECT_F& r = m.dropdownRects[idx];
         const bool isOpen = (openDropdown_ == i);
         const bool hov = !busy_ && !IsPopupOpen() && hover_.kind == HitKind::TimeoutDropdown && hover_.index == i;
 
         const D2D1_COLOR_F bg = isOpen
             ? Theme::POWER_SEL_BG
-            : (hov ? Theme::BG_SURFACE_HOVER : Theme::BG_CARD);
+            : (hov ? Theme::BG_SURFACE_HOVER : Theme::BG_CARD_TINT);
         const D2D1_COLOR_F bd = isOpen
             ? Theme::VERTICAL_BAR_ACTIVE
             : (hov ? Theme::BORDER_ACTIVE : Theme::BORDER_DEFAULT);
 
-        draw::FillRoundRect(ui, r, 10.0f, bg);
-        draw::DrawRoundRect(ui, r, 10.0f, bd, isOpen ? 1.4f : 1.0f);
+        draw::FillRoundRect(ui, r, 9.0f, bg);
+        draw::DrawRoundRect(ui, r, 9.0f, bd, isOpen ? 1.4f : 1.0f);
 
         const std::wstring valStr = PowerProfileEngine::FormatTimeoutLabel(GetDropdownCurrentSec(i));
         DrawTextTrimmed(
             ui,
             valStr,
             valFmt,
-            D2D1::RectF(r.left + 12.0f, r.top, r.right - 28.0f, r.bottom),
+            D2D1::RectF(r.left + 10.0f, r.top, r.right - 24.0f, r.bottom),
             busy_ ? Theme::TEXT_MUTED : (isOpen ? Theme::SIDEBAR_ACTIVE_TEXT : Theme::TEXT_PRIMARY));
 
         const float cy = (r.top + r.bottom) * 0.5f;
-        const D2D1_RECT_F chevR = D2D1::RectF(r.right - 22.0f, cy - 5.0f, r.right - 10.0f, cy + 5.0f);
+        const D2D1_RECT_F chevR = D2D1::RectF(r.right - 20.0f, cy - 4.5f, r.right - 8.0f, cy + 4.5f);
         icons::DrawChevronMini(ui, chevR, isOpen, isOpen ? Theme::VERTICAL_BAR_ACTIVE : Theme::TEXT_SECONDARY);
     }
 }
 
 void PowerSubView::RenderBlock03BoostModes(const UiResources& ui, const LayoutMetrics& m) const {
     RenderElevatedCard(ui, m.block03Rect, kBlockRadius);
-    const std::wstring modeHint = L"Mức hiện tại: " + std::to_wstring(snapshot_.boostModeAc);
-    RenderBlockHeader(ui, m.block03Rect, L"03", L"Tăng tốc xung nhịp CPU (Processor Boost Mode)", modeHint);
 
-    IDWriteTextFormat* titleFmt = fontCardTitle13Semi_ ? fontCardTitle13Semi_ : ui.fontBody;
-    IDWriteTextFormat* descFmt = fontDesc115_ ? fontDesc115_ : ui.fontSmall;
+    // Clean header (no 03 badge!)
+    const float divY = m.block03Rect.top + 44.0f;
+    DrawTextTrimmed(
+        ui,
+        L"Tăng tốc xung CPU",
+        fontBlockTitle14Bold_ ? fontBlockTitle14Bold_ : ui.fontCardTitle,
+        D2D1::RectF(m.block03Rect.left + 18.0f, m.block03Rect.top + 2.0f, m.block03Rect.right - 130.0f, divY),
+        Theme::TITLE_GENZ);
+
+    const uint32_t curMode = (std::min)(snapshot_.boostModeAc, 5u);
+    const D2D1_RECT_F modeBadge = D2D1::RectF(m.block03Rect.right - 118.0f, m.block03Rect.top + 11.0f,
+                                              m.block03Rect.right - 16.0f, m.block03Rect.top + 33.0f);
+    draw::FillRoundRect(ui, modeBadge, 7.0f, Theme::HEADER_PILL_BG);
+    draw::DrawRoundRect(ui, modeBadge, 7.0f, Theme::HEADER_PILL_BORDER, 1.0f);
+    DrawTextTrimmed(
+        ui,
+        L"Mức thật: " + std::to_wstring(curMode) + L" / 5",
+        ui.fontBadge,
+        modeBadge,
+        Theme::HEADER_PILL_TEXT,
+        DWRITE_TEXT_ALIGNMENT_CENTER,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    draw::DrawLine(ui, m.block03Rect.left + 1.0f, divY, m.block03Rect.right - 1.0f, divY, Theme::ROW_DIVIDER, 1.0f);
+
+    // Connecting horizontal track behind 6-step notches (0 -> 5)
+    draw::FillRoundRect(ui, m.boostSliderTrack, 2.0f, Theme::BORDER_DEFAULT);
+    const float fillEnd = m.boostCards[static_cast<size_t>(curMode)].left +
+                          (m.boostCards[static_cast<size_t>(curMode)].right - m.boostCards[static_cast<size_t>(curMode)].left) * 0.5f;
+    if (fillEnd > m.boostSliderTrack.left + 1.0f) {
+        draw::FillRoundRect(
+            ui,
+            D2D1::RectF(m.boostSliderTrack.left, m.boostSliderTrack.top, fillEnd, m.boostSliderTrack.bottom),
+            2.0f,
+            Theme::VERTICAL_BAR_ACTIVE);
+    }
+
+    constexpr std::array<std::wstring_view, 6> kShortStepLabels = {
+        L"Tắt", L"Bật", L"Tối đa", L"Hiệu quả", L"HQ tối đa", L"Đảm bảo"
+    };
 
     for (int i = 0; i < kBoostModeCount; ++i) {
         const size_t idx = static_cast<size_t>(i);
         const D2D1_RECT_F& r = m.boostCards[idx];
-        const BoostModeMeta& meta = kBoostModes[idx];
-        const bool selected = (snapshot_.boostModeAc == meta.mode);
+        const bool selected = (curMode == static_cast<uint32_t>(i));
+        const bool passed = (static_cast<uint32_t>(i) < curMode);
         const bool hovered = !busy_ && !IsPopupOpen() && hover_.kind == HitKind::BoostModeCard && hover_.index == i;
+        const float cx = (r.left + r.right) * 0.5f;
+        const float dotCy = (m.boostSliderTrack.top + m.boostSliderTrack.bottom) * 0.5f;
 
-        if (selected) {
-            draw::FillRoundRect(ui, r, 12.0f, Theme::POWER_SEL_BG);
-            draw::DrawRoundRect(ui, r, 12.0f, Theme::VERTICAL_BAR_ACTIVE, 1.5f);
-            draw::FillRoundRect(
-                ui,
-                D2D1::RectF(r.left + 2.0f, r.top + 10.0f, r.left + 5.0f, r.bottom - 10.0f),
-                1.5f,
-                Theme::VERTICAL_BAR_ACTIVE);
-        } else {
-            draw::FillRoundRect(ui, r, 12.0f, hovered ? Theme::TURBO_FEAT_HOVER_BG : Theme::BG_CARD);
-            draw::DrawRoundRect(ui, r, 12.0f, hovered ? Theme::TURBO_CARD20_HOVER_BORDER : Theme::TURBO_CARD20_BORDER, 1.0f);
+        if (selected || hovered) {
+            draw::FillRoundRect(ui, r, 10.0f, selected ? Theme::POWER_SEL_BG : Theme::BG_SURFACE_HOVER);
+            draw::DrawRoundRect(ui, r, 10.0f, selected ? Theme::VERTICAL_BAR_ACTIVE : Theme::BORDER_ACTIVE, selected ? 1.3f : 1.0f);
         }
 
-        const float textLeft = r.left + 14.0f;
-        const float textRight = r.right - 34.0f;
+        // Step circle with number 0..5
+        const float rad = selected ? 15.0f : 13.0f;
+        const D2D1_COLOR_F circFill = selected
+            ? Theme::VERTICAL_BAR_ACTIVE
+            : (passed ? Theme::ACCENT_SOFT_BG : Theme::BG_CARD);
+        const D2D1_COLOR_F circBorder = (selected || passed) ? Theme::VERTICAL_BAR_ACTIVE : Theme::BORDER_DEFAULT;
+        draw::FillCircle(ui, cx, dotCy, rad, circFill);
+        draw::DrawCircle(ui, cx, dotCy, rad, circBorder, selected ? 0.0f : 1.4f);
+
         DrawTextTrimmed(
             ui,
-            meta.title,
-            titleFmt,
-            D2D1::RectF(textLeft, r.top + 8.0f, textRight, r.top + 26.0f),
-            selected ? Theme::SIDEBAR_ACTIVE_TEXT : Theme::CARD_BENTO_TITLE);
+            std::to_wstring(i),
+            fontNum11Bold_ ? fontNum11Bold_ : ui.fontBadge,
+            D2D1::RectF(cx - rad, dotCy - rad, cx + rad, dotCy + rad),
+            selected ? Theme::TEXT_ON_ACCENT : (passed ? Theme::VERTICAL_BAR_ACTIVE : Theme::TEXT_PRIMARY),
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
         DrawTextTrimmed(
             ui,
-            meta.desc,
-            descFmt,
-            D2D1::RectF(textLeft, r.top + 26.0f, textRight, r.bottom - 6.0f),
-            Theme::CARD_BENTO_DESC,
+            kShortStepLabels[idx],
+            ui.fontBadge,
+            D2D1::RectF(r.left + 2.0f, dotCy + 19.0f, r.right - 2.0f, r.bottom - 4.0f),
+            selected ? Theme::SIDEBAR_ACTIVE_TEXT : Theme::TEXT_SECONDARY,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    }
+
+    // Dynamic Explanation Box for currently active boost mode (0..5)
+    {
+        const BoostModeMeta& activeMeta = kBoostModes[static_cast<size_t>(curMode)];
+        const D2D1_RECT_F& eb = m.boostExplainBox;
+        draw::FillRoundRect(ui, eb, 12.0f, Theme::BG_CARD_TINT);
+        draw::DrawRoundRect(ui, eb, 12.0f, Theme::BORDER_DEFAULT, 1.0f);
+
+        const std::array<std::wstring_view, 6> kTempHints = {
+            L"Nhiệt độ thấp nhất • Tiết kiệm pin tối đa",
+            L"Nhiệt độ mát vừa • Phù hợp lướt web & văn phòng",
+            L"Nhiệt độ cao hơn • Phản hồi tức thời khi mở ứng dụng",
+            L"Cân bằng nhiệt/pin • Khuyến nghị mặc định cho laptop",
+            L"Ưu tiên xung cao khi cần • Khuyến nghị chơi game khi cắm sạc",
+            L"Giữ xung boost mạnh liên tục • Cần tản nhiệt tốt"
+        };
+
+        DrawTextTrimmed(
+            ui,
+            L"Nấc " + std::to_wstring(curMode) + L" — " + std::wstring(activeMeta.title),
+            fontCardTitle13Semi_ ? fontCardTitle13Semi_ : ui.fontBody,
+            D2D1::RectF(eb.left + 16.0f, eb.top + 16.0f, eb.right - 16.0f, eb.top + 40.0f),
+            Theme::SIDEBAR_ACTIVE_TEXT);
+        DrawTextTrimmed(
+            ui,
+            activeMeta.desc,
+            fontDesc115_ ? fontDesc115_ : ui.fontSmall,
+            D2D1::RectF(eb.left + 16.0f, eb.top + 44.0f, eb.right - 16.0f, eb.top + 88.0f),
+            Theme::TEXT_PRIMARY,
             DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
 
-        const float cy = (r.top + r.bottom) * 0.5f;
-        DrawCheckmarkCircle(ui, r.right - 18.0f, cy, selected, roundStrokeStyle_);
+        // Clean 2-pill AC/DC live status row (zero raw registry/token jargon!)
+        const float statTop = eb.top + 96.0f;
+        const float statH = 38.0f;
+        const float statW = (eb.right - eb.left - 42.0f) * 0.5f;
+        const D2D1_RECT_F acBox = D2D1::RectF(eb.left + 16.0f, statTop, eb.left + 16.0f + statW, statTop + statH);
+        const D2D1_RECT_F dcBox = D2D1::RectF(acBox.right + 10.0f, statTop, eb.right - 16.0f, statTop + statH);
+        draw::FillRoundRect(ui, acBox, 8.0f, Theme::BG_CARD);
+        draw::DrawRoundRect(ui, acBox, 8.0f, Theme::BORDER_DEFAULT, 1.0f);
+        DrawTextTrimmed(ui, L"Cắm sạc (AC): Mức " + std::to_wstring(snapshot_.boostModeAc),
+                        ui.fontBadge, D2D1::RectF(acBox.left + 12.0f, acBox.top, acBox.right - 10.0f, acBox.bottom),
+                        Theme::TEXT_PRIMARY, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        draw::FillRoundRect(ui, dcBox, 8.0f, Theme::BG_CARD);
+        draw::DrawRoundRect(ui, dcBox, 8.0f, Theme::BORDER_DEFAULT, 1.0f);
+        DrawTextTrimmed(ui, L"Dùng pin (DC): Mức " + std::to_wstring(snapshot_.boostModeDc),
+                        ui.fontBadge, D2D1::RectF(dcBox.left + 12.0f, dcBox.top, dcBox.right - 10.0f, dcBox.bottom),
+                        Theme::TEXT_PRIMARY, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+        const D2D1_RECT_F pillR = D2D1::RectF(eb.left + 16.0f, eb.bottom - 52.0f, eb.right - 16.0f, eb.bottom - 18.0f);
+        draw::FillRoundRect(ui, pillR, 8.0f, Theme::BG_CARD);
+        draw::DrawRoundRect(ui, pillR, 8.0f, Theme::BORDER_DEFAULT, 1.0f);
+        DrawTextTrimmed(
+            ui,
+            kTempHints[static_cast<size_t>(curMode)],
+            ui.fontBadge,
+            D2D1::RectF(pillR.left + 12.0f, pillR.top, pillR.right - 12.0f, pillR.bottom),
+            Theme::TEXT_SECONDARY,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+        DrawTextTrimmed(
+            ui,
+            L"Chế độ nghỉ CPU khi rảnh luôn bật để tránh báo 100% ảo trên Task Manager.",
+            ui.fontBadge,
+            D2D1::RectF(eb.left + 16.0f, eb.bottom - 86.0f, eb.right - 16.0f, eb.bottom - 58.0f),
+            Theme::TEXT_MUTED);
+    }
+
+    // Bottom real battery / AC hint strip (reads live Windows GetSystemPowerStatus)
+    {
+        const D2D1_RECT_F& hs = m.powerHintStrip;
+        SYSTEM_POWER_STATUS sps{};
+        const bool okPwr = (::GetSystemPowerStatus(&sps) != FALSE);
+        const bool onAc = okPwr ? (sps.ACLineStatus == 1) : true;
+        const bool hasBat = snapshot_.isBatteryPresent || (okPwr && (sps.BatteryFlag & 128) == 0);
+        std::wstring hintText;
+        if (hasBat && okPwr && sps.BatteryLifePercent <= 100) {
+            hintText = onAc
+                ? (L"Đang cắm sạc (" + std::to_wstring(sps.BatteryLifePercent) + L"% pin) — có thể dùng Hiệu năng cao / Nấc 3–5.")
+                : (L"Đang dùng pin (" + std::to_wstring(sps.BatteryLifePercent) + L"%) — nên chọn Cân bằng / Nấc 0–3 để mát máy.");
+        } else {
+            hintText = L"Máy bàn (nguồn điện trực tiếp AC) — nên chọn Hiệu năng tối đa / Nấc 4–5 khi chơi game.";
+        }
+
+        draw::FillRoundRect(ui, hs, 10.0f, Theme::HEADER_PILL_BG);
+        draw::DrawRoundRect(ui, hs, 10.0f, Theme::HEADER_PILL_BORDER, 1.0f);
+        draw::FillCircle(ui, hs.left + 16.0f, (hs.top + hs.bottom) * 0.5f, 4.0f,
+                         onAc ? Theme::STATUS_OK : Theme::HexColor(0xD97706));
+        DrawTextTrimmed(
+            ui,
+            hintText,
+            fontDesc115_ ? fontDesc115_ : ui.fontSmall,
+            D2D1::RectF(hs.left + 28.0f, hs.top, hs.right - 12.0f, hs.bottom),
+            Theme::HEADER_PILL_TEXT,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     }
 }
 

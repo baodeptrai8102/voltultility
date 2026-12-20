@@ -855,7 +855,7 @@ bool ThermalGuardMonitor::Start(int intensityLevel, StepDownCallback onStepChang
                 } else if (tempC > 0.0) {
                     snapshot_.statusVi = L"Nhiệt độ ổn định (" + std::to_wstring(static_cast<int>(std::round(tempC))) + L"°C)";
                 } else {
-                    snapshot_.statusVi = L"Xung nhịp ổn định (" + std::to_wstring(static_cast<int>(std::round(perfPct))) + L"%)";
+                    snapshot_.statusVi = L"Không có cảm biến nhiệt trên máy (" + std::to_wstring(static_cast<int>(std::round(perfPct))) + L"%)";
                 }
             }
         }

@@ -176,6 +176,7 @@ private:
         SubTab,
         ProcRefreshBtn,
         SafetyNoticeActionBtn,
+        SafetyNoticeDismissBtn,
         BannerViewNewBtn,
         BannerDismissBtn,
         NewOnlyFilterBtn,
@@ -316,6 +317,7 @@ private:
         bool hasSafetyNoticeBar = false;
         D2D1_RECT_F safetyNoticeBarRect{};
         D2D1_RECT_F safetyNoticeActionRect{};
+        D2D1_RECT_F safetyNoticeDismissRect{};
 
         // Wave 53 Part B Non-Blocking What's New Banner & "Chỉ hiện mục Mới" Filter Strip
         bool hasWhatsNewBanner = false;
@@ -592,9 +594,15 @@ private:
     std::function<void()> onDismissWhatsNewBanner_;
 
     // Wave 53 Part A SafetyNet state (Expert Mode default OFF)
+    std::string ComputeSafetyNoticeFingerprint() const;
+    bool IsSafetyNoticeDismissed() const noexcept;
+    void DismissSafetyNotice();
+
     bool expertMode_ = false;
     bool corporateManagedBanner_ = false;
     int legacyRiskyCount_ = 0;
+    mutable std::string dismissedSafetyFingerprint_;
+    mutable bool dismissedSafetyLoaded_ = false;
 
     // Wave 53 Part B "Mới" Badges & What's New Banner state
     std::unordered_set<std::string> newItemIds_;

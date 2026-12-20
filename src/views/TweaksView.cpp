@@ -6,6 +6,8 @@
 #include <cmath>
 #include <utility>
 
+#include "core/AtomicFile.h"
+#include "core/BackupManager.h"
 #include "ui/IconRenderer.h"
 
 namespace volt {
@@ -1241,6 +1243,43 @@ void TweaksView::SetExpertMode(bool enabled) noexcept {
     RebuildFilter();
 }
 
+std::string TweaksView::ComputeSafetyNoticeFingerprint() const {
+    return "corp=" + std::string(corporateManagedBanner_ ? "1" : "0") +
+           ";risky=" + std::to_string(legacyRiskyCount_);
+}
+
+bool TweaksView::IsSafetyNoticeDismissed() const noexcept {
+    if (!corporateManagedBanner_ && legacyRiskyCount_ <= 0) {
+        return true;
+    }
+    if (!dismissedSafetyLoaded_) {
+        dismissedSafetyLoaded_ = true;
+        std::wstring cfgDir = BackupManager::Instance().GetConfigDir();
+        if (!cfgDir.empty() && cfgDir.back() != L'\\' && cfgDir.back() != L'/') {
+            cfgDir.push_back(L'\\');
+        }
+        if (const auto opt = ReadUtf8FileSafe(cfgDir + L"banner_dismissed.txt"); opt.has_value()) {
+            std::string v = *opt;
+            while (!v.empty() && (v.back() == '\r' || v.back() == '\n' || v.back() == ' ')) {
+                v.pop_back();
+            }
+            dismissedSafetyFingerprint_ = std::move(v);
+        }
+    }
+    return !dismissedSafetyFingerprint_.empty() &&
+           dismissedSafetyFingerprint_ == ComputeSafetyNoticeFingerprint();
+}
+
+void TweaksView::DismissSafetyNotice() {
+    dismissedSafetyFingerprint_ = ComputeSafetyNoticeFingerprint();
+    dismissedSafetyLoaded_ = true;
+    std::wstring cfgDir = BackupManager::Instance().GetConfigDir();
+    if (!cfgDir.empty() && cfgDir.back() != L'\\' && cfgDir.back() != L'/') {
+        cfgDir.push_back(L'\\');
+    }
+    (void)AtomicWriteUtf8File(cfgDir + L"banner_dismissed.txt", dismissedSafetyFingerprint_);
+}
+
 void TweaksView::SetCorporateManagedBanner(bool managed) noexcept {
     corporateManagedBanner_ = managed;
 }
@@ -2002,19 +2041,26 @@ TweaksView::LayoutMetrics TweaksView::ComputeLayout(const D2D1_RECT_F& bounds) c
         }
 
         // Wave 53 Part A: Non-blocking Safety Notice Bar (Legacy Risky or Corporate Managed)
-        if (legacyRiskyCount_ > 0 || corporateManagedBanner_) {
+        if ((legacyRiskyCount_ > 0 || corporateManagedBanner_) && !IsSafetyNoticeDismissed()) {
             constexpr float kNoticeH = 34.0f;
             constexpr float kNoticeBtnW = 128.0f;
             constexpr float kNoticeBtnH = 24.0f;
-            const float barRight = (std::max)(rx0 + 240.0f, rx1 - kScrollbarLaneW);
+            constexpr float kDismissW = 54.0f;
+            const float barRight = (std::max)(rx0 + 260.0f, rx1 - kScrollbarLaneW);
             m.hasSafetyNoticeBar = true;
             m.safetyNoticeBarRect = D2D1::RectF(rx0, ry, barRight, ry + kNoticeH);
+            const float btnTop = ry + (kNoticeH - kNoticeBtnH) * 0.5f;
+            m.safetyNoticeDismissRect = D2D1::RectF(
+                barRight - 8.0f - kDismissW,
+                btnTop,
+                barRight - 8.0f,
+                btnTop + kNoticeBtnH
+            );
             if (legacyRiskyCount_ > 0) {
-                const float btnTop = ry + (kNoticeH - kNoticeBtnH) * 0.5f;
                 m.safetyNoticeActionRect = D2D1::RectF(
-                    barRight - 8.0f - kNoticeBtnW,
+                    m.safetyNoticeDismissRect.left - 6.0f - kNoticeBtnW,
                     btnTop,
-                    barRight - 8.0f,
+                    m.safetyNoticeDismissRect.left - 6.0f,
                     btnTop + kNoticeBtnH
                 );
             }
@@ -2433,10 +2479,14 @@ TweaksView::HitResult TweaksView::HitTest(float x, float y, const LayoutMetrics&
         return {HitKind::ProcRefreshBtn, 0};
     }
 
-    // Wave 53 Part A Safety Notice Bar action button
-    if (m.hasSafetyNoticeBar && legacyRiskyCount_ > 0 &&
-        draw::PointInRect(x, y, m.safetyNoticeActionRect)) {
-        return {HitKind::SafetyNoticeActionBtn, 0};
+    // Wave 53 Part A Safety Notice Bar action / dismiss buttons
+    if (m.hasSafetyNoticeBar) {
+        if (draw::PointInRect(x, y, m.safetyNoticeDismissRect)) {
+            return {HitKind::SafetyNoticeDismissBtn, 0};
+        }
+        if (legacyRiskyCount_ > 0 && draw::PointInRect(x, y, m.safetyNoticeActionRect)) {
+            return {HitKind::SafetyNoticeActionBtn, 0};
+        }
     }
 
     // 2-Column Card Grid
@@ -3489,7 +3539,9 @@ void TweaksView::RenderSafetyNoticeBar(const UiResources& ui, const LayoutMetric
         msg = L"Máy do công ty quản lý, chính sách tổ chức có thể ghi đè một số tinh chỉnh.";
     }
 
-    const float textRight = (legacyRiskyCount_ > 0) ? (m.safetyNoticeActionRect.left - 10.0f) : (bar.right - 12.0f);
+    const float textRight = (legacyRiskyCount_ > 0)
+        ? (m.safetyNoticeActionRect.left - 10.0f)
+        : (m.safetyNoticeDismissRect.left - 10.0f);
     draw::DrawTextEllipsis(
         ui,
         msg,
@@ -3515,6 +3567,27 @@ void TweaksView::RenderSafetyNoticeBar(const UiResources& ui, const LayoutMetric
             L"Xem và khôi phục",
             ui.fontBadge,
             m.safetyNoticeActionRect,
+            Theme::W53_CORP_TEXT,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+        );
+    }
+
+    // Dismiss button: "Ẩn ×" (persists fingerprint to config/banner_dismissed.txt)
+    {
+        const bool disHov = (hover_.kind == HitKind::SafetyNoticeDismissBtn);
+        draw::FillRoundRect(
+            ui,
+            m.safetyNoticeDismissRect,
+            7.0f,
+            disHov ? Theme::BG_CARD : Theme::WithAlpha(Theme::BG_CARD, 0.65f)
+        );
+        draw::DrawRoundRect(ui, m.safetyNoticeDismissRect, 7.0f, Theme::W53_CORP_BORDER, 1.0f);
+        draw::DrawTextClipped(
+            ui,
+            L"Ẩn ×",
+            ui.fontBadge,
+            m.safetyNoticeDismissRect,
             Theme::W53_CORP_TEXT,
             DWRITE_TEXT_ALIGNMENT_CENTER,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER
@@ -5395,6 +5468,9 @@ bool TweaksView::OnMouseUp(float x, float y, const D2D1_RECT_F& bounds) {
             onReviewLegacyRisky_();
         }
         break;
+    case HitKind::SafetyNoticeDismissBtn:
+        DismissSafetyNotice();
+        break;
     case HitKind::BannerViewNewBtn:
         if (visibleNewTweakCount_ > 0) {
             newOnlyFilter_ = true;
@@ -5832,6 +5908,7 @@ bool TweaksView::WantsHandCursor() const noexcept {
     case HitKind::SubTab:
     case HitKind::ProcRefreshBtn:
     case HitKind::SafetyNoticeActionBtn:
+    case HitKind::SafetyNoticeDismissBtn:
     case HitKind::BannerViewNewBtn:
     case HitKind::BannerDismissBtn:
     case HitKind::NewOnlyFilterBtn:

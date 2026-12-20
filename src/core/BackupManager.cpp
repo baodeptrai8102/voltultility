@@ -992,10 +992,27 @@ std::wstring BackupManager::GetTweakStateCachePathLocked() const {
     return configDir_ + L"\\tweak_state_cache.json";
 }
 
+namespace {
+thread_local int gSuppressErrorLogDepth = 0;
+} // namespace
+
+BackupManager::ScopedSuppressErrorLog::ScopedSuppressErrorLog() noexcept {
+    ++gSuppressErrorLogDepth;
+}
+
+BackupManager::ScopedSuppressErrorLog::~ScopedSuppressErrorLog() noexcept {
+    if (gSuppressErrorLogDepth > 0) {
+        --gSuppressErrorLogDepth;
+    }
+}
+
 void BackupManager::LogError(const std::string& actionId,
                              const std::string& apiName,
                              DWORD errCode,
                              const std::string& detail) {
+    if (gSuppressErrorLogDepth > 0) {
+        return;
+    }
     std::lock_guard<std::mutex> lock(mutex_);
     char errBuf[48] = {};
     std::snprintf(errBuf, sizeof(errBuf), "%lu (0x%08lX)",

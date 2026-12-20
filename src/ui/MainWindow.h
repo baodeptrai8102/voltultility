@@ -869,6 +869,7 @@ private:
     void RefreshTurboNewBadges();
     void OnTurboDone();
     void RefreshOverviewLiveRam() noexcept;
+    void PushAllHomeMetricSnapshots(const HomeLiveSample& sample) noexcept;
     void RegisterTurboRestoreHotkey() noexcept;
     void UnregisterTurboRestoreHotkey() noexcept;
 

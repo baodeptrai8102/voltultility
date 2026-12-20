@@ -2,9 +2,9 @@
   "version": "3.3.0",
   "releaseDate": "2026-12-20",
   "downloadUrl": "https://github.com/baodeptrai8102/voltultility/releases/download/v3.3.0/SoraUtility_Setup.exe",
-  "sha256": "83e5e774424ebb4c8b147ae70b1b291cf9e0a2250a05282c192216c3c1ece935",
+  "sha256": "9901a21df121605285401294009ec7b70ca34fce9396041497818e2c29a2e7be",
   "assetName": "SoraUtility_Setup.exe",
-  "sizeBytes": 8803840,
+  "sizeBytes": 8814592,
   "mandatory": false,
   "isSetupPackage": true,
   "changelog": [

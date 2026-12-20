@@ -1048,78 +1048,82 @@ EmulatorView::LayoutMetrics EmulatorView::ComputeLayout(const D2D1_RECT_F& bound
     const float y0 = bounds.top;
     const float width = (std::max)(0.0f, x1 - x0);
 
-    // 1. Page Header
+    // 1. Page Header + 4-Step Horizontal Stepper
     m.headerRect = D2D1::RectF(x0, y0, x1, y0 + kHeaderHeight);
+    const float stepperTop = m.headerRect.bottom + 8.0f;
+    m.stepperRect = D2D1::RectF(x0, stepperTop, x1, stepperTop + 42.0f);
 
-    // 2. Single Top Card: Kết nối giả lập
-    const float cardTop = m.headerRect.bottom + 10.0f;
-    m.topCard = D2D1::RectF(x0, cardTop, x1, cardTop + kTopCardHeight);
-
-    const float ix = m.topCard.left + kCardPadX;
-    const float ir = m.topCard.right - kCardPadX;
-
-    // Top row buttons (right-aligned)
-    const float topBtnH = 32.0f;
-    const float topBtnY = m.topCard.top + kCardPadY + 2.0f;
-    const float fixW = 142.0f;
-    const float restoreW = 96.0f;
-    const float autoW = 144.0f;
+    m.showMgmtCard = (connState_ == EmuConnectionState::Connected);
     const float btnGap = 8.0f;
 
-    m.fixStartupBtn = D2D1::RectF(ir - fixW, topBtnY, ir, topBtnY + topBtnH);
-    m.restoreBtn = D2D1::RectF(
-        m.fixStartupBtn.left - btnGap - restoreW,
-        topBtnY,
-        m.fixStartupBtn.left - btnGap,
-        topBtnY + topBtnH);
-    if (connState_ == EmuConnectionState::Connected) {
-        m.autoOptBtn = D2D1::RectF(
-            m.restoreBtn.left - btnGap - autoW,
-            topBtnY,
-            m.restoreBtn.left - btnGap,
-            topBtnY + topBtnH);
-    }
+    if (!m.showMgmtCard) {
+        // --- DISCONNECTED / CHECKING: Centered 2-Column Layout (zero bottom tables!) ---
+        const float bodyTop = m.stepperRect.bottom + 18.0f;
+        const float bodyBot = bounds.bottom - kViewportBottomMargin - 14.0f;
+        const float centerW = (std::min)(920.0f, width - 32.0f);
+        const float cx = (x0 + x1) * 0.5f;
+        const float lx0 = std::floor(cx - centerW * 0.5f);
+        const float rx1 = lx0 + centerW;
+        const float colGap = 18.0f;
+        const float cardW = std::floor((centerW - colGap) * 0.5f);
+        const float cardH = (std::clamp)(bodyBot - bodyTop, 300.0f, 368.0f);
+        const float cardTop = bodyTop + (std::max)(0.0f, (bodyBot - bodyTop - cardH) * 0.40f);
 
-    // Controls row (36px aligned, 10px gap, below 1px hairline divider)
-    const float dividerY = m.topCard.top + kCardPadY + kTopRowDividerOffsetY;
-    const float ctrlH = 36.0f;
-    const float ctrlTop = dividerY + 28.0f;
-    const float ctrlGap = 10.0f;
-    const float brandW = (std::min)(220.0f, (std::max)(180.0f, width * 0.18f));
-    const float portW = 86.0f;
-    const float scanW = 102.0f;
+        m.preConnLeftCard  = D2D1::RectF(lx0, cardTop, lx0 + cardW, cardTop + cardH);
+        m.preConnRightCard = D2D1::RectF(m.preConnLeftCard.right + colGap, cardTop, rx1, cardTop + cardH);
+        m.topCard = D2D1::RectF(lx0, cardTop, rx1, cardTop + cardH);
 
-    m.brandDropRect = D2D1::RectF(ix, ctrlTop, ix + brandW, ctrlTop + ctrlH);
-    m.portBoxRect = D2D1::RectF(m.brandDropRect.right + ctrlGap, ctrlTop, m.brandDropRect.right + ctrlGap + portW, ctrlTop + ctrlH);
-    m.scanPortBtn = D2D1::RectF(m.portBoxRect.right + ctrlGap, ctrlTop, m.portBoxRect.right + ctrlGap + scanW, ctrlTop + ctrlH);
+        // Left Card: 2 vertical brand selection cards (reusing brandPopupItems[0..1])
+        const float lInL = m.preConnLeftCard.left + 20.0f;
+        const float lInR = m.preConnLeftCard.right - 20.0f;
+        const float bCardTop = m.preConnLeftCard.top + 56.0f;
+        const float bCardH = 58.0f;
+        const float bCardGap = 10.0f;
+        for (int i = 0; i < kEmulatorBrandCount; ++i) {
+            const float by = bCardTop + static_cast<float>(i) * (bCardH + bCardGap);
+            m.brandPopupItems[i] = D2D1::RectF(lInL, by, lInR, by + bCardH);
+        }
 
-    if (connState_ == EmuConnectionState::Connected) {
-        const float rescanW = 96.0f;
-        const float discW = 118.0f;
-        m.connectBtn = D2D1::RectF(m.scanPortBtn.right + ctrlGap, ctrlTop, m.scanPortBtn.right + ctrlGap + rescanW, ctrlTop + ctrlH);
-        m.disconnectBtn = D2D1::RectF(m.connectBtn.right + ctrlGap, ctrlTop, m.connectBtn.right + ctrlGap + discW, ctrlTop + ctrlH);
+        // ADB Port + Quét cổng row
+        const float portRowY = m.brandPopupItems[kEmulatorBrandCount - 1].bottom + 34.0f;
+        const float ctrlH = 38.0f;
+        const float scanW = 122.0f;
+        m.scanPortBtn = D2D1::RectF(lInR - scanW, portRowY, lInR, portRowY + ctrlH);
+        m.portBoxRect = D2D1::RectF(lInL, portRowY, m.scanPortBtn.left - 10.0f, portRowY + ctrlH);
+
+        // Primary Connect button full width at bottom of left card
+        const float connH = 42.0f;
+        const float connTop = m.preConnLeftCard.bottom - 20.0f - connH;
+        m.connectBtn = D2D1::RectF(lInL, connTop, lInR, connTop + connH);
+
+        // Right Card: Hỗ trợ khởi động (3 short lines + Sửa lỗi khởi động (99%) + Khôi phục)
+        const float rInL = m.preConnRightCard.left + 20.0f;
+        const float rInR = m.preConnRightCard.right - 20.0f;
+        const float rBtnH = 40.0f;
+        m.restoreBtn    = D2D1::RectF(rInL, m.preConnRightCard.bottom - 20.0f - rBtnH, rInR, m.preConnRightCard.bottom - 20.0f);
+        m.fixStartupBtn = D2D1::RectF(rInL, m.restoreBtn.top - 10.0f - rBtnH, rInR, m.restoreBtn.top - 10.0f);
     } else {
-        const float connW = (connState_ == EmuConnectionState::Checking) ? 132.0f : 108.0f;
-        m.connectBtn = D2D1::RectF(m.scanPortBtn.right + ctrlGap, ctrlTop, m.scanPortBtn.right + ctrlGap + connW, ctrlTop + ctrlH);
-    }
+        // --- CONNECTED: Slim 1-Row Status Bar + Full 3-Tab Management Card ---
+        const float cardTop = m.stepperRect.bottom + 10.0f;
+        m.topCard = D2D1::RectF(x0, cardTop, x1, cardTop + 58.0f);
 
-    // Brand Dropdown Popup (ONLY BlueStacks 5 & MSI App Player)
-    const float popTop = m.brandDropRect.bottom + 4.0f;
-    const float popItemH = 36.0f;
-    const float popPad = 5.0f;
-    const float popH = popPad * 2.0f + popItemH * static_cast<float>(kEmulatorBrandCount);
-    m.brandPopupRect = D2D1::RectF(m.brandDropRect.left, popTop, m.brandDropRect.right, popTop + popH);
-    for (int i = 0; i < kEmulatorBrandCount; ++i) {
-        const float iy = popTop + popPad + static_cast<float>(i) * popItemH;
-        m.brandPopupItems[i] = D2D1::RectF(
-            m.brandPopupRect.left + 5.0f,
-            iy,
-            m.brandPopupRect.right - 5.0f,
-            iy + popItemH - 2.0f);
+        const float ir = m.topCard.right - 14.0f;
+        const float btnH = 34.0f;
+        const float btnY = m.topCard.top + (58.0f - btnH) * 0.5f;
+        const float discW = 114.0f;
+        const float rescanW = 84.0f;
+        const float autoW = 138.0f;
+        const float fixW = 164.0f;
+        const float restW = 92.0f;
+
+        m.disconnectBtn = D2D1::RectF(ir - discW, btnY, ir, btnY + btnH);
+        m.connectBtn    = D2D1::RectF(m.disconnectBtn.left - btnGap - rescanW, btnY, m.disconnectBtn.left - btnGap, btnY + btnH);
+        m.autoOptBtn    = D2D1::RectF(m.connectBtn.left - btnGap - autoW, btnY, m.connectBtn.left - btnGap, btnY + btnH);
+        m.fixStartupBtn = D2D1::RectF(m.autoOptBtn.left - btnGap - fixW, btnY, m.autoOptBtn.left - btnGap, btnY + btnH);
+        m.restoreBtn    = D2D1::RectF(m.fixStartupBtn.left - btnGap - restW, btnY, m.fixStartupBtn.left - btnGap, btnY + btnH);
     }
 
     // 3. 3-Segment Management Card (HIDDEN 100% until ADB Connected!)
-    m.showMgmtCard = (connState_ == EmuConnectionState::Connected);
     if (m.showMgmtCard) {
         const float mgmtTop = m.topCard.bottom + 12.0f;
         const float mgmtBottom = (std::max)(mgmtTop + 160.0f, bounds.bottom - kViewportBottomMargin);
@@ -1423,6 +1427,19 @@ EmulatorView::HitResult EmulatorView::HitTest(float x, float y, const LayoutMetr
 
     // Top Card controls
     if (!busy_) {
+        if (!m.showMgmtCard) {
+            for (int i = 0; i < kEmulatorBrandCount; ++i) {
+                if (draw::PointInRect(x, y, m.brandPopupItems[i])) {
+                    return {HitKind::BrandPopupItem, i};
+                }
+            }
+            if (draw::PointInRect(x, y, m.portBoxRect)) {
+                return {HitKind::PortInput, 0};
+            }
+            if (draw::PointInRect(x, y, m.scanPortBtn)) {
+                return {HitKind::BtnScanPort, 0};
+            }
+        }
         if (connState_ == EmuConnectionState::Connected && draw::PointInRect(x, y, m.autoOptBtn)) {
             return {HitKind::BtnAutoOptimize, 0};
         }
@@ -1431,15 +1448,6 @@ EmulatorView::HitResult EmulatorView::HitTest(float x, float y, const LayoutMetr
         }
         if (draw::PointInRect(x, y, m.fixStartupBtn)) {
             return {HitKind::BtnFixStartup, 0};
-        }
-        if (draw::PointInRect(x, y, m.brandDropRect)) {
-            return {HitKind::DropBrand, 0};
-        }
-        if (draw::PointInRect(x, y, m.portBoxRect)) {
-            return {HitKind::PortInput, 0};
-        }
-        if (draw::PointInRect(x, y, m.scanPortBtn)) {
-            return {HitKind::BtnScanPort, 0};
         }
         if (connState_ != EmuConnectionState::Checking && draw::PointInRect(x, y, m.connectBtn)) {
             return {HitKind::BtnConnectOrRescan, 0};
@@ -1730,283 +1738,204 @@ void EmulatorView::RenderHeader(const UiResources& ui, const LayoutMetrics& m) c
 
     draw::DrawTextEllipsis(
         ui,
-        L"Quản lý ứng dụng, dịch vụ nền và cấu hình hiệu năng của giả lập.",
+        L"Hỗ trợ BlueStacks 5 và MSI App Player — bảo vệ chống treo khởi động 99%.",
         ui.fontSmall,
         D2D1::RectF(m.headerRect.left, m.headerRect.top + 28.0f, m.headerRect.right, m.headerRect.bottom),
         Theme::HEADER_SUBTITLE,
         DWRITE_TEXT_ALIGNMENT_LEADING,
         DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+    // 4-Step Horizontal Stepper Bar
+    FillRoundRectCached(ui, brCardSurface_, m.stepperRect, 11.0f, Theme::BG_CARD_TOP);
+    draw::DrawRoundRect(ui, m.stepperRect, 11.0f, Theme::BORDER_DEFAULT, 1.0f);
+
+    const std::array<std::wstring_view, 4> steps = {
+        L"1. Chọn giả lập",
+        L"2. Quét cổng",
+        L"3. Kết nối",
+        L"4. Tối ưu"
+    };
+    const int activeStep = (connState_ == EmuConnectionState::Connected)
+        ? 3
+        : ((connState_ == EmuConnectionState::Checking) ? 2 : 0);
+
+    const float sw = (m.stepperRect.right - m.stepperRect.left - 24.0f) / 4.0f;
+    const float cy = (m.stepperRect.top + m.stepperRect.bottom) * 0.5f;
+    for (int i = 0; i < 4; ++i) {
+        const float sx = m.stepperRect.left + 12.0f + static_cast<float>(i) * sw;
+        const bool done = (i < activeStep);
+        const bool curr = (i == activeStep);
+        const D2D1_COLOR_F dotCol = done ? Theme::STATUS_OK : (curr ? Theme::TURBO_ARC_BLUE_START : Theme::BORDER_ACTIVE);
+        const D2D1_COLOR_F txtCol = (done || curr) ? Theme::TEXT_PRIMARY : Theme::TEXT_MUTED;
+        const D2D1_RECT_F pillR = D2D1::RectF(sx + 6.0f, cy - 13.0f, sx + sw - 22.0f, cy + 13.0f);
+        if (curr) {
+            draw::FillRoundRect(ui, pillR, 8.0f, Theme::ACCENT_SOFT_BG);
+        }
+        draw::FillCircle(ui, pillR.left + 14.0f, cy, 4.5f, dotCol);
+        draw::DrawTextClipped(
+            ui, steps[static_cast<size_t>(i)], ui.fontSmall,
+            D2D1::RectF(pillR.left + 25.0f, pillR.top, pillR.right - 4.0f, pillR.bottom),
+            txtCol, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        if (i < 3) {
+            draw::DrawTextClipped(
+                ui, L"→", ui.fontSmall,
+                D2D1::RectF(pillR.right, cy - 12.0f, pillR.right + 20.0f, cy + 12.0f),
+                Theme::TEXT_MUTED, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        }
+    }
 }
 
 void EmulatorView::RenderTopCard(const UiResources& ui, const LayoutMetrics& m) const {
-    const D2D1_RECT_F& card = m.topCard;
-    FillRoundRectCached(ui, brCardSurface_, card, Theme::RADIUS_CARD, Theme::BG_CARD_TOP);
-    draw::DrawRoundRect(ui, card, Theme::RADIUS_CARD, Theme::BORDER_DEFAULT, 1.0f);
+    if (!m.showMgmtCard) {
+        // --- DISCONNECTED / CHECKING: Centered 2-Column Layout ---
+        FillRoundRectCached(ui, brCardSurface_, m.preConnLeftCard, Theme::RADIUS_CARD, Theme::BG_CARD_TOP);
+        draw::DrawRoundRect(ui, m.preConnLeftCard, Theme::RADIUS_CARD, Theme::BORDER_DEFAULT, 1.0f);
 
-    const float ix = card.left + kCardPadX;
-    const float iy = card.top + kCardPadY;
-    const float rightLimit = (connState_ == EmuConnectionState::Connected)
-        ? (m.autoOptBtn.left - 12.0f)
-        : (m.restoreBtn.left - 12.0f);
-
-    // Card title
-    draw::DrawTextClipped(
-        ui,
-        L"Kết nối giả lập",
-        ui.fontHeading,
-        D2D1::RectF(ix, iy, (std::max)(ix + 80.0f, rightLimit), iy + 22.0f),
-        Theme::HEADER_TITLE_DEEP,
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-
-    // Status line (dot + text)
-    const float stTop = iy + 22.0f;
-    const float stBot = stTop + 20.0f;
-    const float dotCx = ix + 4.5f;
-    const float dotCy = (stTop + stBot) * 0.5f;
-    const float textX = ix + 14.0f;
-
-    if (connState_ == EmuConnectionState::Connected) {
-        draw::FillCircle(ui, dotCx, dotCy, 3.8f, Theme::STATUS_OK);
-
-        const std::wstring summary = scan_.deviceSummary.empty()
-            ? (L"Cổng " + std::to_wstring(scan_.port))
-            : scan_.deviceSummary;
-        const std::wstring connPrefix = L"Đã kết nối";
-        const float prefixW = (std::max)(66.0f, draw::MeasureTextWidth(ui, connPrefix, ui.fontSmall, 140.0f) + 2.0f);
-
+        const float lInL = m.preConnLeftCard.left + 20.0f;
+        const float lInR = m.preConnLeftCard.right - 20.0f;
         draw::DrawTextClipped(
-            ui,
-            connPrefix,
-            ui.fontSmall,
-            D2D1::RectF(textX, stTop, textX + prefixW, stBot),
-            Theme::STATUS_OK,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            ui, L"Kết nối ADB giả lập", ui.fontHeading,
+            D2D1::RectF(lInL, m.preConnLeftCard.top + 18.0f, lInR, m.preConnLeftCard.top + 44.0f),
+            Theme::HEADER_TITLE_DEEP, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
-        const std::wstring tail = L"  |  " + summary;
-        draw::DrawTextEllipsis(
-            ui,
-            tail,
-            ui.fontSmall,
-            D2D1::RectF(textX + prefixW, stTop, (std::max)(textX + prefixW + 40.0f, rightLimit), stBot),
-            Theme::TEXT_SECONDARY,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    } else if (connState_ == EmuConnectionState::Checking) {
-        draw::FillCircle(ui, dotCx, dotCy, 3.8f, Theme::ACCENT_PRIMARY);
-        draw::DrawTextEllipsis(
-            ui,
-            statusNote_.empty() ? L"Đang kết nối..." : statusNote_,
-            ui.fontSmall,
-            D2D1::RectF(textX, stTop, (std::max)(textX + 80.0f, rightLimit), stBot),
-            Theme::ACCENT_TEXT,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    } else {
-        draw::FillCircle(ui, dotCx, dotCy, 3.8f, Theme::EMU_DISCONNECTED_DOT);
-        draw::DrawTextClipped(
-            ui,
-            L"Chưa kết nối",
-            ui.fontSmall,
-            D2D1::RectF(textX, stTop, (std::max)(textX + 80.0f, rightLimit), stBot),
-            Theme::TEXT_SECONDARY,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    }
+        // 2 Vertical Brand Selection Cards: BlueStacks 5 & MSI App Player
+        for (int i = 0; i < kEmulatorBrandCount; ++i) {
+            const EmulatorBrand brand = (i == 1) ? EmulatorBrand::MsiAppPlayer : EmulatorBrand::BlueStacks5;
+            const bool isSel = (selectedBrand_ == brand);
+            const bool hov = (hover_.kind == HitKind::BrandPopupItem && hover_.index == i);
+            const D2D1_RECT_F& cr = m.brandPopupItems[i];
+            draw::FillRoundRect(ui, cr, 10.0f, isSel ? Theme::ACCENT_SOFT_BG : (hov ? Theme::BG_SURFACE_HOVER : Theme::BG_CARD_TINT));
+            draw::DrawRoundRect(ui, cr, 10.0f, isSel ? Theme::TURBO_ARC_BLUE_START : Theme::BORDER_DEFAULT, isSel ? 1.5f : 1.0f);
 
-    // Top-right buttons (32px height, 9px radius)
-    if (connState_ == EmuConnectionState::Connected) {
-        if (busy_) {
-            draw::FillRoundRect(ui, m.autoOptBtn, kTopBtnRadius, Theme::BG_SURFACE_SUBTLE);
-            draw::DrawRoundRect(ui, m.autoOptBtn, kTopBtnRadius, Theme::BORDER_DEFAULT, 1.0f);
+            const float rcy = (cr.top + cr.bottom) * 0.5f;
+            if (ui.rt && ui.brush) {
+                ui.brush->SetColor(isSel ? Theme::TURBO_ARC_BLUE_START : Theme::TEXT_MUTED);
+                ui.rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cr.left + 20.0f, rcy), 6.5f, 6.5f), ui.brush, isSel ? 1.7f : 1.2f);
+                if (isSel) {
+                    ui.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cr.left + 20.0f, rcy), 3.2f, 3.2f), ui.brush);
+                }
+            }
+
+            const bool installed = (i < static_cast<int>(discovery_.profiles.size())) ? discovery_.profiles[static_cast<size_t>(i)].installed : false;
             draw::DrawTextClipped(
-                ui, L"Tự động tối ưu", ui.fontSmall, m.autoOptBtn, Theme::TEXT_MUTED,
-                DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        } else {
-            ID2D1LinearGradientBrush* btnBr = (pressed_.kind == HitKind::BtnAutoOptimize)
-                ? brPrimaryBtnPressed_
-                : ((hover_.kind == HitKind::BtnAutoOptimize) ? brPrimaryBtnHover_ : brPrimaryBtn_);
-            FillRoundRectCached(ui, btnBr, m.autoOptBtn, kTopBtnRadius, Theme::BTN_PRIMARY_TOP);
-            const float cy = (m.autoOptBtn.top + m.autoOptBtn.bottom) * 0.5f;
-            const D2D1_RECT_F sparkleR = D2D1::RectF(
-                m.autoOptBtn.left + 12.0f, cy - 6.0f, m.autoOptBtn.left + 24.0f, cy + 6.0f);
-            icons::DrawSparkleMini(ui, sparkleR, Theme::TEXT_ON_ACCENT);
+                ui, EmulatorBrandDisplayName(brand), ui.fontBody,
+                D2D1::RectF(cr.left + 36.0f, cr.top + 8.0f, cr.right - 96.0f, rcy + 2.0f),
+                isSel ? Theme::ACCENT_TEXT : Theme::TEXT_PRIMARY,
+                DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             draw::DrawTextClipped(
-                ui,
-                L"Tự động tối ưu",
-                ui.fontSmall,
-                D2D1::RectF(sparkleR.right + 4.0f, m.autoOptBtn.top, m.autoOptBtn.right - 8.0f, m.autoOptBtn.bottom),
-                Theme::TEXT_ON_ACCENT,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                ui, installed ? L"Đã phát hiện trên máy" : L"Chưa tìm thấy đường dẫn mặc định", ui.fontBadge,
+                D2D1::RectF(cr.left + 36.0f, rcy + 1.0f, cr.right - 14.0f, cr.bottom - 8.0f),
+                installed ? Theme::STATUS_OK : Theme::TEXT_MUTED,
+                DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         }
-    }
 
-    if (busy_) {
-        draw::FillRoundRect(ui, m.restoreBtn, kTopBtnRadius, Theme::BG_SURFACE_SUBTLE);
-        draw::DrawRoundRect(ui, m.restoreBtn, kTopBtnRadius, Theme::BORDER_DEFAULT, 1.0f);
+        // ADB Port label + box + Quét cổng
         draw::DrawTextClipped(
-            ui, L"Khôi phục", ui.fontSmall, m.restoreBtn, Theme::TEXT_MUTED,
-            DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-
-        draw::FillRoundRect(ui, m.fixStartupBtn, kTopBtnRadius, Theme::BG_SURFACE_SUBTLE);
-        draw::DrawRoundRect(ui, m.fixStartupBtn, kTopBtnRadius, Theme::BORDER_DEFAULT, 1.0f);
-        draw::DrawTextClipped(
-            ui, L"Sửa lỗi khởi động", ui.fontSmall, m.fixStartupBtn, Theme::TEXT_MUTED,
-            DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    } else {
-        draw::DrawSecondaryButton(
-            ui, m.restoreBtn, L"Khôi phục",
-            hover_.kind == HitKind::BtnRestore,
-            pressed_.kind == HitKind::BtnRestore,
-            kTopBtnRadius);
-        draw::DrawSecondaryButton(
-            ui, m.fixStartupBtn, L"Sửa lỗi khởi động",
-            hover_.kind == HitKind::BtnFixStartup,
-            pressed_.kind == HitKind::BtnFixStartup,
-            kTopBtnRadius);
-    }
-
-    // 1px soft hairline divider between top row and controls row
-    const float dividerY = card.top + kCardPadY + kTopRowDividerOffsetY;
-    draw::DrawLine(ui, ix, dividerY, card.right - kCardPadX, dividerY, Theme::DIVIDER_SOFT, 1.0f);
-
-    // Labels above controls row
-    const float lblTop = m.brandDropRect.top - 20.0f;
-    const float lblBot = m.brandDropRect.top - 4.0f;
-    draw::DrawTextClipped(
-        ui, L"Giả lập", ui.fontBadge,
-        D2D1::RectF(m.brandDropRect.left, lblTop, m.brandDropRect.right, lblBot),
-        Theme::TEXT_SECONDARY,
-        DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    draw::DrawTextClipped(
-        ui, L"Cổng ADB", ui.fontBadge,
-        D2D1::RectF(m.portBoxRect.left, lblTop, m.portBoxRect.right, lblBot),
-        Theme::TEXT_SECONDARY,
-        DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-
-    // Brand Dropdown (BlueStacks 5 / MSI App Player)
-    {
-        const EmulatorProfile& prof = CurrentProfile();
-        const bool dropHover = !busy_ && (hover_.kind == HitKind::DropBrand || brandDropdownOpen_);
-        draw::FillRoundRect(ui, m.brandDropRect, Theme::RADIUS_CONTROL, Theme::BG_CARD);
-        draw::DrawRoundRect(
-            ui, m.brandDropRect, Theme::RADIUS_CONTROL,
-            brandDropdownOpen_ ? Theme::ACCENT_PRIMARY : (dropHover ? Theme::BORDER_ACTIVE : Theme::BORDER_DEFAULT),
-            brandDropdownOpen_ ? 1.5f : 1.0f);
-
-        const float cy = (m.brandDropRect.top + m.brandDropRect.bottom) * 0.5f;
-        draw::FillCircle(
-            ui, m.brandDropRect.left + 14.0f, cy, 3.8f,
-            prof.installed ? Theme::STATUS_OK : Theme::EMU_DISCONNECTED_DOT);
-
-        draw::DrawTextEllipsis(
-            ui,
-            EmulatorBrandDisplayName(selectedBrand_),
-            ui.fontBody,
-            D2D1::RectF(m.brandDropRect.left + 25.0f, m.brandDropRect.top, m.brandDropRect.right - 28.0f, m.brandDropRect.bottom),
-            Theme::TEXT_PRIMARY,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-
-        const D2D1_RECT_F chevR = D2D1::RectF(
-            m.brandDropRect.right - 24.0f, cy - 7.0f, m.brandDropRect.right - 10.0f, cy + 7.0f);
-        icons::DrawChevronMini(ui, chevR, brandDropdownOpen_, Theme::TEXT_SECONDARY);
-    }
-
-    // Port Input Box (static caret only — ZERO blink timer!)
-    {
-        const bool portHover = !busy_ && (hover_.kind == HitKind::PortInput);
-        draw::FillRoundRect(ui, m.portBoxRect, Theme::RADIUS_CONTROL, Theme::BG_CARD);
-        draw::DrawRoundRect(
-            ui, m.portBoxRect, Theme::RADIUS_CONTROL,
-            portFocused_ ? Theme::ACCENT_PRIMARY : (portHover ? Theme::BORDER_ACTIVE : Theme::BORDER_DEFAULT),
-            portFocused_ ? 1.5f : 1.0f);
-
-        const D2D1_RECT_F textR = D2D1::RectF(
-            m.portBoxRect.left + 11.0f, m.portBoxRect.top, m.portBoxRect.right - 11.0f, m.portBoxRect.bottom);
-        const std::wstring_view disp = portText_.empty() ? std::wstring_view(L"5555") : std::wstring_view(portText_);
-        draw::DrawTextClipped(
-            ui, disp, ui.fontBody, textR,
-            portText_.empty() ? Theme::TEXT_MUTED : Theme::TEXT_PRIMARY,
-            DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-
-        if (portFocused_) {
-            const float tw = portText_.empty() ? 0.0f : draw::MeasureTextWidth(ui, portText_, ui.fontBody, textR.right - textR.left);
-            const float cx = (std::min)(textR.right - 1.0f, textR.left + tw + 1.0f);
-            draw::DrawLine(ui, cx, m.portBoxRect.top + 8.0f, cx, m.portBoxRect.bottom - 8.0f, Theme::ACCENT_PRIMARY, 1.4f);
-        }
-    }
-
-    // Quét cổng button
-    if (busy_) {
-        draw::FillRoundRect(ui, m.scanPortBtn, Theme::RADIUS_PRIMARY_BTN, Theme::BG_SURFACE_SUBTLE);
-        draw::DrawRoundRect(ui, m.scanPortBtn, Theme::RADIUS_PRIMARY_BTN, Theme::BORDER_DEFAULT, 1.0f);
-        draw::DrawTextClipped(
-            ui, L"Quét cổng", ui.fontSmall, m.scanPortBtn, Theme::TEXT_MUTED,
-            DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    } else {
-        draw::DrawSecondaryButton(
-            ui, m.scanPortBtn, L"Quét cổng",
-            hover_.kind == HitKind::BtnScanPort,
-            pressed_.kind == HitKind::BtnScanPort,
-            Theme::RADIUS_PRIMARY_BTN);
-    }
-
-    // Kết nối (State 1) OR Quét lại + Ngắt kết nối (State 2)
-    if (connState_ == EmuConnectionState::Connected) {
-        if (busy_) {
-            draw::FillRoundRect(ui, m.connectBtn, Theme::RADIUS_PRIMARY_BTN, Theme::BG_SURFACE_SUBTLE);
-            draw::DrawRoundRect(ui, m.connectBtn, Theme::RADIUS_PRIMARY_BTN, Theme::BORDER_DEFAULT, 1.0f);
+            ui, L"Cổng ADB", ui.fontBadge,
+            D2D1::RectF(lInL, m.portBoxRect.top - 20.0f, m.portBoxRect.right, m.portBoxRect.top - 4.0f),
+            Theme::TEXT_SECONDARY, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        {
+            const bool portHover = !busy_ && (hover_.kind == HitKind::PortInput);
+            draw::FillRoundRect(ui, m.portBoxRect, Theme::RADIUS_CONTROL, Theme::BG_CARD);
+            draw::DrawRoundRect(ui, m.portBoxRect, Theme::RADIUS_CONTROL,
+                                portFocused_ ? Theme::ACCENT_PRIMARY : (portHover ? Theme::BORDER_ACTIVE : Theme::BORDER_DEFAULT),
+                                portFocused_ ? 1.5f : 1.0f);
+            const D2D1_RECT_F textR = D2D1::RectF(m.portBoxRect.left + 12.0f, m.portBoxRect.top, m.portBoxRect.right - 12.0f, m.portBoxRect.bottom);
             draw::DrawTextClipped(
-                ui, L"Quét lại", ui.fontSmall, m.connectBtn, Theme::TEXT_MUTED,
-                DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        } else {
-            draw::DrawSecondaryButton(
-                ui, m.connectBtn, L"Quét lại",
-                hover_.kind == HitKind::BtnConnectOrRescan,
-                pressed_.kind == HitKind::BtnConnectOrRescan,
-                Theme::RADIUS_PRIMARY_BTN);
+                ui, portText_.empty() ? std::wstring_view(L"5555") : std::wstring_view(portText_),
+                ui.fontBody, textR, portText_.empty() ? Theme::TEXT_MUTED : Theme::TEXT_PRIMARY,
+                DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            if (portFocused_) {
+                const float tw = portText_.empty() ? 0.0f : draw::MeasureTextWidth(ui, portText_, ui.fontBody, textR.right - textR.left);
+                const float cx = (std::min)(textR.right - 1.0f, textR.left + tw + 1.0f);
+                draw::DrawLine(ui, cx, m.portBoxRect.top + 8.0f, cx, m.portBoxRect.bottom - 8.0f, Theme::ACCENT_PRIMARY, 1.4f);
+            }
         }
-        DrawSoftDangerButton(
-            ui,
-            m.disconnectBtn,
-            L"Ngắt kết nối",
-            hover_.kind == HitKind::BtnDisconnect,
-            pressed_.kind == HitKind::BtnDisconnect,
-            busy_,
-            Theme::RADIUS_PRIMARY_BTN);
-    } else {
+        draw::DrawSecondaryButton(ui, m.scanPortBtn, L"Quét cổng",
+                                  hover_.kind == HitKind::BtnScanPort, pressed_.kind == HitKind::BtnScanPort,
+                                  Theme::RADIUS_PRIMARY_BTN);
+
+        // Primary Kết nối button
         const bool disabled = busy_ || (connState_ == EmuConnectionState::Checking);
         const std::wstring_view lbl = (connState_ == EmuConnectionState::Checking) ? L"Đang kết nối..." : L"Kết nối";
         if (disabled) {
-            draw::FillRoundRect(ui, m.connectBtn, Theme::RADIUS_PRIMARY_BTN, Theme::BG_SURFACE_SUBTLE);
-            draw::DrawRoundRect(ui, m.connectBtn, Theme::RADIUS_PRIMARY_BTN, Theme::BORDER_DEFAULT, 1.0f);
-            draw::DrawTextClipped(
-                ui, lbl, ui.fontSmall, m.connectBtn, Theme::TEXT_MUTED,
-                DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            draw::FillRoundRect(ui, m.connectBtn, 10.0f, Theme::BG_SURFACE_SUBTLE);
+            draw::DrawRoundRect(ui, m.connectBtn, 10.0f, Theme::BORDER_DEFAULT, 1.0f);
+            draw::DrawTextClipped(ui, lbl, ui.fontBody, m.connectBtn, Theme::TEXT_MUTED,
+                                  DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         } else {
             ID2D1LinearGradientBrush* btnBr = (pressed_.kind == HitKind::BtnConnectOrRescan)
                 ? brPrimaryBtnPressed_
                 : ((hover_.kind == HitKind::BtnConnectOrRescan) ? brPrimaryBtnHover_ : brPrimaryBtn_);
-            FillRoundRectCached(ui, btnBr, m.connectBtn, Theme::RADIUS_PRIMARY_BTN, Theme::BTN_PRIMARY_TOP);
-            draw::DrawTextClipped(
-                ui, lbl, ui.fontSmall, m.connectBtn, Theme::TEXT_ON_ACCENT,
-                DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            FillRoundRectCached(ui, btnBr, m.connectBtn, 10.0f, Theme::BTN_PRIMARY_TOP);
+            draw::DrawTextClipped(ui, lbl, ui.fontBody, m.connectBtn, Theme::TEXT_ON_ACCENT,
+                                  DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         }
+
+        // Right Card: Hỗ trợ khởi động
+        FillRoundRectCached(ui, brCardSurface_, m.preConnRightCard, Theme::RADIUS_CARD, Theme::BG_CARD_TOP);
+        draw::DrawRoundRect(ui, m.preConnRightCard, Theme::RADIUS_CARD, Theme::BORDER_DEFAULT, 1.0f);
+        const float rInL = m.preConnRightCard.left + 20.0f;
+        const float rInR = m.preConnRightCard.right - 20.0f;
+        draw::DrawTextClipped(
+            ui, L"Hỗ trợ khởi động", ui.fontHeading,
+            D2D1::RectF(rInL, m.preConnRightCard.top + 18.0f, rInR, m.preConnRightCard.top + 44.0f),
+            Theme::HEADER_TITLE_DEEP, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+        const std::array<std::wstring_view, 3> guideLines = {
+            L"1. Mở BlueStacks 5 hoặc MSI App Player trên máy.",
+            L"2. Vào Cài đặt → Nâng cao → Bật Android Debug Bridge (ADB).",
+            L"3. Bấm Quét cổng để tự tìm số cổng, sau đó bấm Kết nối."
+        };
+        float gy = m.preConnRightCard.top + 62.0f;
+        for (int i = 0; i < 3; ++i) {
+            draw::DrawTextClipped(
+                ui, guideLines[static_cast<size_t>(i)], ui.fontSmall,
+                D2D1::RectF(rInL, gy, rInR, gy + 36.0f),
+                Theme::TEXT_SECONDARY, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            gy += 38.0f;
+        }
+
+        draw::DrawSecondaryButton(ui, m.fixStartupBtn, L"Sửa lỗi khởi động (99%)",
+                                  hover_.kind == HitKind::BtnFixStartup, pressed_.kind == HitKind::BtnFixStartup,
+                                  10.0f);
+        draw::DrawSecondaryButton(ui, m.restoreBtn, L"Khôi phục",
+                                  hover_.kind == HitKind::BtnRestore, pressed_.kind == HitKind::BtnRestore,
+                                  10.0f);
+        return;
     }
 
-    // Hint line
-    const float hintTop = m.brandDropRect.bottom + 10.0f;
-    draw::DrawTextClipped(
-        ui,
-        L"Mở giả lập, bật Android Debug Bridge (ADB) trong cài đặt của giả lập rồi bấm Quét cổng hoặc Kết nối.",
-        ui.fontSmall,
-        D2D1::RectF(ix, hintTop, card.right - kCardPadX, card.bottom - 10.0f),
-        Theme::TEXT_SECONDARY,
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    // --- CONNECTED: Slim 1-Row Status Bar ---
+    const D2D1_RECT_F& card = m.topCard;
+    FillRoundRectCached(ui, brCardSurface_, card, 12.0f, Theme::BG_CARD_TOP);
+    draw::DrawRoundRect(ui, card, 12.0f, Theme::BORDER_DEFAULT, 1.0f);
+
+    const float cy = (card.top + card.bottom) * 0.5f;
+    draw::FillCircle(ui, card.left + 18.0f, cy, 4.2f, Theme::STATUS_OK);
+    const std::wstring connText = L"Đã kết nối " + std::wstring(EmulatorBrandDisplayName(selectedBrand_)) +
+                                  L"  •  Cổng " + std::to_wstring(scan_.port);
+    draw::DrawTextEllipsis(
+        ui, connText, ui.fontBody,
+        D2D1::RectF(card.left + 30.0f, card.top, m.restoreBtn.left - 12.0f, card.bottom),
+        Theme::TEXT_PRIMARY, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+    draw::DrawSecondaryButton(ui, m.restoreBtn, L"Khôi phục",
+                              hover_.kind == HitKind::BtnRestore, pressed_.kind == HitKind::BtnRestore, 8.0f);
+    draw::DrawSecondaryButton(ui, m.fixStartupBtn, L"Sửa lỗi khởi động",
+                              hover_.kind == HitKind::BtnFixStartup, pressed_.kind == HitKind::BtnFixStartup, 8.0f);
+    {
+        ID2D1LinearGradientBrush* btnBr = (pressed_.kind == HitKind::BtnAutoOptimize)
+            ? brPrimaryBtnPressed_
+            : ((hover_.kind == HitKind::BtnAutoOptimize) ? brPrimaryBtnHover_ : brPrimaryBtn_);
+        FillRoundRectCached(ui, btnBr, m.autoOptBtn, 8.0f, Theme::BTN_PRIMARY_TOP);
+        draw::DrawTextClipped(ui, L"Tự động tối ưu", ui.fontSmall, m.autoOptBtn, Theme::TEXT_ON_ACCENT,
+                              DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    }
+    draw::DrawSecondaryButton(ui, m.connectBtn, L"Quét lại",
+                              hover_.kind == HitKind::BtnConnectOrRescan, pressed_.kind == HitKind::BtnConnectOrRescan, 8.0f);
+    DrawSoftDangerButton(ui, m.disconnectBtn, L"Ngắt kết nối",
+                         hover_.kind == HitKind::BtnDisconnect, pressed_.kind == HitKind::BtnDisconnect,
+                         busy_, 8.0f);
 }
 
 void EmulatorView::RenderManagementCard(const UiResources& ui, const LayoutMetrics& m) const {

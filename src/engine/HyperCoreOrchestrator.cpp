@@ -4250,14 +4250,92 @@ HyperCoreApplyResult HyperCoreOrchestrator::ApplyDraftPlanSync(
             itemOk = ApplyLayerRegDword(OwnershipLayer::HyperCore, HKEY_LOCAL_MACHINE,
                                         L"SYSTEM\\CurrentControlSet\\Control\\Power", L"CsEnabled", 0U, it.id);
             verified = itemOk;
+        } else if (!targetEnable &&
+                   (it.id == "hc_cpu_win32_prio" ||
+                    it.id == "hc_cpu_power_throttle" ||
+                    it.id == "hc_storage_ssd_power")) {
+            // Peel HyperCore's own backup layer records first so values created via
+            // ApplyLayerRegDword / ApplyLayerPowerSetting return to exact original state
+            // (including <absent> deletion and per-scheme AC/DC restoration).
+            bool peeledAny = false;
+            bool peelOk = true;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                EnsureLoadedLocked();
+                if (it.id == "hc_cpu_win32_prio" || it.id == "hc_cpu_power_throttle") {
+                    const wchar_t* targetVal = (it.id == "hc_cpu_win32_prio")
+                                                   ? L"Win32PrioritySeparation"
+                                                   : L"PowerThrottlingOff";
+                    for (auto rit = backup_.regLayers.begin(); rit != backup_.regLayers.end();) {
+                        if (rit->second.hasHyperCore && EqualsIgnoreCaseW(rit->second.valueName, targetVal)) {
+                            peeledAny = true;
+                            rit->second.hasHyperCore = false;
+                            if (!WriteRegRecordEffectiveLocked(rit->second)) {
+                                peelOk = false;
+                            }
+                        }
+                        if (!rit->second.hasHyperCore && !rit->second.hasOverdrive) {
+                            rit = backup_.regLayers.erase(rit);
+                        } else {
+                            ++rit;
+                        }
+                    }
+                } else {
+                    for (auto pit = backup_.powerLayers.begin(); pit != backup_.powerLayers.end();) {
+                        GUID sg{};
+                        const bool isDiskSub =
+                            ParseGuidString(pit->second.subGroupGuid, sg) && GuidsEqual(sg, kSubgroupDisk);
+                        if (pit->second.hasHyperCore && isDiskSub) {
+                            peeledAny = true;
+                            pit->second.hasHyperCore = false;
+                            pit->second.hcHasAc = false;
+                            pit->second.hcHasDc = false;
+                            if (!WritePowerRecordEffectiveLocked(pit->second)) {
+                                peelOk = false;
+                            }
+                        }
+                        if (!pit->second.hasHyperCore && !pit->second.hasOverdrive) {
+                            pit = backup_.powerLayers.erase(pit);
+                        } else {
+                            ++pit;
+                        }
+                    }
+                }
+                if (peeledAny) {
+                    (void)SaveBackupLocked();
+                }
+            }
+            if (peeledAny) {
+                itemOk = peelOk;
+                verified = peelOk;
+            } else {
+                const TweakOpSummary op = tweakEngine.SetTweakEnabled(it.tweakId, false);
+                itemOk = op.ok;
+                verified = op.ok;
+            }
         } else if (!it.tweakId.empty()) {
             if (it.id == "hc_sec_defender_rt_off" && targetEnable && IsTamperProtectionActiveLive()) {
                 res.tamperProtectionNotice = true;
             }
             const TweakOpSummary op = tweakEngine.SetTweakEnabled(it.tweakId, targetEnable);
             itemOk = op.ok;
-            const bool liveNow = tweakEngine.QueryTweakRealState(it.tweakId);
-            verified = itemOk && (liveNow == targetEnable || it.requiresReboot);
+            if (!targetEnable &&
+                (it.id == "hc_cpu_unpark_cores" ||
+                 it.id == "hc_gpu_intel_perf" ||
+                 it.id == "hc_storage_ssd_power" ||
+                 it.id == "hc_storage_ssd_trim" ||
+                 it.id == "hc_win_ssdp_off" ||
+                 it.id == "hc_win_telemetry_tasks" ||
+                 it.id == "hc_cpu_power_throttle" ||
+                 it.id == "hc_cpu_win32_prio")) {
+                // TweakEngine already restores and verifies against immutable First-Touch original;
+                // if the machine's original value equaled the optimized value (e.g. TRIM=0, SSDPSRV=Disabled,
+                // CPMINCORES=100, IntelGfx=2, or pre-disabled task), live state stays true by design.
+                verified = itemOk;
+            } else {
+                const bool liveNow = tweakEngine.QueryTweakRealState(it.tweakId);
+                verified = itemOk && (liveNow == targetEnable || it.requiresReboot);
+            }
         } else {
             ++res.skipped;
             continue;
@@ -4669,20 +4747,53 @@ LegacyRiskyNotice HyperCoreOrchestrator::DetectLegacyRiskyEnabledItemsSync(Tweak
     const DriftReport drift = RunDriftCheckSync();
     const std::vector<HyperCorePlanItem> catalog = BuildLiveCatalogSync(tweakEngine, hw, &compat, &drift);
 
+    int filteredOutSafeOrWarn = 0;
+    std::string auditText = "\n[RISKY_BANNER_AUDIT]\n";
     for (const auto& it : catalog) {
         const bool isLiveOn = (it.liveState == HyperCoreItemLiveState::Applied) || it.activeOutsideGate;
         if (!isLiveOn) {
             continue;
         }
-        if (it.affects != TweakAffects::None || !it.safeSet || it.activeOutsideGate) {
+        const bool isHighRisk = (it.risk == HyperCoreRisk::Risky);
+        if (isHighRisk) {
             notice.items.push_back(it);
+            auditText += "  INCLUDED_HIGH_RISK id=" + it.id +
+                         " tweakId=" + it.tweakId +
+                         " safeSet=" + std::string(it.safeSet ? "1" : "0") +
+                         " outsideGate=" + std::string(it.activeOutsideGate ? "1" : "0") +
+                         " affects=" + std::to_string(static_cast<int>(it.affects)) + "\n";
+        } else if (it.affects != TweakAffects::None || !it.safeSet || it.activeOutsideGate) {
+            ++filteredOutSafeOrWarn;
+            auditText += "  EXCLUDED_NON_HIGH_RISK id=" + it.id +
+                         " risk=" + std::to_string(static_cast<int>(it.risk)) +
+                         " safeSet=" + std::string(it.safeSet ? "1" : "0") +
+                         " outsideGate=" + std::string(it.activeOutsideGate ? "1" : "0") +
+                         " affects=" + std::to_string(static_cast<int>(it.affects)) + "\n";
         }
     }
 
     notice.count = static_cast<int>(notice.items.size());
+    auditText += "highRiskCount=" + std::to_string(notice.count) +
+                 " excludedSafeOrWarnCount=" + std::to_string(filteredOutSafeOrWarn) + "\n";
+    {
+        std::wstring cfgDir = BackupManager::Instance().GetConfigDir();
+        if (!cfgDir.empty() && cfgDir.back() != L'\\' && cfgDir.back() != L'/') {
+            cfgDir.push_back(L'\\');
+        }
+        const std::wstring logPath = cfgDir + L"banner_audit.log";
+        std::string existing;
+        if (const auto opt = ReadUtf8FileSafe(logPath); opt.has_value()) {
+            existing = *opt;
+            if (existing.size() > 65536u) {
+                existing.clear();
+            }
+        }
+        (void)AtomicWriteUtf8File(logPath, existing + auditText);
+    }
+
     if (notice.count > 0) {
         notice.bannerTextVi = L"Phát hiện " + std::to_wstring(notice.count) +
-                              L" tinh chỉnh đang bật có thể ảnh hưởng ổn định hệ thống — bấm Xem và khôi phục nếu cần.";
+                              L" tinh chỉnh rủi ro cao đang bật — bấm Xem và khôi phục nếu cần.";
     }
     return notice;
 }

@@ -13,6 +13,7 @@
 
 #include "engine/CompatProfileEngine.h"
 
+#include "core/AtomicFile.h"
 #include "core/BackupManager.h"
 #include "core/OemVendorDetector.h"
 #include "core/Win32Guards.h"
@@ -376,8 +377,30 @@ void ProbeCorporateManagement(CompatProfile& prof) {
     prof.isEntraJoined = RegKeyHasSubKeys64(
         HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\CloudDomainJoin\\JoinInfo");
 
-    // 3. MDM / Intune Enrollment (check for non-empty UPN or ProviderID in Enrollments subkeys)
+    // 3. MDM / Intune Enrollment: ignore Windows built-in default authorities
+    //    (Local Authority / Cloud Authority / Deploy Authority / WMI_Bridge_Server)
+    //    which exist on every personal Windows 10/11 PC with empty UPN & no MDM URL.
+    std::string auditLog;
+    auditLog.reserve(1024);
+    auditLog += "[MDM_AUDIT]\n";
+    auditLog += "isDomainJoined=" + std::string(prof.isDomainJoined ? "1" : "0") + "\n";
+    auditLog += "isEntraJoined=" + std::string(prof.isEntraJoined ? "1" : "0") + "\n";
     {
+        auto isBuiltinAuthority = [](const std::wstring& p) noexcept {
+            return ::_wcsicmp(p.c_str(), L"Local Authority") == 0 ||
+                   ::_wcsicmp(p.c_str(), L"Cloud Authority") == 0 ||
+                   ::_wcsicmp(p.c_str(), L"Deploy Authority") == 0 ||
+                   ::_wcsicmp(p.c_str(), L"WMI_Bridge_Server") == 0;
+        };
+        auto toAsciiLossy = [](const std::wstring& ws) {
+            std::string out;
+            out.reserve(ws.size());
+            for (wchar_t ch : ws) {
+                out.push_back((ch >= 32 && ch <= 126) ? static_cast<char>(ch) : '?');
+            }
+            return out;
+        };
+
         HKEY raw = nullptr;
         if (::RegOpenKeyExW(
                 HKEY_LOCAL_MACHINE,
@@ -395,9 +418,35 @@ void ProbeCorporateManagement(CompatProfile& prof) {
                 }
                 const std::wstring subPath = L"SOFTWARE\\Microsoft\\Enrollments\\" + std::wstring(subName);
                 const std::wstring provider = ReadRegString64(HKEY_LOCAL_MACHINE, subPath.c_str(), L"ProviderID");
-                if (!provider.empty()) {
+                const std::wstring upn = ReadRegString64(HKEY_LOCAL_MACHINE, subPath.c_str(), L"UPN");
+                const std::wstring discUrl =
+                    ReadRegString64(HKEY_LOCAL_MACHINE, subPath.c_str(), L"DiscoveryServiceFullURL");
+                DWORD enrollType = 0;
+                const bool hasType = ReadRegDword64(HKEY_LOCAL_MACHINE, subPath.c_str(), L"EnrollmentType", enrollType);
+                DWORD enrollState = 0;
+                (void)ReadRegDword64(HKEY_LOCAL_MACHINE, subPath.c_str(), L"EnrollmentState", enrollState);
+
+                if (provider.empty() && upn.empty() && discUrl.empty()) {
+                    continue;
+                }
+
+                const bool builtinOnly = isBuiltinAuthority(provider) && upn.empty() && discUrl.empty();
+                const bool isRealMdm =
+                    !builtinOnly &&
+                    (!upn.empty() || !discUrl.empty() ||
+                     (!provider.empty() && !isBuiltinAuthority(provider) &&
+                      hasType && (enrollType == 6U || enrollType == 13U || enrollType == 26U) && enrollState == 1U));
+
+                auditLog += "  subkey=" + toAsciiLossy(subName) +
+                            " provider=" + toAsciiLossy(provider) +
+                            " upn=" + toAsciiLossy(upn) +
+                            " discUrl=" + toAsciiLossy(discUrl) +
+                            " type=" + std::to_string(enrollType) +
+                            " state=" + std::to_string(enrollState) +
+                            " => " + (isRealMdm ? "REAL_MDM" : "IGNORED_DEFAULT") + "\n";
+
+                if (isRealMdm) {
                     prof.isIntuneEnrolled = true;
-                    break;
                 }
             }
         }
@@ -418,6 +467,17 @@ void ProbeCorporateManagement(CompatProfile& prof) {
     // Wave 53 Part B: Do NOT set isCorporateManaged solely from local Policies keys (personal PCs have local policy keys!).
     prof.isCorporateManaged =
         prof.isDomainJoined || prof.isEntraJoined || prof.isIntuneEnrolled;
+
+    auditLog += "isIntuneEnrolled=" + std::string(prof.isIntuneEnrolled ? "1" : "0") + "\n";
+    auditLog += "hasCorporatePolicies=" + std::string(prof.hasCorporatePolicies ? "1" : "0") + "\n";
+    auditLog += "isCorporateManaged=" + std::string(prof.isCorporateManaged ? "1" : "0") + "\n\n";
+    {
+        std::wstring cfgDir = BackupManager::Instance().GetConfigDir();
+        if (!cfgDir.empty() && cfgDir.back() != L'\\' && cfgDir.back() != L'/') {
+            cfgDir.push_back(L'\\');
+        }
+        (void)AtomicWriteUtf8File(cfgDir + L"banner_audit.log", auditLog);
+    }
 }
 
 bool ProbeBitLockerActiveSafe() noexcept {

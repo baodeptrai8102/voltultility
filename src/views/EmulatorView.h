@@ -227,6 +227,11 @@ private:
         D2D1_RECT_F connectBtn{};
         D2D1_RECT_F disconnectBtn{};
 
+        // Top 4-Step Stepper & Pre-Connect 2-Column Cards
+        D2D1_RECT_F stepperRect{};
+        D2D1_RECT_F preConnLeftCard{};
+        D2D1_RECT_F preConnRightCard{};
+
         // Brand dropdown popup
         D2D1_RECT_F brandPopupRect{};
         std::array<D2D1_RECT_F, kEmulatorBrandCount> brandPopupItems{};

@@ -1938,7 +1938,7 @@ void ShutdownSubView::RenderOverflowPopup(const UiResources& ui, const LayoutMet
             : (sel ? Theme::ACCENT_TEXT : Theme::TEXT_PRIMARY);
         const std::wstring_view descText = avail
             ? L"Lưu phiên làm việc xuống ổ đĩa rồi tắt nguồn"
-            : L"Chưa bật tệp ngủ đông";
+            : L"Máy đang tắt Hibernate";
 
         draw::DrawTextEllipsis(
             ui, L"Ngủ đông", fontTileTitle13Semi_ ? fontTileTitle13Semi_ : ui.fontBody,

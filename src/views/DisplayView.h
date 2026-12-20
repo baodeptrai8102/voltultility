@@ -137,6 +137,7 @@ private:
         D2D1_RECT_F previewCanvasRect{};
         D2D1_RECT_F compareStripRect{};
         D2D1_RECT_F modeHintRect{};
+        D2D1_RECT_F actionBarRect{};
         D2D1_RECT_F restoreNativeBtnRect{};
         D2D1_RECT_F applyModeBtnRect{};
 
@@ -149,19 +150,22 @@ private:
         float resCellW = 0.0f;
         float resCellH = 0.0f;
         float resCellGapX = 8.0f;
-        float resCellGapY = 8.0f;
+        float resCellGapY = 6.0f;
         float resContentH = 0.0f;
         float resMaxScroll = 0.0f;
 
         D2D1_RECT_F hzCardRect{};
         std::vector<D2D1_RECT_F> hzPillRects;
         bool hzTwoRows = false;
+        float hzRowH = 34.0f;
 
         D2D1_RECT_F scalingCardRect{};
         std::array<D2D1_RECT_F, kScalingCount> scalingBtnRects{};
         D2D1_RECT_F scalingDescRect{};
+        D2D1_RECT_F quickResNoteRect{};
 
-        // Sub-Tab 1: Màu sắc & Gamma (01 Direct Sliders, 02 Quick Presets)
+        // Sub-Tab 1: Màu sắc & Gamma (Top 4-Preset Row + Bottom 52/48 Split)
+        D2D1_RECT_F presetStripRect{};
         D2D1_RECT_F colorLeftCardRect{};
         std::array<D2D1_RECT_F, kSliderCount> sliderRowRects{};
         std::array<D2D1_RECT_F, kSliderCount> sliderTrackRects{};

@@ -2156,13 +2156,18 @@ EmulatorDeepScanResult EmulatorManager::ConnectAndDeepScan(EmulatorBrand brand,
                          combined.find("already connected") != std::string::npos);
 
     if (!conn.launched || conn.timedOut || refused || !okConn || !CheckDeviceOnline(adbPath, serial, &cancelRequested_)) {
+        const std::string rawOut = TrimAscii(conn.stdoutText + " | " + conn.stderrText);
+        const bool isRefused10061 = refused || (combined.find("10061") != std::string::npos);
         BackupManager::Instance().LogError(
             "emu_connect",
             "connect",
-            conn.timedOut ? ERROR_TIMEOUT : conn.exitCode,
-            TrimAscii(conn.stdoutText + " | " + conn.stderrText));
-        res.title = L"Kết nối giả lập thất bại (cổng " + std::to_wstring(port) + L")";
-        res.detail = L"Giả lập chưa mở hoặc chưa bật chế độ gỡ lỗi trong phần cài đặt nâng cao.";
+            conn.timedOut ? ERROR_TIMEOUT : (isRefused10061 ? 10061UL : conn.exitCode),
+            isRefused10061
+                ? "Chưa mở BlueStacks / MSI hoặc chưa bật ADB (cổng " + std::to_string(port) + ")"
+                : rawOut);
+        res.title = L"Chưa mở BlueStacks / MSI hoặc chưa bật ADB";
+        res.detail = L"Hãy mở giả lập và bật ADB trong Cài đặt nâng cao rồi thử kết nối lại (cổng " +
+                     std::to_wstring(port) + L").";
         return res;
     }
 

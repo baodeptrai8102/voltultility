@@ -690,6 +690,28 @@ OpResult WinService::SetAndStop(const std::string& actionId,
                     serviceName.c_str(),
                     SERVICE_QUERY_STATUS | (stopNow ? SERVICE_STOP : 0u)));
             }
+            if (!svc) {
+                DWORD regStart = 0;
+                const bool isPackaged =
+                    (WinRegistry::ReadDword(
+                         HKEY_LOCAL_MACHINE,
+                         L"SYSTEM\\CurrentControlSet\\Services\\" + serviceName,
+                         L"Type")
+                         .value_or(0u) &
+                     0x200u) != 0u;
+                const bool hasRegStart = ReadServiceStartFromRegistry(serviceName, regStart);
+                if (isPackaged || (hasRegStart && regStart == targetStartType)) {
+                    backup.RecordChange(
+                        actionId,
+                        "service",
+                        std::string(isPackaged ? "SKIP_PACKAGED " : "ALREADY_SET ") + svcUtf8,
+                        true);
+                    return {
+                        true,
+                        ERROR_SUCCESS,
+                        L"Dịch vụ đóng gói được Windows bảo vệ — bỏ qua an toàn: " + serviceName};
+                }
+            }
         }
         if (!svc) {
             const DWORD openErr = ::GetLastError();
@@ -718,6 +740,17 @@ OpResult WinService::SetAndStop(const std::string& actionId,
     orig.startType = origStartType;
     orig.wasRunning = IsRunningState(curState);
     backup.RecordServiceOriginalOnce(svcUtf8, orig);
+
+    // Idempotent fast-path: service is already at target start type and (if stop requested) stopped.
+    if (origStartType == targetStartType && (!stopNow || curState == SERVICE_STOPPED)) {
+        backup.RecordChange(
+            actionId,
+            "service",
+            svcUtf8 + " already startType=" + std::to_string(targetStartType) +
+                (curState == SERVICE_STOPPED ? " stopped" : ""),
+            true);
+        return {true, ERROR_SUCCESS, L"Dịch vụ đã ở đúng trạng thái yêu cầu: " + serviceName};
+    }
 
     if (clearFailureActions) {
         (void)ClearFailureActions(actionId, serviceName);

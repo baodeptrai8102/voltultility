@@ -160,6 +160,16 @@ public:
                   DWORD errCode,
                   const std::string& detail);
 
+    // Suppresses LogError appends on the current thread during synthetic self-tests
+    // so mock failures never pollute the user's real config/errors.log.
+    class ScopedSuppressErrorLog {
+    public:
+        ScopedSuppressErrorLog() noexcept;
+        ~ScopedSuppressErrorLog() noexcept;
+        ScopedSuppressErrorLog(const ScopedSuppressErrorLog&) = delete;
+        ScopedSuppressErrorLog& operator=(const ScopedSuppressErrorLog&) = delete;
+    };
+
     void RecordChange(const std::string& actionId,
                       const std::string& category,
                       const std::string& detail,

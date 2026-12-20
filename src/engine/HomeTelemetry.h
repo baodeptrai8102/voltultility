@@ -132,6 +132,9 @@ private:
     double baseMHz_ = 0.0;
     bool cpuPrimed_ = false;
     uint64_t lastSampleTickMs_ = 0;
+    bool hasLastCpuSample_ = false;
+    float lastCpuPct_ = 0.0f;
+    float lastGpuPct_ = 0.0f;
 
     bool sysTimePrimed_ = false;
     uint64_t lastSysTimeTickMs_ = 0;
