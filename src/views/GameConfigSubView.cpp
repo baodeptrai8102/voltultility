@@ -374,10 +374,36 @@ void DrawAnimatedTogglePill(const UiResources& ui,
     }
 }
 
+std::wstring CompactDisplayPath(const std::wstring& fullPath) {
+    if (fullPath.empty()) {
+        return {};
+    }
+    wchar_t localAppBuf[MAX_PATH]{};
+    const DWORD n = ::GetEnvironmentVariableW(L"LOCALAPPDATA", localAppBuf, static_cast<DWORD>(std::size(localAppBuf)));
+    if (n > 0 && n < std::size(localAppBuf)) {
+        const std::wstring_view prefix(localAppBuf, n);
+        if (fullPath.size() >= prefix.size()) {
+            bool match = true;
+            for (size_t i = 0; i < prefix.size(); ++i) {
+                const wchar_t a = (fullPath[i] >= L'A' && fullPath[i] <= L'Z') ? static_cast<wchar_t>(fullPath[i] - L'A' + L'a') : fullPath[i];
+                const wchar_t b = (prefix[i] >= L'A' && prefix[i] <= L'Z') ? static_cast<wchar_t>(prefix[i] - L'A' + L'a') : prefix[i];
+                if (a != b) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match && (fullPath.size() == prefix.size() || fullPath[prefix.size()] == L'\\')) {
+                return L"%LOCALAPPDATA%" + fullPath.substr(prefix.size());
+            }
+        }
+    }
+    return fullPath;
+}
+
 std::wstring_view DescribeGameProfile(GameId id) noexcept {
     switch (id) {
         case GameId::Roblox:
-            return L"Tinh chỉnh chất lượng đổ bóng, tắt hậu kỳ nặng và khóa trần FPS mượt cho Roblox.";
+            return L"Tự nhận diện Roblox gốc, Bloxstrap, Fishstrap… — giữ nguyên FastFlags riêng của bạn và sao lưu trước khi tối ưu.";
         case GameId::MinecraftJava:
             return L"Tối ưu tầm nhìn hiển thị, giảm hạt hiệu ứng nặng và đồng bộ khung hình cho Minecraft Java.";
         case GameId::Valorant:
@@ -1026,8 +1052,8 @@ void GameConfigSubView::RenderSubTabGameFiles(const UiResources& ui, const Layou
             1.75f,
             stripCol);
 
-        // Top-right primary status pill: Sẵn sàng / Đang chạy / Chưa tìm thấy game
-        std::wstring_view statusLbl = L"Chưa tìm thấy game";
+        // Top-right primary status pill: Đã tìm thấy • <Launcher> / Sẵn sàng / Đang chạy / Chưa tìm thấy game
+        std::wstring statusLbl = L"Chưa tìm thấy game";
         D2D1_COLOR_F stBg = Theme::BG_SURFACE_SUBTLE;
         D2D1_COLOR_F stBd = Theme::BORDER_DEFAULT;
         D2D1_COLOR_F stTx = Theme::TEXT_MUTED;
@@ -1042,7 +1068,11 @@ void GameConfigSubView::RenderSubTabGameFiles(const UiResources& ui, const Layou
             stDot = Theme::RISK49_WARN_ACCENT;
             stWithDot = true;
         } else if (g.installed) {
-            statusLbl = L"Sẵn sàng";
+            if (g.id == GameId::Roblox && !g.detectedLauncherLabel.empty()) {
+                statusLbl = L"Đã tìm thấy • " + g.detectedLauncherLabel;
+            } else {
+                statusLbl = L"Sẵn sàng";
+            }
             stBg = Theme::RISK49_SAFE_BG;
             stBd = Theme::RISK49_SAFE_BORDER;
             stTx = Theme::RISK49_SAFE_ACCENT;
@@ -1050,10 +1080,11 @@ void GameConfigSubView::RenderSubTabGameFiles(const UiResources& ui, const Layou
             stWithDot = true;
         }
 
+        const float maxPillW = (g.id == GameId::Roblox && g.installed && !g.running) ? 280.0f : 150.0f;
         const float stW = (std::clamp)(
-            draw::MeasureTextWidth(ui, statusLbl, ui.fontBadge, 150.0f) + (stWithDot ? 24.0f : 18.0f),
+            draw::MeasureTextWidth(ui, statusLbl, ui.fontBadge, maxPillW) + (stWithDot ? 24.0f : 18.0f),
             76.0f,
-            142.0f);
+            maxPillW + 16.0f);
         const D2D1_RECT_F stPill = D2D1::RectF(
             gc.card.right - 14.0f - stW,
             gc.card.top + 11.0f,
@@ -1105,14 +1136,21 @@ void GameConfigSubView::RenderSubTabGameFiles(const UiResources& ui, const Layou
         std::wstring noteText;
         D2D1_COLOR_F noteCol = Theme::TEXT_MUTED;
         if (g.installed && g.running) {
-            noteText = L"Hãy đóng hoàn toàn trò chơi trước khi áp dụng cấu hình.";
+            noteText = (g.id == GameId::Roblox)
+                ? L"Hãy thoát Roblox trước khi áp dụng cấu hình."
+                : L"Hãy đóng hoàn toàn trò chơi trước khi áp dụng cấu hình.";
             noteCol = Theme::RISK49_WARN_ACCENT;
         } else if (!g.extraModsNote.empty()) {
             noteText = g.extraModsNote;
             noteCol = Theme::ACCENT_TEXT;
         } else if (!g.installed) {
-            noteText = L"Chưa tìm thấy thư mục cấu hình trò chơi trên máy này.";
+            noteText = (g.id == GameId::Roblox)
+                ? L"Hỗ trợ Roblox gốc, Bloxstrap, Fishstrap, Voidstrap và Froststrap."
+                : L"Chưa tìm thấy thư mục cấu hình trò chơi trên máy này.";
             noteCol = Theme::TEXT_MUTED;
+        } else if (g.id == GameId::Roblox && !g.detectedConfigPath.empty()) {
+            noteText = CompactDisplayPath(g.detectedConfigPath);
+            noteCol = Theme::TEXT_SECONDARY;
         } else {
             noteText = L"Chế độ đang chọn: " + std::wstring(presetLabel) +
                        L" • Trần " + std::to_wstring(recommendedFpsCap_) + L" FPS";

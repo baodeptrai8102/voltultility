@@ -381,19 +381,343 @@ bool RestoreFromBackupDir(const std::wstring& backupDir, std::wstring& outErr) {
 // Format-Specific Safe Config Updaters (Zero Game Binary / Memory Access)
 // ============================================================================
 
-std::string BuildRobloxFastFlagsJson(GamePreset preset, int fpsCap) {
+// ============================================================================
+// Strict Flat JSON Object Parser & Lossless Key Merger (Zero External Deps)
+// ============================================================================
+
+struct JsonObjectMember {
+    std::string rawKeyToken; // Including quotes, e.g. "\"FFlagCustom\""
+    std::string decodedKey;  // Simple key name for exact matching
+    std::string rawValue;    // Exact verbatim JSON value slice
+};
+
+void SkipJsonWs(std::string_view s, size_t& i) noexcept {
+    while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) {
+        ++i;
+    }
+}
+
+bool ParseJsonStringToken(std::string_view s, size_t& i, std::string& outRaw, std::string& outDecoded) {
+    if (i >= s.size() || s[i] != '"') {
+        return false;
+    }
+    const size_t start = i++;
+    outDecoded.clear();
+    while (i < s.size()) {
+        const unsigned char c = static_cast<unsigned char>(s[i++]);
+        if (c == '"') {
+            outRaw.assign(s.substr(start, i - start));
+            return true;
+        }
+        if (c < 0x20U) {
+            return false;
+        }
+        if (c == '\\') {
+            if (i >= s.size()) {
+                return false;
+            }
+            const char esc = s[i++];
+            switch (esc) {
+                case '"':  outDecoded.push_back('"'); break;
+                case '\\': outDecoded.push_back('\\'); break;
+                case '/':  outDecoded.push_back('/'); break;
+                case 'b':  outDecoded.push_back('\b'); break;
+                case 'f':  outDecoded.push_back('\f'); break;
+                case 'n':  outDecoded.push_back('\n'); break;
+                case 'r':  outDecoded.push_back('\r'); break;
+                case 't':  outDecoded.push_back('\t'); break;
+                case 'u': {
+                    if (i + 4 > s.size()) {
+                        return false;
+                    }
+                    for (size_t k = 0; k < 4; ++k) {
+                        const char h = s[i + k];
+                        const bool isHex = (h >= '0' && h <= '9') || (h >= 'a' && h <= 'f') || (h >= 'A' && h <= 'F');
+                        if (!isHex) {
+                            return false;
+                        }
+                    }
+                    outDecoded.append(s.substr(i - 2, 6));
+                    i += 4;
+                    break;
+                }
+                default:
+                    return false;
+            }
+        } else {
+            outDecoded.push_back(static_cast<char>(c));
+        }
+    }
+    return false;
+}
+
+bool ValidateJsonValue(std::string_view s, size_t& i, int depth);
+
+bool ValidateJsonObject(std::string_view s, size_t& i, int depth) {
+    if (depth > 64 || i >= s.size() || s[i] != '{') {
+        return false;
+    }
+    ++i;
+    SkipJsonWs(s, i);
+    if (i < s.size() && s[i] == '}') {
+        ++i;
+        return true;
+    }
+    for (;;) {
+        SkipJsonWs(s, i);
+        std::string rawK;
+        std::string decK;
+        if (!ParseJsonStringToken(s, i, rawK, decK)) {
+            return false;
+        }
+        SkipJsonWs(s, i);
+        if (i >= s.size() || s[i] != ':') {
+            return false;
+        }
+        ++i;
+        SkipJsonWs(s, i);
+        if (!ValidateJsonValue(s, i, depth + 1)) {
+            return false;
+        }
+        SkipJsonWs(s, i);
+        if (i >= s.size()) {
+            return false;
+        }
+        if (s[i] == '}') {
+            ++i;
+            return true;
+        }
+        if (s[i] != ',') {
+            return false;
+        }
+        ++i;
+    }
+}
+
+bool ValidateJsonArray(std::string_view s, size_t& i, int depth) {
+    if (depth > 64 || i >= s.size() || s[i] != '[') {
+        return false;
+    }
+    ++i;
+    SkipJsonWs(s, i);
+    if (i < s.size() && s[i] == ']') {
+        ++i;
+        return true;
+    }
+    for (;;) {
+        SkipJsonWs(s, i);
+        if (!ValidateJsonValue(s, i, depth + 1)) {
+            return false;
+        }
+        SkipJsonWs(s, i);
+        if (i >= s.size()) {
+            return false;
+        }
+        if (s[i] == ']') {
+            ++i;
+            return true;
+        }
+        if (s[i] != ',') {
+            return false;
+        }
+        ++i;
+    }
+}
+
+bool ValidateJsonNumber(std::string_view s, size_t& i) noexcept {
+    if (i < s.size() && s[i] == '-') {
+        ++i;
+    }
+    if (i >= s.size()) {
+        return false;
+    }
+    if (s[i] == '0') {
+        ++i;
+    } else if (s[i] >= '1' && s[i] <= '9') {
+        while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
+            ++i;
+        }
+    } else {
+        return false;
+    }
+    if (i < s.size() && s[i] == '.') {
+        ++i;
+        if (i >= s.size() || s[i] < '0' || s[i] > '9') {
+            return false;
+        }
+        while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
+            ++i;
+        }
+    }
+    if (i < s.size() && (s[i] == 'e' || s[i] == 'E')) {
+        ++i;
+        if (i < s.size() && (s[i] == '+' || s[i] == '-')) {
+            ++i;
+        }
+        if (i >= s.size() || s[i] < '0' || s[i] > '9') {
+            return false;
+        }
+        while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
+            ++i;
+        }
+    }
+    return true;
+}
+
+bool ValidateJsonValue(std::string_view s, size_t& i, int depth) {
+    if (i >= s.size()) {
+        return false;
+    }
+    const char ch = s[i];
+    if (ch == '"') {
+        std::string raw;
+        std::string dec;
+        return ParseJsonStringToken(s, i, raw, dec);
+    }
+    if (ch == '{') {
+        return ValidateJsonObject(s, i, depth);
+    }
+    if (ch == '[') {
+        return ValidateJsonArray(s, i, depth);
+    }
+    if (ch == 't') {
+        if (s.substr(i, 4) == "true") {
+            i += 4;
+            return true;
+        }
+        return false;
+    }
+    if (ch == 'f') {
+        if (s.substr(i, 5) == "false") {
+            i += 5;
+            return true;
+        }
+        return false;
+    }
+    if (ch == 'n') {
+        if (s.substr(i, 4) == "null") {
+            i += 4;
+            return true;
+        }
+        return false;
+    }
+    if (ch == '-' || (ch >= '0' && ch <= '9')) {
+        return ValidateJsonNumber(s, i);
+    }
+    return false;
+}
+
+bool ParseTopLevelJsonObject(std::string_view input, std::vector<JsonObjectMember>& outMembers) {
+    outMembers.clear();
+    if (input.size() >= 3 &&
+        static_cast<unsigned char>(input[0]) == 0xEFU &&
+        static_cast<unsigned char>(input[1]) == 0xBBU &&
+        static_cast<unsigned char>(input[2]) == 0xBFU) {
+        input.remove_prefix(3);
+    }
+    size_t i = 0;
+    SkipJsonWs(input, i);
+    if (i == input.size()) {
+        return true; // Empty/whitespace-only file treated as empty JSON object
+    }
+    if (input[i] != '{') {
+        return false;
+    }
+    ++i;
+    SkipJsonWs(input, i);
+    if (i < input.size() && input[i] == '}') {
+        ++i;
+        SkipJsonWs(input, i);
+        return i == input.size();
+    }
+    for (;;) {
+        SkipJsonWs(input, i);
+        JsonObjectMember mem{};
+        if (!ParseJsonStringToken(input, i, mem.rawKeyToken, mem.decodedKey)) {
+            return false;
+        }
+        SkipJsonWs(input, i);
+        if (i >= input.size() || input[i] != ':') {
+            return false;
+        }
+        ++i;
+        SkipJsonWs(input, i);
+        const size_t valStart = i;
+        if (!ValidateJsonValue(input, i, 1)) {
+            return false;
+        }
+        mem.rawValue.assign(input.substr(valStart, i - valStart));
+        outMembers.push_back(std::move(mem));
+        SkipJsonWs(input, i);
+        if (i >= input.size()) {
+            return false;
+        }
+        if (input[i] == '}') {
+            ++i;
+            SkipJsonWs(input, i);
+            return i == input.size();
+        }
+        if (input[i] != ',') {
+            return false;
+        }
+        ++i;
+    }
+}
+
+std::vector<std::pair<std::string, std::string>> BuildRobloxManagedFlags(GamePreset preset, int fpsCap) {
     const bool maxFps = (preset == GamePreset::MaxFps);
-    std::string j;
-    j.reserve(384);
-    j += "{\n";
-    j += "  \"DFIntTaskSchedulerTargetFps\": " + std::to_string(fpsCap) + ",\n";
-    j += "  \"FIntRenderShadowIntensity\": " + std::string(maxFps ? "0" : "50") + ",\n";
-    j += "  \"FFlagDisablePostFx\": " + std::string(maxFps ? "true" : "false") + ",\n";
-    j += "  \"DFFlagTextureQualityOverrideEnabled\": true,\n";
-    j += "  \"DFIntTextureQualityOverride\": " + std::string(maxFps ? "0" : "2") + ",\n";
-    j += "  \"FFlagHandleAltEnterFullscreenManually\": false\n";
-    j += "}\n";
-    return j;
+    return {
+        {"DFIntTaskSchedulerTargetFps", std::to_string(fpsCap)},
+        {"FIntRenderShadowIntensity", maxFps ? "0" : "50"},
+        {"FFlagDisablePostFx", maxFps ? "true" : "false"},
+        {"DFFlagTextureQualityOverrideEnabled", "true"},
+        {"DFIntTextureQualityOverride", maxFps ? "0" : "2"},
+        {"FFlagHandleAltEnterFullscreenManually", "false"},
+    };
+}
+
+// Merges only Sora-managed keys into an existing JSON object, preserving 100% of custom user FastFlags.
+bool MergeRobloxFastFlagsJson(const std::string& existingJson,
+                              GamePreset preset,
+                              int fpsCap,
+                              std::string& outMergedJson) {
+    std::vector<JsonObjectMember> members;
+    if (!ParseTopLevelJsonObject(existingJson, members)) {
+        return false;
+    }
+
+    const auto updates = BuildRobloxManagedFlags(preset, fpsCap);
+    for (const auto& [k, rawVal] : updates) {
+        bool updated = false;
+        for (auto& m : members) {
+            if (m.decodedKey == k) {
+                m.rawValue = rawVal;
+                updated = true;
+                break;
+            }
+        }
+        if (!updated) {
+            JsonObjectMember added{};
+            added.rawKeyToken = "\"" + k + "\"";
+            added.decodedKey = k;
+            added.rawValue = rawVal;
+            members.push_back(std::move(added));
+        }
+    }
+
+    std::string out;
+    out.reserve(existingJson.size() + 320);
+    out += "{\n";
+    for (size_t idx = 0; idx < members.size(); ++idx) {
+        out += "  " + members[idx].rawKeyToken + ": " + members[idx].rawValue;
+        if (idx + 1u < members.size()) {
+            out.push_back(',');
+        }
+        out.push_back('\n');
+    }
+    out += "}\n";
+    outMergedJson = std::move(out);
+    return true;
 }
 
 std::string UpdateXmlNamedTag(const std::string& xml,
@@ -729,13 +1053,134 @@ std::vector<std::wstring> FindSteamLibraryRoots(const std::wstring& steamRoot) {
     return roots;
 }
 
+struct RobloxSettingsTarget {
+    std::string backupKey;
+    std::wstring path;
+};
+
 struct ResolvedGamePaths {
     std::wstring primaryConfig;
+    std::wstring detectedLauncherLabel;
+    std::vector<std::wstring> secondaryClientSettingsPaths;
+    std::vector<RobloxSettingsTarget> robloxTargets;
     std::wstring extraConfig1;
     std::wstring extraConfig2;
     std::wstring extraModsNote;
     bool installed = false;
 };
+
+std::wstring FindNewestRobloxVersionDir(const std::wstring& versionsDir) {
+    if (!DirectoryExistsW(versionsDir)) {
+        return {};
+    }
+    std::wstring newestDir;
+    std::filesystem::file_time_type newestTime{};
+    bool hasNewest = false;
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator(versionsDir, ec)) {
+        if (ec || !entry.is_directory()) {
+            continue;
+        }
+        const std::wstring name = entry.path().filename().wstring();
+        if (!StartsWithIgnoreCaseW(name, L"version-")) {
+            continue;
+        }
+        const std::wstring exePath = (entry.path() / L"RobloxPlayerBeta.exe").wstring();
+        if (!FileExistsW(exePath)) {
+            continue;
+        }
+        const auto ft = entry.last_write_time(ec);
+        if (!hasNewest || ft > newestTime) {
+            hasNewest = true;
+            newestTime = ft;
+            newestDir = entry.path().wstring();
+        }
+    }
+    return newestDir;
+}
+
+ResolvedGamePaths ResolveRobloxPathsFromLocalAppData(const std::wstring& localApp) {
+    ResolvedGamePaths out{};
+    if (localApp.empty()) {
+        return out;
+    }
+
+    std::vector<std::wstring> launcherLabels;
+
+    auto addTarget = [&](const std::string& backupKey, const std::wstring& path) {
+        if (path.empty()) {
+            return;
+        }
+        out.robloxTargets.push_back({backupKey, path});
+        if (out.primaryConfig.empty()) {
+            out.primaryConfig = path;
+        } else {
+            out.secondaryClientSettingsPaths.push_back(path);
+        }
+    };
+
+    struct BootstrapperSpec {
+        const wchar_t* folder;
+        const wchar_t* exeName;
+        const wchar_t* label;
+        const char* modBackupKey;
+        const char* verBackupKey;
+    };
+
+    static constexpr std::array<BootstrapperSpec, 4> kBootstrappers = {{
+        {L"Fishstrap",  L"Fishstrap.exe",  L"Fishstrap",  "fishstrap_mod_settings",  "fishstrap_ver_settings"},
+        {L"Bloxstrap",  L"Bloxstrap.exe",  L"Bloxstrap",  "bloxstrap_mod_settings",  "bloxstrap_ver_settings"},
+        {L"Voidstrap",  L"Voidstrap.exe",  L"Voidstrap",  "voidstrap_mod_settings",  "voidstrap_ver_settings"},
+        {L"Froststrap", L"Froststrap.exe", L"Froststrap", "froststrap_mod_settings", "froststrap_ver_settings"},
+    }};
+
+    for (const auto& bs : kBootstrappers) {
+        const std::wstring rootDir = localApp + L"\\" + bs.folder;
+        if (!DirectoryExistsW(rootDir)) {
+            continue;
+        }
+        const std::wstring modDir = rootDir + L"\\Modifications";
+        const std::wstring newestVerDir = FindNewestRobloxVersionDir(rootDir + L"\\Versions");
+        const bool hasExe = FileExistsW(rootDir + L"\\" + bs.exeName);
+        const bool hasMod = DirectoryExistsW(modDir);
+        const bool hasVer = !newestVerDir.empty();
+        if (!hasExe && !hasMod && !hasVer) {
+            continue;
+        }
+
+        launcherLabels.emplace_back(bs.label);
+        out.installed = true;
+        // Persistent source of truth — survives Roblox updates!
+        addTarget(bs.modBackupKey, modDir + L"\\ClientSettings\\ClientAppSettings.json");
+        // Sync active version folder too so changes take effect immediately.
+        if (hasVer) {
+            addTarget(bs.verBackupKey, newestVerDir + L"\\ClientSettings\\ClientAppSettings.json");
+        }
+    }
+
+    // Official Roblox installation
+    const std::wstring officialNewestVer = FindNewestRobloxVersionDir(localApp + L"\\Roblox\\Versions");
+    if (!officialNewestVer.empty()) {
+        launcherLabels.emplace_back(L"Roblox gốc");
+        out.installed = true;
+        addTarget("roblox_official_settings", officialNewestVer + L"\\ClientSettings\\ClientAppSettings.json");
+    }
+
+    if (out.installed) {
+        for (size_t i = 0; i < launcherLabels.size(); ++i) {
+            if (i > 0u) {
+                out.detectedLauncherLabel += L" + ";
+            }
+            out.detectedLauncherLabel += launcherLabels[i];
+        }
+        const std::wstring xmlPath = localApp + L"\\Roblox\\GlobalBasicSettings_13.xml";
+        if (FileExistsW(xmlPath)) {
+            out.extraConfig1 = xmlPath;
+        }
+    }
+
+    return out;
+}
 
 ResolvedGamePaths ResolvePathsForGame(GameId id) {
     ResolvedGamePaths out{};
@@ -744,44 +1189,7 @@ ResolvedGamePaths ResolvePathsForGame(GameId id) {
 
     switch (id) {
         case GameId::Roblox: {
-            if (localApp.empty()) {
-                return out;
-            }
-            const std::wstring versionsDir = localApp + L"\\Roblox\\Versions";
-            std::wstring newestDir;
-            std::filesystem::file_time_type newestTime{};
-            bool hasNewest = false;
-            if (DirectoryExistsW(versionsDir)) {
-                std::error_code ec;
-                for (const auto& entry : std::filesystem::directory_iterator(versionsDir, ec)) {
-                    if (ec || !entry.is_directory()) {
-                        continue;
-                    }
-                    const std::wstring name = entry.path().filename().wstring();
-                    if (!StartsWithIgnoreCaseW(name, L"version-")) {
-                        continue;
-                    }
-                    const std::wstring exePath = (entry.path() / L"RobloxPlayerBeta.exe").wstring();
-                    if (!FileExistsW(exePath)) {
-                        continue;
-                    }
-                    const auto ft = entry.last_write_time(ec);
-                    if (!hasNewest || ft > newestTime) {
-                        hasNewest = true;
-                        newestTime = ft;
-                        newestDir = entry.path().wstring();
-                    }
-                }
-            }
-            if (!newestDir.empty()) {
-                out.installed = true;
-                out.primaryConfig = newestDir + L"\\ClientSettings\\ClientAppSettings.json";
-                const std::wstring xmlPath = localApp + L"\\Roblox\\GlobalBasicSettings_13.xml";
-                if (FileExistsW(xmlPath)) {
-                    out.extraConfig1 = xmlPath;
-                }
-            }
-            break;
+            return ResolveRobloxPathsFromLocalAppData(localApp);
         }
         case GameId::MinecraftJava: {
             if (roamApp.empty()) {
@@ -935,12 +1343,36 @@ GameConfigOpResult ApplyPresetToResolvedPaths(GameId id,
 
     switch (id) {
         case GameId::Roblox: {
-            if (!EnsureFirstTouchBackup(backupDir, "client_settings", paths.primaryConfig)) {
-                return {false, L"Không thể sao lưu tệp cấu hình Roblox."};
+            std::vector<RobloxSettingsTarget> targets = paths.robloxTargets;
+            if (targets.empty() && !paths.primaryConfig.empty()) {
+                targets.push_back({"client_settings", paths.primaryConfig});
             }
-            if (!WriteConfigFileVerified(paths.primaryConfig, BuildRobloxFastFlagsJson(preset, fpsCap))) {
-                return {false, L"Ghi cấu hình Roblox thất bại."};
+            if (targets.empty()) {
+                return {false, L"Không tìm thấy đường dẫn cấu hình Roblox hợp lệ."};
             }
+
+            // First-touch backup & lossless JSON merge for every detected launcher target
+            for (const auto& tgt : targets) {
+                if (!EnsureFirstTouchBackup(backupDir, tgt.backupKey, tgt.path)) {
+                    return {false, L"Không thể sao lưu tệp cấu hình Roblox."};
+                }
+                std::string existingJson = "{}";
+                if (FileExistsW(tgt.path)) {
+                    const auto readOpt = ReadUtf8FileSafe(tgt.path);
+                    if (!readOpt.has_value()) {
+                        return {false, L"Không thể đọc tệp ClientAppSettings.json hiện tại."};
+                    }
+                    existingJson = *readOpt;
+                }
+                std::string mergedJson;
+                if (!MergeRobloxFastFlagsJson(existingJson, preset, fpsCap, mergedJson)) {
+                    return {false, L"Tệp ClientAppSettings.json bị lỗi cú pháp JSON. Đã sao lưu bản gốc và dừng ghi để tránh mất dữ liệu."};
+                }
+                if (!WriteConfigFileVerified(tgt.path, mergedJson)) {
+                    return {false, L"Ghi cấu hình Roblox thất bại."};
+                }
+            }
+
             if (!paths.extraConfig1.empty() && FileExistsW(paths.extraConfig1)) {
                 if (!EnsureFirstTouchBackup(backupDir, "global_xml", paths.extraConfig1)) {
                     return {false, L"Không thể sao lưu tệp thiết lập Roblox."};
@@ -952,7 +1384,10 @@ GameConfigOpResult ApplyPresetToResolvedPaths(GameId id,
                     }
                 }
             }
-            return {true, L"Đã áp dụng cấu hình tối ưu cho Roblox (" + std::to_wstring(fpsCap) + L" FPS)."};
+            const std::wstring launcherSuffix = paths.detectedLauncherLabel.empty()
+                ? L"Roblox"
+                : (L"Roblox (" + paths.detectedLauncherLabel + L")");
+            return {true, L"Đã áp dụng cấu hình tối ưu cho " + launcherSuffix + L" (" + std::to_wstring(fpsCap) + L" FPS)."};
         }
 
         case GameId::MinecraftJava: {
@@ -1228,6 +1663,8 @@ std::vector<GameProfileInfo> GameConfigEngine::DetectAllGamesSync() {
         info.name = s.name;
         info.exeName = s.exe;
         info.detectedConfigPath = paths.primaryConfig;
+        info.detectedLauncherLabel = paths.detectedLauncherLabel;
+        info.secondaryClientSettingsPaths = paths.secondaryClientSettingsPaths;
         info.extraConfigPath = paths.extraConfig1;
         info.extraModsNote = paths.extraModsNote;
         info.installed = paths.installed;
@@ -1258,6 +1695,9 @@ GameConfigOpResult GameConfigEngine::ApplyGamePresetSync(GameId id, GamePreset p
         return {false, L"Chưa tìm thấy game trên máy này."};
     }
     if (found->running) {
+        if (id == GameId::Roblox) {
+            return {false, L"Hãy thoát Roblox trước khi áp dụng cấu hình."};
+        }
         return {false, L"Hãy đóng hoàn toàn " + found->name + L" trước khi áp dụng cấu hình."};
     }
 
@@ -1407,6 +1847,97 @@ bool GameConfigEngine::RunGameConfigSelfTestSync(std::wstring& outReport) {
             "<roblox><Properties><int name=\"SavedQualityLevel\">7</int>"
             "<int name=\"FramerateCap\">60</int><token name=\"GraphicsMode\">1</token></Properties></roblox>\n";
         testGame(GameId::Roblox, "Roblox", p, {{p.extraConfig1, seedXml}}, {p.primaryConfig}, false);
+    }
+
+    // 1b. Roblox Multi-Launcher (Fishstrap + Bloxstrap) detection, lossless FastFlag merge, untouched Settings.json & 100% byte-for-byte restore
+    {
+        const std::wstring sbLocal = sandboxRoot + L"\\localappdata_roblox";
+        const std::wstring fishMod = sbLocal + L"\\Fishstrap\\Modifications\\ClientSettings\\ClientAppSettings.json";
+        const std::wstring fishVerDir = sbLocal + L"\\Fishstrap\\Versions\\version-test123";
+        const std::wstring fishVerExe = fishVerDir + L"\\RobloxPlayerBeta.exe";
+        const std::wstring fishVerCfg = fishVerDir + L"\\ClientSettings\\ClientAppSettings.json";
+        const std::wstring fishExe = sbLocal + L"\\Fishstrap\\Fishstrap.exe";
+        const std::wstring bloxMod = sbLocal + L"\\Bloxstrap\\Modifications\\ClientSettings\\ClientAppSettings.json";
+        const std::wstring bloxSettings = sbLocal + L"\\Bloxstrap\\Settings.json";
+        const std::wstring bloxExe = sbLocal + L"\\Bloxstrap\\Bloxstrap.exe";
+        const std::wstring sharedXml = sbLocal + L"\\Roblox\\GlobalBasicSettings_13.xml";
+
+        const std::string seedFishMod = "{\n  \"FFlagCustomUserTest\": true,\n  \"FStringCustomNote\": \"keep_me\",\n  \"DFIntTaskSchedulerTargetFps\": \"9999\"\n}\n";
+        const std::string seedFishVer = "{\n  \"FFlagCustomVerTest\": true\n}\n";
+        const std::string seedBloxMod = "{\n  \"FFlagBloxCustom\": true\n}\n";
+        const std::string seedBloxSettings = "{\n  \"Theme\": \"Dark\"\n}\n";
+        const std::string seedXml =
+            "<roblox><Properties><int name=\"SavedQualityLevel\">7</int>"
+            "<int name=\"FramerateCap\">60</int><token name=\"GraphicsMode\">1</token></Properties></roblox>\n";
+
+        bool seededOk =
+            WriteConfigFileVerified(fishExe, "MZ") &&
+            WriteConfigFileVerified(fishVerExe, "MZ") &&
+            WriteConfigFileVerified(fishMod, seedFishMod) &&
+            WriteConfigFileVerified(fishVerCfg, seedFishVer) &&
+            WriteConfigFileVerified(bloxExe, "MZ") &&
+            WriteConfigFileVerified(bloxMod, seedBloxMod) &&
+            WriteConfigFileVerified(bloxSettings, seedBloxSettings) &&
+            WriteConfigFileVerified(sharedXml, seedXml);
+
+        const ResolvedGamePaths rp = ResolveRobloxPathsFromLocalAppData(sbLocal);
+        const bool detectOk =
+            seededOk && rp.installed &&
+            rp.detectedLauncherLabel == L"Fishstrap + Bloxstrap" &&
+            EqualsIgnoreCaseW(rp.primaryConfig, fishMod) &&
+            rp.secondaryClientSettingsPaths.size() == 2u;
+
+        const std::wstring bDir = sandboxRoot + L"\\backups_roblox_multi";
+        const GameConfigOpResult balRes = ApplyPresetToResolvedPaths(GameId::Roblox, GamePreset::Balanced, 137, rp, bDir);
+        const GameConfigOpResult maxRes = ApplyPresetToResolvedPaths(GameId::Roblox, GamePreset::MaxFps, 144, rp, bDir);
+
+        const std::string afterFishMod = ReadUtf8FileSafe(fishMod).value_or("");
+        const std::string afterFishVer = ReadUtf8FileSafe(fishVerCfg).value_or("");
+        const std::string afterBloxMod = ReadUtf8FileSafe(bloxMod).value_or("");
+        const std::string afterBloxSettings = ReadUtf8FileSafe(bloxSettings).value_or("");
+        const bool mergePreservedOk =
+            afterFishMod.find("\"FFlagCustomUserTest\": true") != std::string::npos &&
+            afterFishMod.find("\"FStringCustomNote\": \"keep_me\"") != std::string::npos &&
+            afterFishMod.find("\"DFIntTaskSchedulerTargetFps\": 144") != std::string::npos &&
+            afterFishVer.find("\"FFlagCustomVerTest\": true") != std::string::npos &&
+            afterBloxMod.find("\"FFlagBloxCustom\": true") != std::string::npos &&
+            afterBloxSettings == seedBloxSettings;
+
+        std::wstring restoreErr;
+        const bool restored = RestoreFromBackupDir(bDir, restoreErr);
+        const bool exactRestoreOk =
+            restored &&
+            ReadUtf8FileSafe(fishMod).value_or("") == seedFishMod &&
+            ReadUtf8FileSafe(fishVerCfg).value_or("") == seedFishVer &&
+            ReadUtf8FileSafe(bloxMod).value_or("") == seedBloxMod &&
+            ReadUtf8FileSafe(bloxSettings).value_or("") == seedBloxSettings &&
+            ReadUtf8FileSafe(sharedXml).value_or("") == seedXml;
+
+        // Also verify malformed JSON is backed up and refused (never silently overwritten)
+        const std::wstring badLocal = sandboxRoot + L"\\localappdata_badjson";
+        const std::wstring badCfg = badLocal + L"\\Voidstrap\\Modifications\\ClientSettings\\ClientAppSettings.json";
+        const std::string badRaw = "{ \"broken\": true, }";
+        const bool badSeedOk =
+            WriteConfigFileVerified(badLocal + L"\\Voidstrap\\Voidstrap.exe", "MZ") &&
+            WriteConfigFileVerified(badCfg, badRaw);
+        const ResolvedGamePaths badRp = ResolveRobloxPathsFromLocalAppData(badLocal);
+        const GameConfigOpResult badRes = ApplyPresetToResolvedPaths(
+            GameId::Roblox, GamePreset::MaxFps, 120, badRp, sandboxRoot + L"\\backups_roblox_bad");
+        const bool badGuardedOk =
+            badSeedOk && badRp.installed && badRp.detectedLauncherLabel == L"Voidstrap" &&
+            !badRes.ok && ReadUtf8FileSafe(badCfg).value_or("") == badRaw;
+
+        const bool multiOk = detectOk && balRes.ok && maxRes.ok && mergePreservedOk && exactRestoreOk && badGuardedOk;
+        report += "Game_Roblox_MultiLauncher_Merge = " + std::string(multiOk ? "PASS\n" : "FAIL\n");
+        if (!multiOk) {
+            report += "  detect=" + std::to_string(detectOk ? 1 : 0) +
+                      " bal=" + std::to_string(balRes.ok ? 1 : 0) +
+                      " max=" + std::to_string(maxRes.ok ? 1 : 0) +
+                      " merge=" + std::to_string(mergePreservedOk ? 1 : 0) +
+                      " restore=" + std::to_string(exactRestoreOk ? 1 : 0) +
+                      " badJsonGuard=" + std::to_string(badGuardedOk ? 1 : 0) + "\n";
+            all5Ok = false;
+        }
     }
 
     // 2. Minecraft Java (options.txt + sodium-options.json + optionsof.txt)

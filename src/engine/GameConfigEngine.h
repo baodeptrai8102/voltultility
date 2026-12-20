@@ -34,6 +34,8 @@ struct GameProfileInfo {
     std::wstring name;
     std::wstring exeName;
     std::wstring detectedConfigPath;
+    std::wstring detectedLauncherLabel; // e.g. L"Fishstrap", L"Fishstrap + Bloxstrap", L"Roblox gốc"
+    std::vector<std::wstring> secondaryClientSettingsPaths;
     std::wstring extraConfigPath; // e.g. GlobalBasicSettings_13.xml, Sodium/OptiFine, autoexec.cfg
     std::wstring extraModsNote;   // e.g. L"Đã phát hiện Sodium / OptiFine"
     bool installed = false;
