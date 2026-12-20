@@ -24,11 +24,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <cwchar>
+#include <deque>
 #include <filesystem>
 #include <map>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace volt {
@@ -37,10 +39,16 @@ namespace {
 constexpr DWORD kHttpConnectTimeoutMs    = 5000U;
 constexpr DWORD kHttpMetaSendTimeoutMs   = 5000U;
 constexpr DWORD kHttpMetaRecvTimeoutMs   = 5000U;
-constexpr DWORD kHttpBinarySendTimeoutMs = 15000U;
-constexpr DWORD kHttpBinaryRecvTimeoutMs = 30000U;
+constexpr DWORD kHttpBinarySendTimeoutMs = 10000U;
+constexpr DWORD kHttpBinaryRecvTimeoutMs = 15000U;
 constexpr uint64_t kMinValidPayloadBytes = 65536ULL;
 constexpr size_t kMaxManifestBytes       = 2U * 1024U * 1024U;
+constexpr size_t kDownloadBufferBytes    = 524288U;
+constexpr uint64_t kParallelMinBytes     = 1024ULL * 1024ULL;
+constexpr uint64_t kParallelLargeBytes   = 24ULL * 1024ULL * 1024ULL;
+constexpr int kMaxDownloadRetries        = 3;
+constexpr double kStallBytesPerSec       = 30.0 * 1024.0;
+constexpr double kStallDurationSec       = 5.0;
 
 inline bool NtOk(NTSTATUS st) noexcept {
     return st >= 0;
@@ -303,7 +311,7 @@ std::string ComputeFileSha256Hex(const std::wstring& filePath) {
         return {};
     }
 
-    std::vector<UCHAR> chunk(65536, 0);
+    std::vector<UCHAR> chunk(kDownloadBufferBytes, 0);
     for (;;) {
         DWORD bytesRead = 0;
         if (!::ReadFile(hFile.Get(), chunk.data(), static_cast<DWORD>(chunk.size()), &bytesRead, nullptr)) {
@@ -693,6 +701,13 @@ ScopedWinHttp OpenVoltHttpSession(DWORD sendTimeoutMs, DWORD recvTimeoutMs) {
 
     DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
     ::WinHttpSetOption(session.Get(), WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
+
+#ifdef WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL
+#ifdef WINHTTP_PROTOCOL_FLAG_HTTP2
+    DWORD http2 = WINHTTP_PROTOCOL_FLAG_HTTP2;
+    ::WinHttpSetOption(session.Get(), WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, &http2, sizeof(http2));
+#endif
+#endif
     return session;
 }
 
@@ -1425,29 +1440,856 @@ UpdateCheckResult PerformThreeTierCheckSync(const UpdateConfig& cfg,
     return res;
 }
 
+class RollingSpeedTracker {
+public:
+    void Push(std::chrono::steady_clock::time_point now, uint64_t totalBytes) {
+        samples_.emplace_back(now, totalBytes);
+        while (samples_.size() > 2 &&
+               std::chrono::duration<double>(now - samples_.front().first).count() > 1.5) {
+            samples_.pop_front();
+        }
+    }
+
+    double SpeedMBps(std::chrono::steady_clock::time_point now) {
+        if (samples_.size() < 2) {
+            return emaMBps_;
+        }
+        const double dt = std::chrono::duration<double>(now - samples_.front().first).count();
+        if (dt < 0.08) {
+            return emaMBps_;
+        }
+        const uint64_t db = (samples_.back().second >= samples_.front().second)
+                                ? (samples_.back().second - samples_.front().second)
+                                : 0ULL;
+        const double instMBps = (static_cast<double>(db) / (1024.0 * 1024.0)) / dt;
+        if (emaMBps_ <= 0.0001) {
+            emaMBps_ = instMBps;
+        } else {
+            emaMBps_ = emaMBps_ * 0.65 + instMBps * 0.35;
+        }
+        return emaMBps_;
+    }
+
+    int EtaSeconds(uint64_t downloaded, uint64_t total, double speedMBps) const noexcept {
+        if (total == 0 || downloaded >= total || speedMBps <= 0.001) {
+            return -1;
+        }
+        const double remMB = static_cast<double>(total - downloaded) / (1024.0 * 1024.0);
+        const int sec = static_cast<int>(remMB / speedMBps + 0.5);
+        return (sec > 0 && sec < 86400) ? sec : -1;
+    }
+
+private:
+    std::deque<std::pair<std::chrono::steady_clock::time_point, uint64_t>> samples_;
+    double emaMBps_ = 0.0;
+};
+
+struct DownloadProbeResult {
+    bool ok = false;
+    std::string finalUrl;
+    uint64_t contentLength = 0;
+    bool acceptRanges = false;
+    DWORD httpStatus = 0;
+    DWORD winErr = 0;
+};
+
+std::string WideToUtf8Simple(const std::wstring& ws) {
+    if (ws.empty()) {
+        return {};
+    }
+    const int needed = ::WideCharToMultiByte(CP_UTF8, 0, ws.c_str(), static_cast<int>(ws.size()), nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) {
+        return {};
+    }
+    std::string out(static_cast<size_t>(needed), '\0');
+    ::WideCharToMultiByte(CP_UTF8, 0, ws.c_str(), static_cast<int>(ws.size()), out.data(), needed, nullptr, nullptr);
+    return out;
+}
+
+std::string QueryFinalUrl(HINTERNET hRequest, const std::string& fallbackUrl) {
+    DWORD needed = 0;
+    ::WinHttpQueryOption(hRequest, WINHTTP_OPTION_URL, nullptr, &needed);
+    if (needed < sizeof(wchar_t) || needed > 16384U) {
+        return fallbackUrl;
+    }
+    std::wstring buf(needed / sizeof(wchar_t) + 1, L'\0');
+    DWORD bufBytes = needed;
+    if (!::WinHttpQueryOption(hRequest, WINHTTP_OPTION_URL, buf.data(), &bufBytes)) {
+        return fallbackUrl;
+    }
+    buf.resize(wcsnlen(buf.c_str(), buf.size()));
+    std::string utf8 = WideToUtf8Simple(buf);
+    return utf8.empty() ? fallbackUrl : utf8;
+}
+
+uint64_t ParseContentRangeTotal(const wchar_t* hdr) noexcept {
+    if (!hdr) {
+        return 0;
+    }
+    const wchar_t* slash = wcschr(hdr, L'/');
+    if (!slash || slash[1] == L'*' || slash[1] == L'\0') {
+        return 0;
+    }
+    return static_cast<uint64_t>(::_wcstoui64(slash + 1, nullptr, 10));
+}
+
+DownloadProbeResult ProbeDownloadTarget(HINTERNET hSession,
+                                        const std::string& url,
+                                        const std::atomic<bool>& cancelFlag) {
+    DownloadProbeResult out{};
+    const CrackedUrl u = CrackUrlSafe(url);
+    if (!u.valid) {
+        out.winErr = ERROR_INVALID_PARAMETER;
+        return out;
+    }
+
+    auto tryMethod = [&](const wchar_t* method, const wchar_t* extraHdr, bool& outGotFinalUrl) -> bool {
+        outGotFinalUrl = false;
+        if (cancelFlag.load(std::memory_order_acquire)) {
+            return false;
+        }
+        ScopedWinHttp hConnect(::WinHttpConnect(hSession, u.host.c_str(), u.port, 0));
+        if (!hConnect) {
+            out.winErr = ::GetLastError();
+            return false;
+        }
+        const DWORD reqFlags = u.isHttps ? WINHTTP_FLAG_SECURE : 0U;
+        ScopedWinHttp hRequest(::WinHttpOpenRequest(
+            hConnect.Get(),
+            method,
+            u.pathAndQuery.c_str(),
+            nullptr,
+            WINHTTP_NO_REFERER,
+            WINHTTP_DEFAULT_ACCEPT_TYPES,
+            reqFlags));
+        if (!hRequest) {
+            out.winErr = ::GetLastError();
+            return false;
+        }
+        DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+        ::WinHttpSetOption(hRequest.Get(), WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
+
+        const DWORD hdrLen = extraHdr ? static_cast<DWORD>(wcslen(extraHdr)) : 0U;
+        if (!::WinHttpSendRequest(
+                hRequest.Get(),
+                extraHdr ? extraHdr : WINHTTP_NO_ADDITIONAL_HEADERS,
+                hdrLen,
+                WINHTTP_NO_REQUEST_DATA,
+                0,
+                0,
+                0) ||
+            !::WinHttpReceiveResponse(hRequest.Get(), nullptr)) {
+            out.winErr = ::GetLastError();
+            return false;
+        }
+
+        DWORD st = 0;
+        DWORD stSz = sizeof(st);
+        ::WinHttpQueryHeaders(
+            hRequest.Get(),
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            WINHTTP_HEADER_NAME_BY_INDEX,
+            &st,
+            &stSz,
+            WINHTTP_NO_HEADER_INDEX);
+        out.httpStatus = st;
+        out.finalUrl = QueryFinalUrl(hRequest.Get(), url);
+        outGotFinalUrl = true;
+
+        if (st == 206) {
+            out.acceptRanges = true;
+            wchar_t crBuf[128]{};
+            DWORD crBytes = sizeof(crBuf);
+            if (::WinHttpQueryHeaders(
+                    hRequest.Get(),
+                    WINHTTP_QUERY_CONTENT_RANGE,
+                    WINHTTP_HEADER_NAME_BY_INDEX,
+                    crBuf,
+                    &crBytes,
+                    WINHTTP_NO_HEADER_INDEX)) {
+                const uint64_t total = ParseContentRangeTotal(crBuf);
+                if (total > 0) {
+                    out.contentLength = total;
+                }
+            }
+            out.ok = (out.contentLength > 0);
+            return out.ok;
+        }
+
+        if (st >= 200 && st < 300) {
+            wchar_t lenBuf[64]{};
+            DWORD lenBytes = sizeof(lenBuf);
+            if (::WinHttpQueryHeaders(
+                    hRequest.Get(),
+                    WINHTTP_QUERY_CONTENT_LENGTH,
+                    WINHTTP_HEADER_NAME_BY_INDEX,
+                    lenBuf,
+                    &lenBytes,
+                    WINHTTP_NO_HEADER_INDEX)) {
+                out.contentLength = static_cast<uint64_t>(::_wcstoui64(lenBuf, nullptr, 10));
+            }
+            wchar_t arBuf[64]{};
+            DWORD arBytes = sizeof(arBuf);
+            if (::WinHttpQueryHeaders(
+                    hRequest.Get(),
+                    WINHTTP_QUERY_ACCEPT_RANGES,
+                    WINHTTP_HEADER_NAME_BY_INDEX,
+                    arBuf,
+                    &arBytes,
+                    WINHTTP_NO_HEADER_INDEX)) {
+                if (::_wcsicmp(arBuf, L"bytes") == 0) {
+                    out.acceptRanges = true;
+                }
+            }
+            out.ok = true;
+            return true;
+        }
+        return false;
+    };
+
+    bool gotFinal = false;
+    if (tryMethod(L"HEAD", nullptr, gotFinal) && out.contentLength > 0 && out.acceptRanges) {
+        return out;
+    }
+    if (!cancelFlag.load(std::memory_order_acquire) &&
+        (!out.ok || out.contentLength == 0 || !out.acceptRanges)) {
+        const std::string prevFinal = out.finalUrl;
+        const uint64_t prevLen = out.contentLength;
+        const bool prevOk = out.ok;
+        bool gotFinal2 = false;
+        if (!tryMethod(L"GET", L"Range: bytes=0-0\r\n", gotFinal2)) {
+            if (prevOk) {
+                out.ok = true;
+                if (out.finalUrl.empty()) {
+                    out.finalUrl = prevFinal;
+                }
+                if (out.contentLength == 0) {
+                    out.contentLength = prevLen;
+                }
+            }
+        }
+    }
+    if (out.finalUrl.empty()) {
+        out.finalUrl = url;
+    }
+    return out;
+}
+
 std::wstring FormatDownloadProgressText(uint64_t downloadedBytes,
                                         uint64_t totalBytes,
                                         double speedMBps,
-                                        int percent) {
+                                        int percent,
+                                        int etaSeconds) {
     const double dlMB = static_cast<double>(downloadedBytes) / (1024.0 * 1024.0);
-    wchar_t buf[160]{};
+    wchar_t speedPart[48]{};
+    if (speedMBps >= 1.0) {
+        ::swprintf_s(speedPart, L" • %.1f MB/s", speedMBps);
+    } else if (speedMBps > 0.0005) {
+        const long long kbps = static_cast<long long>(speedMBps * 1024.0 + 0.5);
+        if (kbps > 0) {
+            ::swprintf_s(speedPart, L" • %lld KB/s", kbps);
+        }
+    }
+    wchar_t etaPart[48]{};
+    if (etaSeconds > 0 && etaSeconds < 60) {
+        ::swprintf_s(etaPart, L" • còn ~%ds", etaSeconds);
+    } else if (etaSeconds >= 60) {
+        ::swprintf_s(etaPart, L" • còn ~%dp %ds", etaSeconds / 60, etaSeconds % 60);
+    }
+
+    wchar_t buf[200]{};
     if (totalBytes > 0) {
         const double totMB = static_cast<double>(totalBytes) / (1024.0 * 1024.0);
         ::swprintf_s(
             buf,
-            L"Đang tải bản cập nhật... %.1f / %.1f MB • %.1f MB/s (%d%%)",
+            L"Đang tải bản cập nhật... %.1f / %.1f MB%s%s (%d%%)",
             dlMB,
             totMB,
-            speedMBps,
+            speedPart,
+            etaPart,
             percent);
     } else {
         ::swprintf_s(
             buf,
-            L"Đang tải bản cập nhật... %.1f MB • %.1f MB/s",
+            L"Đang tải bản cập nhật... %.1f MB%s",
             dlMB,
-            speedMBps);
+            speedPart);
     }
     return std::wstring(buf);
+}
+
+bool DownloadSegmentRange(HINTERNET hSession,
+                          const CrackedUrl& u,
+                          const std::wstring& partPath,
+                          uint64_t segStart,
+                          uint64_t segEnd,
+                          std::atomic<uint64_t>& totalDownloaded,
+                          const std::atomic<bool>& cancelFlag,
+                          const std::atomic<bool>& abortFlag,
+                          DWORD& outLastErr) {
+    outLastErr = ERROR_SUCCESS;
+    const uint64_t segTotal = segEnd - segStart + 1ULL;
+    uint64_t segDone = 0;
+
+    ScopedHandle hOut(::CreateFileW(
+        partPath.c_str(),
+        GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr));
+    if (!hOut) {
+        outLastErr = ::GetLastError();
+        return false;
+    }
+
+    std::vector<BYTE> chunk(kDownloadBufferBytes, 0);
+
+    for (int attempt = 0; attempt <= kMaxDownloadRetries; ++attempt) {
+        if (cancelFlag.load(std::memory_order_acquire) || abortFlag.load(std::memory_order_acquire)) {
+            return false;
+        }
+        if (attempt > 0) {
+            ::Sleep(static_cast<DWORD>(350 * attempt));
+        }
+
+        const uint64_t reqStart = segStart + segDone;
+        if (reqStart > segEnd) {
+            return true;
+        }
+
+        ScopedWinHttp hConnect(::WinHttpConnect(hSession, u.host.c_str(), u.port, 0));
+        if (!hConnect) {
+            outLastErr = ::GetLastError();
+            continue;
+        }
+
+        const DWORD reqFlags = u.isHttps ? WINHTTP_FLAG_SECURE : 0U;
+        ScopedWinHttp hRequest(::WinHttpOpenRequest(
+            hConnect.Get(),
+            L"GET",
+            u.pathAndQuery.c_str(),
+            nullptr,
+            WINHTTP_NO_REFERER,
+            WINHTTP_DEFAULT_ACCEPT_TYPES,
+            reqFlags));
+        if (!hRequest) {
+            outLastErr = ::GetLastError();
+            continue;
+        }
+
+        DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+        ::WinHttpSetOption(hRequest.Get(), WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
+
+        wchar_t rangeHdr[96]{};
+        ::swprintf_s(rangeHdr, L"Range: bytes=%llu-%llu\r\n", reqStart, segEnd);
+        if (!::WinHttpSendRequest(
+                hRequest.Get(),
+                rangeHdr,
+                static_cast<DWORD>(wcslen(rangeHdr)),
+                WINHTTP_NO_REQUEST_DATA,
+                0,
+                0,
+                0) ||
+            !::WinHttpReceiveResponse(hRequest.Get(), nullptr)) {
+            outLastErr = ::GetLastError();
+            continue;
+        }
+
+        DWORD httpStatus = 0;
+        DWORD stSz = sizeof(httpStatus);
+        ::WinHttpQueryHeaders(
+            hRequest.Get(),
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            WINHTTP_HEADER_NAME_BY_INDEX,
+            &httpStatus,
+            &stSz,
+            WINHTTP_NO_HEADER_INDEX);
+        if (httpStatus != 206) {
+            outLastErr = (httpStatus >= 400) ? httpStatus : ERROR_BAD_NET_RESP;
+            return false;
+        }
+
+        LARGE_INTEGER pos{};
+        pos.QuadPart = static_cast<LONGLONG>(reqStart);
+        if (!::SetFilePointerEx(hOut.Get(), pos, nullptr, FILE_BEGIN)) {
+            outLastErr = ::GetLastError();
+            return false;
+        }
+
+        auto stallWindowStart = std::chrono::steady_clock::now();
+        uint64_t stallWindowBytes = 0;
+        bool needRetry = false;
+
+        while (segDone < segTotal) {
+            if (cancelFlag.load(std::memory_order_acquire) || abortFlag.load(std::memory_order_acquire)) {
+                return false;
+            }
+            const uint64_t remaining = segTotal - segDone;
+            const DWORD toRead = static_cast<DWORD>((std::min)(remaining, static_cast<uint64_t>(chunk.size())));
+            DWORD readNow = 0;
+            if (!::WinHttpReadData(hRequest.Get(), chunk.data(), toRead, &readNow)) {
+                outLastErr = ::GetLastError();
+                needRetry = true;
+                break;
+            }
+            if (readNow == 0) {
+                if (segDone < segTotal) {
+                    outLastErr = ERROR_HANDLE_EOF;
+                    needRetry = true;
+                }
+                break;
+            }
+
+            DWORD written = 0;
+            if (!::WriteFile(hOut.Get(), chunk.data(), readNow, &written, nullptr) || written != readNow) {
+                outLastErr = ::GetLastError();
+                return false;
+            }
+
+            segDone += written;
+            totalDownloaded.fetch_add(written, std::memory_order_relaxed);
+            stallWindowBytes += written;
+
+            const auto now = std::chrono::steady_clock::now();
+            const double winSec = std::chrono::duration<double>(now - stallWindowStart).count();
+            if (winSec >= kStallDurationSec) {
+                const double bps = static_cast<double>(stallWindowBytes) / winSec;
+                if (bps < kStallBytesPerSec && attempt < kMaxDownloadRetries && segDone < segTotal) {
+                    outLastErr = ERROR_TIMEOUT;
+                    needRetry = true;
+                    break;
+                }
+                stallWindowStart = now;
+                stallWindowBytes = 0;
+            }
+        }
+
+        if (!needRetry && segDone >= segTotal) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool PerformParallelRangeDownload(HINTERNET hSession,
+                                  const std::string& targetUrl,
+                                  uint64_t totalBytes,
+                                  const std::wstring& partPath,
+                                  const std::atomic<bool>& cancelFlag,
+                                  const std::function<void(const UpdateDownloadProgress&)>& onProgress,
+                                  UpdateDownloadProgress& outProg) {
+    if (!AutoUpdateEngine::IsAllowedDownloadUrl(targetUrl)) {
+        return false;
+    }
+    const CrackedUrl u = CrackUrlSafe(targetUrl);
+    if (!u.valid) {
+        return false;
+    }
+
+    // Pre-allocate target file so worker threads can write directly at disjoint offsets.
+    {
+        ScopedHandle hPre(::CreateFileW(
+            partPath.c_str(),
+            GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr,
+            CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            nullptr));
+        if (!hPre) {
+            return false;
+        }
+        LARGE_INTEGER sz{};
+        sz.QuadPart = static_cast<LONGLONG>(totalBytes);
+        if (!::SetFilePointerEx(hPre.Get(), sz, nullptr, FILE_BEGIN) || !::SetEndOfFile(hPre.Get())) {
+            return false;
+        }
+    }
+
+    const int numSegs = (totalBytes >= kParallelLargeBytes) ? 6 : 4;
+    const uint64_t baseSize = totalBytes / static_cast<uint64_t>(numSegs);
+
+    std::atomic<uint64_t> totalDownloaded{0};
+    std::atomic<bool> abortFlag{false};
+    std::atomic<int> finishedCount{0};
+    std::vector<bool> segOk(static_cast<size_t>(numSegs), false);
+    std::vector<DWORD> segErr(static_cast<size_t>(numSegs), ERROR_SUCCESS);
+    std::vector<std::thread> workers;
+    workers.reserve(static_cast<size_t>(numSegs));
+
+    for (int i = 0; i < numSegs; ++i) {
+        const uint64_t s = static_cast<uint64_t>(i) * baseSize;
+        const uint64_t e = (i + 1 == numSegs) ? (totalBytes - 1ULL) : (s + baseSize - 1ULL);
+        workers.emplace_back([&, i, s, e]() {
+            const bool ok = DownloadSegmentRange(
+                hSession, u, partPath, s, e, totalDownloaded, cancelFlag, abortFlag, segErr[static_cast<size_t>(i)]);
+            segOk[static_cast<size_t>(i)] = ok;
+            if (!ok) {
+                abortFlag.store(true, std::memory_order_release);
+            }
+            finishedCount.fetch_add(1, std::memory_order_release);
+        });
+    }
+
+    RollingSpeedTracker tracker;
+    const auto startTime = std::chrono::steady_clock::now();
+    tracker.Push(startTime, 0);
+    auto lastEmitTime = startTime - std::chrono::milliseconds(150);
+
+    outProg.phase = UpdateDownloadPhase::Downloading;
+    outProg.totalBytes = totalBytes;
+    outProg.statusText = L"Đang kết nối đa luồng & tải bản cập nhật...";
+    if (onProgress) {
+        onProgress(outProg);
+    }
+
+    while (finishedCount.load(std::memory_order_acquire) < numSegs) {
+        ::Sleep(40);
+        const auto now = std::chrono::steady_clock::now();
+        const auto sinceEmitMs =
+            std::chrono::duration_cast<std::chrono::milliseconds>(now - lastEmitTime).count();
+        if (sinceEmitMs >= 100) {
+            lastEmitTime = now;
+            const uint64_t dl = (std::min)(totalDownloaded.load(std::memory_order_relaxed), totalBytes);
+            tracker.Push(now, dl);
+            const double speed = tracker.SpeedMBps(now);
+            const int eta = tracker.EtaSeconds(dl, totalBytes, speed);
+            outProg.downloadedBytes = dl;
+            outProg.totalBytes = totalBytes;
+            outProg.speedMBps = speed;
+            outProg.etaSeconds = eta;
+            outProg.percent = std::clamp(static_cast<int>((dl * 99ULL) / totalBytes), 0, 99);
+            outProg.statusText = FormatDownloadProgressText(dl, totalBytes, speed, outProg.percent, eta);
+            if (onProgress) {
+                onProgress(outProg);
+            }
+        }
+    }
+
+    for (auto& t : workers) {
+        if (t.joinable()) {
+            t.join();
+        }
+    }
+
+    if (cancelFlag.load(std::memory_order_acquire)) {
+        ::DeleteFileW(partPath.c_str());
+        outProg.phase = UpdateDownloadPhase::Cancelled;
+        outProg.statusText = L"Đã hủy tải bản cập nhật.";
+        return true;
+    }
+
+    for (int i = 0; i < numSegs; ++i) {
+        if (!segOk[static_cast<size_t>(i)]) {
+            ::DeleteFileW(partPath.c_str());
+            return false;
+        }
+    }
+    return true;
+}
+
+bool PerformSingleStreamDownload(HINTERNET hSession,
+                                 const std::string& targetUrl,
+                                 uint64_t hintTotalBytes,
+                                 bool canResumeRange,
+                                 const std::wstring& partPath,
+                                 const std::atomic<bool>& cancelFlag,
+                                 const std::function<void(const UpdateDownloadProgress&)>& onProgress,
+                                 UpdateDownloadProgress& outProg,
+                                 std::string& outInlineSha256) {
+    outInlineSha256.clear();
+    if (!AutoUpdateEngine::IsAllowedDownloadUrl(targetUrl)) {
+        outProg.phase = UpdateDownloadPhase::Failed;
+        outProg.statusText = L"Liên kết tải không hợp lệ (chỉ cho phép HTTPS).";
+        outProg.errorDetail = outProg.statusText;
+        return false;
+    }
+    const CrackedUrl u = CrackUrlSafe(targetUrl);
+    if (!u.valid) {
+        outProg.phase = UpdateDownloadPhase::Failed;
+        outProg.statusText = L"Không thể phân tích đường dẫn tải bản cập nhật.";
+        outProg.errorDetail = outProg.statusText;
+        return false;
+    }
+
+    ScopedHandle hOut(::CreateFileW(
+        partPath.c_str(),
+        GENERIC_WRITE,
+        0,
+        nullptr,
+        CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr));
+    if (!hOut) {
+        outProg.phase = UpdateDownloadPhase::Failed;
+        outProg.statusText = L"Không thể tạo tệp tạm tải bản cập nhật.";
+        outProg.errorDetail = L"CreateFileW err=" + std::to_wstring(::GetLastError());
+        return false;
+    }
+
+    ScopedBCryptAlg alg;
+    ScopedBCryptHash hHash;
+    std::vector<UCHAR> hashObj;
+    auto initInlineHash = [&]() -> bool {
+        hHash.Reset();
+        alg.Reset();
+        hashObj.clear();
+        if (!NtOk(::BCryptOpenAlgorithmProvider(alg.Put(), BCRYPT_SHA256_ALGORITHM, nullptr, 0))) {
+            return false;
+        }
+        DWORD hashObjSize = 0;
+        DWORD cbResult = 0;
+        if (!NtOk(::BCryptGetProperty(
+                alg.Get(),
+                BCRYPT_OBJECT_LENGTH,
+                reinterpret_cast<PUCHAR>(&hashObjSize),
+                sizeof(hashObjSize),
+                &cbResult,
+                0)) ||
+            hashObjSize == 0) {
+            return false;
+        }
+        hashObj.assign(hashObjSize, 0);
+        return NtOk(::BCryptCreateHash(
+            alg.Get(),
+            hHash.Put(),
+            hashObj.data(),
+            static_cast<ULONG>(hashObj.size()),
+            nullptr,
+            0,
+            0));
+    };
+    bool hashActive = initInlineHash();
+
+    std::vector<BYTE> chunk(kDownloadBufferBytes, 0);
+    RollingSpeedTracker tracker;
+    const auto startTime = std::chrono::steady_clock::now();
+    tracker.Push(startTime, 0);
+    auto lastEmitTime = startTime - std::chrono::milliseconds(150);
+
+    uint64_t totalBytes = hintTotalBytes;
+    uint64_t downloaded = 0;
+
+    outProg.phase = UpdateDownloadPhase::Downloading;
+    outProg.totalBytes = totalBytes;
+    outProg.statusText = L"Đang kết nối & tải bản cập nhật...";
+    if (onProgress) {
+        onProgress(outProg);
+    }
+
+    for (int attempt = 0; attempt <= kMaxDownloadRetries; ++attempt) {
+        if (cancelFlag.load(std::memory_order_acquire)) {
+            hOut.Reset();
+            ::DeleteFileW(partPath.c_str());
+            outProg.phase = UpdateDownloadPhase::Cancelled;
+            outProg.statusText = L"Đã hủy tải bản cập nhật.";
+            return false;
+        }
+        if (attempt > 0) {
+            ::Sleep(static_cast<DWORD>(400 * attempt));
+        }
+
+        const bool useResume = (attempt > 0 && downloaded > 0 && canResumeRange);
+        if (attempt > 0 && !useResume) {
+            LARGE_INTEGER zero{};
+            ::SetFilePointerEx(hOut.Get(), zero, nullptr, FILE_BEGIN);
+            ::SetEndOfFile(hOut.Get());
+            downloaded = 0;
+            hashActive = initInlineHash();
+        }
+
+        ScopedWinHttp hConnect(::WinHttpConnect(hSession, u.host.c_str(), u.port, 0));
+        if (!hConnect) {
+            outProg.errorDetail = L"WinHttpConnect err=" + std::to_wstring(::GetLastError());
+            continue;
+        }
+
+        const DWORD reqFlags = u.isHttps ? WINHTTP_FLAG_SECURE : 0U;
+        ScopedWinHttp hRequest(::WinHttpOpenRequest(
+            hConnect.Get(),
+            L"GET",
+            u.pathAndQuery.c_str(),
+            nullptr,
+            WINHTTP_NO_REFERER,
+            WINHTTP_DEFAULT_ACCEPT_TYPES,
+            reqFlags));
+        if (!hRequest) {
+            outProg.errorDetail = L"WinHttpOpenRequest err=" + std::to_wstring(::GetLastError());
+            continue;
+        }
+
+        DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+        ::WinHttpSetOption(hRequest.Get(), WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
+
+        wchar_t rangeHdr[96]{};
+        const wchar_t* hdrPtr = WINHTTP_NO_ADDITIONAL_HEADERS;
+        DWORD hdrLen = 0;
+        if (useResume) {
+            ::swprintf_s(rangeHdr, L"Range: bytes=%llu-\r\n", downloaded);
+            hdrPtr = rangeHdr;
+            hdrLen = static_cast<DWORD>(wcslen(rangeHdr));
+        }
+
+        if (!::WinHttpSendRequest(hRequest.Get(), hdrPtr, hdrLen, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+            !::WinHttpReceiveResponse(hRequest.Get(), nullptr)) {
+            const DWORD err = ::GetLastError();
+            outProg.errorDetail = L"WinHTTP err=" + std::to_wstring(err);
+            continue;
+        }
+
+        DWORD httpStatus = 0;
+        DWORD stSz = sizeof(httpStatus);
+        ::WinHttpQueryHeaders(
+            hRequest.Get(),
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            WINHTTP_HEADER_NAME_BY_INDEX,
+            &httpStatus,
+            &stSz,
+            WINHTTP_NO_HEADER_INDEX);
+        if (useResume && httpStatus == 200) {
+            // Server ignored Range header; restart from 0 cleanly.
+            LARGE_INTEGER zero{};
+            ::SetFilePointerEx(hOut.Get(), zero, nullptr, FILE_BEGIN);
+            ::SetEndOfFile(hOut.Get());
+            downloaded = 0;
+            hashActive = initInlineHash();
+        } else if (httpStatus < 200 || httpStatus >= 300) {
+            outProg.statusText = L"Máy chủ trả về mã lỗi HTTP " + std::to_wstring(httpStatus) + L".";
+            outProg.errorDetail = outProg.statusText;
+            continue;
+        }
+
+        if (!useResume || totalBytes == 0) {
+            wchar_t lenBuf[64]{};
+            DWORD lenBufBytes = sizeof(lenBuf);
+            if (::WinHttpQueryHeaders(
+                    hRequest.Get(),
+                    WINHTTP_QUERY_CONTENT_LENGTH,
+                    WINHTTP_HEADER_NAME_BY_INDEX,
+                    lenBuf,
+                    &lenBufBytes,
+                    WINHTTP_NO_HEADER_INDEX)) {
+                const uint64_t parsedLen = static_cast<uint64_t>(::_wcstoui64(lenBuf, nullptr, 10));
+                if (parsedLen > 0ULL && httpStatus != 206) {
+                    totalBytes = parsedLen;
+                }
+            }
+        }
+
+        auto stallWindowStart = std::chrono::steady_clock::now();
+        uint64_t stallWindowBytes = 0;
+        bool needRetry = false;
+
+        for (;;) {
+            if (cancelFlag.load(std::memory_order_acquire)) {
+                hOut.Reset();
+                ::DeleteFileW(partPath.c_str());
+                outProg.phase = UpdateDownloadPhase::Cancelled;
+                outProg.statusText = L"Đã hủy tải bản cập nhật.";
+                return false;
+            }
+
+            DWORD readNow = 0;
+            if (!::WinHttpReadData(hRequest.Get(), chunk.data(), static_cast<DWORD>(chunk.size()), &readNow)) {
+                outProg.errorDetail = L"WinHttpReadData err=" + std::to_wstring(::GetLastError());
+                needRetry = true;
+                break;
+            }
+            if (readNow == 0) {
+                break;
+            }
+
+            DWORD written = 0;
+            if (!::WriteFile(hOut.Get(), chunk.data(), readNow, &written, nullptr) || written != readNow) {
+                outProg.statusText = L"Lỗi ghi tệp tải về vào ổ đĩa.";
+                outProg.errorDetail = L"WriteFile err=" + std::to_wstring(::GetLastError());
+                hOut.Reset();
+                ::DeleteFileW(partPath.c_str());
+                outProg.phase = UpdateDownloadPhase::Failed;
+                return false;
+            }
+
+            if (hashActive) {
+                if (!NtOk(::BCryptHashData(hHash.Get(), chunk.data(), readNow, 0))) {
+                    hashActive = false;
+                }
+            }
+
+            downloaded += written;
+            stallWindowBytes += written;
+            const auto now = std::chrono::steady_clock::now();
+            const auto sinceEmitMs =
+                std::chrono::duration_cast<std::chrono::milliseconds>(now - lastEmitTime).count();
+            if (sinceEmitMs >= 100) {
+                lastEmitTime = now;
+                tracker.Push(now, downloaded);
+                const double speed = tracker.SpeedMBps(now);
+                const int eta = tracker.EtaSeconds(downloaded, totalBytes, speed);
+                outProg.downloadedBytes = downloaded;
+                outProg.totalBytes = totalBytes;
+                outProg.speedMBps = speed;
+                outProg.etaSeconds = eta;
+                outProg.percent = (totalBytes > 0)
+                                      ? std::clamp(static_cast<int>((downloaded * 99ULL) / totalBytes), 0, 99)
+                                      : 50;
+                outProg.statusText = FormatDownloadProgressText(downloaded, totalBytes, speed, outProg.percent, eta);
+                if (onProgress) {
+                    onProgress(outProg);
+                }
+            }
+
+            const double winSec = std::chrono::duration<double>(now - stallWindowStart).count();
+            if (winSec >= kStallDurationSec) {
+                const double bps = static_cast<double>(stallWindowBytes) / winSec;
+                if (bps < kStallBytesPerSec && attempt < kMaxDownloadRetries &&
+                    (totalBytes == 0 || downloaded < totalBytes)) {
+                    needRetry = true;
+                    break;
+                }
+                stallWindowStart = now;
+                stallWindowBytes = 0;
+            }
+        }
+
+        if (!needRetry && (totalBytes == 0 || downloaded >= totalBytes)) {
+            if (hashActive) {
+                DWORD hashLen = 0;
+                DWORD cbResult = 0;
+                if (NtOk(::BCryptGetProperty(
+                        alg.Get(),
+                        BCRYPT_HASH_LENGTH,
+                        reinterpret_cast<PUCHAR>(&hashLen),
+                        sizeof(hashLen),
+                        &cbResult,
+                        0)) &&
+                    hashLen == 32) {
+                    std::array<UCHAR, 32> digest{};
+                    if (NtOk(::BCryptFinishHash(hHash.Get(), digest.data(), static_cast<ULONG>(digest.size()), 0))) {
+                        static constexpr char kHex[] = "0123456789abcdef";
+                        outInlineSha256.clear();
+                        outInlineSha256.reserve(64);
+                        for (UCHAR b : digest) {
+                            outInlineSha256.push_back(kHex[(b >> 4) & 0x0FU]);
+                            outInlineSha256.push_back(kHex[b & 0x0FU]);
+                        }
+                    }
+                }
+            }
+            outProg.downloadedBytes = downloaded;
+            outProg.totalBytes = (totalBytes > 0) ? totalBytes : downloaded;
+            return true;
+        }
+    }
+
+    hOut.Reset();
+    ::DeleteFileW(partPath.c_str());
+    outProg.phase = UpdateDownloadPhase::Failed;
+    if (outProg.statusText.empty()) {
+        outProg.statusText = L"Lỗi mạng khi tải bản cập nhật.";
+    }
+    return false;
 }
 
 UpdateDownloadProgress PerformDownloadSync(
@@ -1459,14 +2301,6 @@ UpdateDownloadProgress PerformDownloadSync(
     if (!AutoUpdateEngine::IsAllowedDownloadUrl(info.downloadUrl)) {
         prog.phase = UpdateDownloadPhase::Failed;
         prog.statusText = L"Liên kết tải không hợp lệ (chỉ cho phép HTTPS).";
-        prog.errorDetail = prog.statusText;
-        return prog;
-    }
-
-    const CrackedUrl u = CrackUrlSafe(info.downloadUrl);
-    if (!u.valid) {
-        prog.phase = UpdateDownloadPhase::Failed;
-        prog.statusText = L"Không thể phân tích đường dẫn tải bản cập nhật.";
         prog.errorDetail = prog.statusText;
         return prog;
     }
@@ -1486,179 +2320,57 @@ UpdateDownloadProgress PerformDownloadSync(
         return prog;
     }
 
-    ScopedWinHttp hConnect(::WinHttpConnect(hSession.Get(), u.host.c_str(), u.port, 0));
-    if (!hConnect) {
-        prog.phase = UpdateDownloadPhase::Failed;
-        prog.statusText = L"Không thể kết nối máy chủ tải bản cập nhật.";
-        prog.errorDetail = L"WinHttpConnect err=" + std::to_wstring(::GetLastError());
+    const DownloadProbeResult probe = ProbeDownloadTarget(hSession.Get(), info.downloadUrl, cancelFlag);
+    if (cancelFlag.load(std::memory_order_acquire)) {
+        prog.phase = UpdateDownloadPhase::Cancelled;
+        prog.statusText = L"Đã hủy tải bản cập nhật.";
         return prog;
     }
 
-    const DWORD reqFlags = u.isHttps ? WINHTTP_FLAG_SECURE : 0U;
-    ScopedWinHttp hRequest(::WinHttpOpenRequest(
-        hConnect.Get(),
-        L"GET",
-        u.pathAndQuery.c_str(),
-        nullptr,
-        WINHTTP_NO_REFERER,
-        WINHTTP_DEFAULT_ACCEPT_TYPES,
-        reqFlags));
-    if (!hRequest) {
-        prog.phase = UpdateDownloadPhase::Failed;
-        prog.statusText = L"Không thể tạo yêu cầu tải bản cập nhật.";
-        prog.errorDetail = L"WinHttpOpenRequest err=" + std::to_wstring(::GetLastError());
-        return prog;
-    }
+    const std::string effectiveUrl =
+        (!probe.finalUrl.empty() && AutoUpdateEngine::IsAllowedDownloadUrl(probe.finalUrl))
+            ? probe.finalUrl
+            : info.downloadUrl;
+    const uint64_t totalBytes = (probe.contentLength > 0) ? probe.contentLength : info.sizeBytes;
 
-    DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
-    ::WinHttpSetOption(hRequest.Get(), WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
+    bool downloadedOk = false;
+    bool usedParallel = false;
+    std::string inlineSha256;
 
-    if (!::WinHttpSendRequest(hRequest.Get(), WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
-        !::WinHttpReceiveResponse(hRequest.Get(), nullptr)) {
-        const DWORD err = ::GetLastError();
-        BackupManager::Instance().LogError("AutoUpdate", "WinHttpDownload", err, info.downloadUrl);
-        prog.phase = UpdateDownloadPhase::Failed;
-        prog.statusText = L"Lỗi mạng khi tải bản cập nhật.";
-        prog.errorDetail = L"WinHTTP err=" + std::to_wstring(err);
-        return prog;
-    }
-
-    DWORD httpStatus = 0;
-    DWORD stSz = sizeof(httpStatus);
-    ::WinHttpQueryHeaders(
-        hRequest.Get(),
-        WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-        WINHTTP_HEADER_NAME_BY_INDEX,
-        &httpStatus,
-        &stSz,
-        WINHTTP_NO_HEADER_INDEX);
-    if (httpStatus < 200 || httpStatus >= 300) {
-        prog.phase = UpdateDownloadPhase::Failed;
-        prog.statusText = L"Máy chủ trả về mã lỗi HTTP " + std::to_wstring(httpStatus) + L".";
-        prog.errorDetail = prog.statusText;
-        return prog;
-    }
-
-    uint64_t totalBytes = info.sizeBytes;
-    wchar_t lenBuf[64]{};
-    DWORD lenBufBytes = sizeof(lenBuf);
-    if (::WinHttpQueryHeaders(
-            hRequest.Get(),
-            WINHTTP_QUERY_CONTENT_LENGTH,
-            WINHTTP_HEADER_NAME_BY_INDEX,
-            lenBuf,
-            &lenBufBytes,
-            WINHTTP_NO_HEADER_INDEX)) {
-        const unsigned long long parsedLen = ::_wcstoui64(lenBuf, nullptr, 10);
-        if (parsedLen > 0ULL) {
-            totalBytes = static_cast<uint64_t>(parsedLen);
-        }
-    }
-
-    ScopedHandle hOut(::CreateFileW(
-        partPath.c_str(),
-        GENERIC_WRITE,
-        0,
-        nullptr,
-        CREATE_ALWAYS,
-        FILE_ATTRIBUTE_NORMAL,
-        nullptr));
-    if (!hOut) {
-        prog.phase = UpdateDownloadPhase::Failed;
-        prog.statusText = L"Không thể tạo tệp tạm tải bản cập nhật.";
-        prog.errorDetail = L"CreateFileW err=" + std::to_wstring(::GetLastError());
-        return prog;
-    }
-
-    const auto startTime = std::chrono::steady_clock::now();
-    auto lastEmitTime = startTime - std::chrono::milliseconds(200);
-    std::vector<BYTE> chunk(65536, 0);
-    uint64_t downloaded = 0;
-
-    prog.phase = UpdateDownloadPhase::Downloading;
-    prog.totalBytes = totalBytes;
-    prog.statusText = L"Đang kết nối & tải bản cập nhật...";
-    if (onProgress) {
-        onProgress(prog);
-    }
-
-    for (;;) {
-        if (cancelFlag.load(std::memory_order_acquire)) {
-            hOut.Reset();
-            ::DeleteFileW(partPath.c_str());
-            prog.phase = UpdateDownloadPhase::Cancelled;
-            prog.statusText = L"Đã hủy tải bản cập nhật.";
+    if (probe.acceptRanges && totalBytes >= kParallelMinBytes) {
+        usedParallel = PerformParallelRangeDownload(
+            hSession.Get(), effectiveUrl, totalBytes, partPath, cancelFlag, onProgress, prog);
+        if (usedParallel && prog.phase == UpdateDownloadPhase::Cancelled) {
             return prog;
         }
+        downloadedOk = usedParallel;
+    }
 
-        DWORD avail = 0;
-        if (!::WinHttpQueryDataAvailable(hRequest.Get(), &avail)) {
-            const DWORD err = ::GetLastError();
-            hOut.Reset();
-            ::DeleteFileW(partPath.c_str());
-            prog.phase = UpdateDownloadPhase::Failed;
-            prog.statusText = L"Mất kết nối trong lúc tải bản cập nhật.";
-            prog.errorDetail = L"WinHttpQueryDataAvailable err=" + std::to_wstring(err);
-            return prog;
-        }
-        if (avail == 0) {
-            break;
-        }
-
-        const DWORD toRead = (std::min)(avail, static_cast<DWORD>(chunk.size()));
-        DWORD readNow = 0;
-        if (!::WinHttpReadData(hRequest.Get(), chunk.data(), toRead, &readNow)) {
-            const DWORD err = ::GetLastError();
-            hOut.Reset();
-            ::DeleteFileW(partPath.c_str());
-            prog.phase = UpdateDownloadPhase::Failed;
-            prog.statusText = L"Lỗi đọc dữ liệu từ máy chủ cập nhật.";
-            prog.errorDetail = L"WinHttpReadData err=" + std::to_wstring(err);
-            return prog;
-        }
-        if (readNow == 0) {
-            break;
-        }
-
-        DWORD written = 0;
-        if (!::WriteFile(hOut.Get(), chunk.data(), readNow, &written, nullptr) || written != readNow) {
-            const DWORD err = ::GetLastError();
-            hOut.Reset();
-            ::DeleteFileW(partPath.c_str());
-            prog.phase = UpdateDownloadPhase::Failed;
-            prog.statusText = L"Lỗi ghi tệp tải về vào ổ đĩa.";
-            prog.errorDetail = L"WriteFile err=" + std::to_wstring(err);
-            return prog;
-        }
-
-        downloaded += written;
-        const auto now = std::chrono::steady_clock::now();
-        const auto sinceEmitMs =
-            std::chrono::duration_cast<std::chrono::milliseconds>(now - lastEmitTime).count();
-        if (sinceEmitMs >= 100) {
-            lastEmitTime = now;
-            const double elapsedSec =
-                (std::max)(0.05, std::chrono::duration<double>(now - startTime).count());
-            prog.downloadedBytes = downloaded;
-            prog.totalBytes = totalBytes;
-            prog.speedMBps = (static_cast<double>(downloaded) / (1024.0 * 1024.0)) / elapsedSec;
-            prog.percent = (totalBytes > 0)
-                               ? std::clamp(static_cast<int>((downloaded * 99ULL) / totalBytes), 0, 99)
-                               : 50;
-            prog.statusText = FormatDownloadProgressText(downloaded, totalBytes, prog.speedMBps, prog.percent);
-            if (onProgress) {
-                onProgress(prog);
+    if (!downloadedOk) {
+        downloadedOk = PerformSingleStreamDownload(
+            hSession.Get(),
+            effectiveUrl,
+            totalBytes,
+            probe.acceptRanges,
+            partPath,
+            cancelFlag,
+            onProgress,
+            prog,
+            inlineSha256);
+        if (!downloadedOk) {
+            if (prog.phase != UpdateDownloadPhase::Cancelled) {
+                BackupManager::Instance().LogError(
+                    "AutoUpdate", "WinHttpDownload", ::GetLastError(), info.downloadUrl);
             }
+            return prog;
         }
     }
-
-    ::FlushFileBuffers(hOut.Get());
-    hOut.Reset();
 
     // Verification Phase: size > 65536 + PE header 'M','Z' + CNG SHA-256
     prog.phase = UpdateDownloadPhase::Verifying;
-    prog.downloadedBytes = downloaded;
-    prog.totalBytes = (totalBytes > 0) ? totalBytes : downloaded;
+    prog.downloadedBytes = (totalBytes > 0) ? totalBytes : prog.downloadedBytes;
+    prog.totalBytes = (totalBytes > 0) ? totalBytes : prog.downloadedBytes;
+    prog.etaSeconds = -1;
     prog.percent = 99;
     prog.statusText = L"Đang xác minh toàn vẹn SHA-256...";
     if (onProgress) {
@@ -1678,7 +2390,8 @@ UpdateDownloadProgress PerformDownloadSync(
 
     const std::string expectedSha = ToLowerAscii(TrimAscii(info.sha256));
     if (IsValidSha256Hex(expectedSha)) {
-        const std::string actualSha = ComputeFileSha256Hex(partPath);
+        const std::string actualSha =
+            (!usedParallel && !inlineSha256.empty()) ? inlineSha256 : ComputeFileSha256Hex(partPath);
         if (!EqualsIgnoreCaseA(actualSha, expectedSha)) {
             ::DeleteFileW(partPath.c_str());
             BackupManager::Instance().LogError(

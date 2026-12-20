@@ -63,6 +63,7 @@ struct UpdateDownloadProgress {
     uint64_t downloadedBytes = 0;
     uint64_t totalBytes = 0;
     double speedMBps = 0.0;
+    int etaSeconds = -1;
     int percent = 0;
     std::wstring statusText;
     std::wstring downloadedFilePath;

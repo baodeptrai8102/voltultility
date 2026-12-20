@@ -271,17 +271,48 @@ std::wstring FormatNewVersionPill(const UpdateReleaseInfo& info) {
     return L"vMới";
 }
 
+std::wstring FormatSpeedW(double speedMBps) {
+    if (!std::isfinite(speedMBps) || speedMBps <= 0.0005) {
+        return {};
+    }
+    if (speedMBps < 1.0) {
+        const long long kbps = std::llround(speedMBps * 1024.0);
+        if (kbps <= 0) {
+            return {};
+        }
+        return std::to_wstring(kbps) + L" KB/s";
+    }
+    return FormatOneDecimalW(speedMBps) + L" MB/s";
+}
+
+std::wstring FormatEtaW(int etaSeconds) {
+    if (etaSeconds <= 0) {
+        return {};
+    }
+    if (etaSeconds < 60) {
+        return L"còn ~" + std::to_wstring(etaSeconds) + L"s";
+    }
+    const int mins = etaSeconds / 60;
+    const int secs = etaSeconds % 60;
+    return L"còn ~" + std::to_wstring(mins) + L"p " + std::to_wstring(secs) + L"s";
+}
+
 std::wstring FormatProgressStatusLine(const UpdateDownloadProgress& prog, int clampedPct) {
     switch (prog.phase) {
     case UpdateDownloadPhase::Downloading: {
+        const std::wstring speedStr = FormatSpeedW(prog.speedMBps);
+        const std::wstring etaStr = FormatEtaW(prog.etaSeconds);
         if (prog.totalBytes > 0u) {
             const double dlMb = static_cast<double>(prog.downloadedBytes) / (1024.0 * 1024.0);
             const double totMb = static_cast<double>(prog.totalBytes) / (1024.0 * 1024.0);
             std::wstring line = L"Đang tải bản cập nhật... " +
                                 FormatOneDecimalW(dlMb) + L" / " +
                                 FormatOneDecimalW(totMb) + L" MB";
-            if (prog.speedMBps > 0.01) {
-                line += L" • " + FormatOneDecimalW(prog.speedMBps) + L" MB/s";
+            if (!speedStr.empty()) {
+                line += L" • " + speedStr;
+            }
+            if (!etaStr.empty()) {
+                line += L" • " + etaStr;
             }
             line += L" (" + std::to_wstring(clampedPct) + L"%)";
             return line;
@@ -289,8 +320,8 @@ std::wstring FormatProgressStatusLine(const UpdateDownloadProgress& prog, int cl
         if (prog.downloadedBytes > 0u) {
             const double dlMb = static_cast<double>(prog.downloadedBytes) / (1024.0 * 1024.0);
             std::wstring line = L"Đang tải bản cập nhật... " + FormatOneDecimalW(dlMb) + L" MB";
-            if (prog.speedMBps > 0.01) {
-                line += L" • " + FormatOneDecimalW(prog.speedMBps) + L" MB/s";
+            if (!speedStr.empty()) {
+                line += L" • " + speedStr;
             }
             return line;
         }
