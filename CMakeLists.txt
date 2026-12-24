@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 
-project(VOLT VERSION 3.3.0 LANGUAGES CXX)
+project(VOLT VERSION 3.3.4 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -185,11 +185,19 @@ target_link_libraries(VOLT PRIVATE
     version.lib
 )
 
-# Automatically sync the built SoraUtility.exe to release/SoraUtility.exe after every build
+set_source_files_properties(resources/app.rc PROPERTIES
+    OBJECT_DEPENDS "${CMAKE_SOURCE_DIR}/src/core/AppVersion.h;${CMAKE_SOURCE_DIR}/resources/app.manifest;${CMAKE_SOURCE_DIR}/assets/volt.ico"
+)
+
+# Automatically sync the built SoraUtility.exe to release/SoraUtility.exe after every build.
+# Declare it as a BYPRODUCT so Ninja orders VOLT_Setup's SetupResources.rc after the copy
+# and always re-embeds the latest SoraUtility.exe payload.
+set(VOLT_RELEASE_EXE "${CMAKE_SOURCE_DIR}/release/SoraUtility.exe")
 add_custom_command(TARGET VOLT POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_SOURCE_DIR}/release"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:VOLT>" "${CMAKE_SOURCE_DIR}/release/SoraUtility.exe"
-    COMMENT "Syncing built SoraUtility.exe to ${CMAKE_SOURCE_DIR}/release/SoraUtility.exe"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:VOLT>" "${VOLT_RELEASE_EXE}"
+    BYPRODUCTS "${VOLT_RELEASE_EXE}"
+    COMMENT "Syncing built SoraUtility.exe to ${VOLT_RELEASE_EXE}"
     VERBATIM
 )
 
@@ -210,7 +218,7 @@ add_executable(VOLT_Setup WIN32 ${VOLT_SETUP_SOURCES})
 add_dependencies(VOLT_Setup VOLT)
 
 set_source_files_properties(installer/SetupResources.rc PROPERTIES
-    OBJECT_DEPENDS "${CMAKE_SOURCE_DIR}/release/SoraUtility.exe;${CMAKE_SOURCE_DIR}/installer/default_auth_config.json;${CMAKE_SOURCE_DIR}/installer/default_update_config.json"
+    OBJECT_DEPENDS "${VOLT_RELEASE_EXE};${CMAKE_SOURCE_DIR}/src/core/AppVersion.h;${CMAKE_SOURCE_DIR}/resources/app.manifest;${CMAKE_SOURCE_DIR}/assets/volt.ico;${CMAKE_SOURCE_DIR}/installer/default_auth_config.json;${CMAKE_SOURCE_DIR}/installer/default_update_config.json"
 )
 
 set_target_properties(VOLT_Setup PROPERTIES

@@ -1,16 +1,16 @@
 {
-  "version": "3.3.3",
-  "releaseDate": "2026-12-20",
-  "downloadUrl": "https://github.com/baodeptrai8102/voltultility/releases/download/v3.3.3/SoraUtility_Setup.exe",
-  "sha256": "4fc3288990f0ebf131494bef27c8fb3aad5d18695e07c049c25cfe48aa1483a3",
+  "version": "3.3.4",
+  "releaseDate": "2026-12-24",
+  "downloadUrl": "https://github.com/baodeptrai8102/voltultility/releases/download/v3.3.4/SoraUtility_Setup.exe",
+  "sha256": "11ef10d4ad238934433cbc56c22493c6d6dc689ab203b278ec9971c0dd433d2f",
   "assetName": "SoraUtility_Setup.exe",
-  "sizeBytes": 8876544,
+  "sizeBytes": 8890880,
   "mandatory": false,
   "isSetupPackage": true,
   "changelog": [
-    "Tối ưu tốc độ tải cập nhật: tải song song 4–6 luồng bằng HTTP Range trực tiếp từ CDN, bật HTTP/2 trên WinHTTP và tăng buffer đọc/ghi lên 512 KB.",
-    "Tự retry & resume đúng phân đoạn khi mất mạng hoặc kẹt tốc độ thấp (< 30 KB/s quá 5s), tự fallback mượt về 1 luồng kèm băm SHA-256 trực tiếp trong lúc tải.",
-    "Cải thiện hiển thị tiến độ cập nhật: hiển thị rõ tốc độ KB/s khi dưới 1 MB/s, làm mượt theo cửa sổ 1.5s và bổ sung thời gian còn lại ước tính (ETA).",
-    "Giữ nguyên toàn bộ cải tiến v3.3.2 (đại tu Overdrive an toàn cho laptop, sửa lỗi dịch vụ MSIX/updater, powercfg, bộ điều hợp mạng ảo, kiểm chứng HyperCore và Toast đầy đủ)."
+    "Sửa triệt để lỗi cập nhật xong mở lại vẫn hiện bảng cập nhật: đồng bộ 1 nguồn phiên bản duy nhất (3.3.4.0) cho SoraUtility.exe, SoraUtility_Setup.exe và version.json.",
+    "Cố định thứ tự build CMake/Ninja (BYPRODUCTS) để SoraUtility_Setup.exe luôn đóng gói đúng SoraUtility.exe mới nhất.",
+    "Cứng hóa chế độ nâng cấp ngầm (--silent-upgrade): chờ tiến trình cũ thoát tối đa 5s rồi terminate sạch nếu còn kẹt, và xác minh kích thước + FileVersion sau khi ghi đè trước khi mở lại app.",
+    "Sửa triệt để lỗi treo cứng khi hủy tải cập nhật (cưỡng bức đóng HINTERNET, hủy không khóa giao diện) và giữ nguyên toàn bộ tối ưu tốc độ tải 4–6 luồng HTTP Range từ v3.3.3."
   ]
 }

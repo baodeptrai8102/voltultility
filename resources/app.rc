@@ -2,14 +2,15 @@
 
 #include <winver.h>
 #include "resource.h"
+#include "core/AppVersion.h"
 
 1 24 "app.manifest"
 
 IDI_VOLT_ICON ICON "../assets/volt.ico"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 3,3,1,0
- PRODUCTVERSION 3,3,1,0
+ FILEVERSION VOLT_VERSION_MAJOR,VOLT_VERSION_MINOR,VOLT_VERSION_PATCH,VOLT_VERSION_BUILD
+ PRODUCTVERSION VOLT_VERSION_MAJOR,VOLT_VERSION_MINOR,VOLT_VERSION_PATCH,VOLT_VERSION_BUILD
  FILEFLAGSMASK 0x3fL
 #ifdef _DEBUG
  FILEFLAGS 0x1L
@@ -26,11 +27,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Sora Utility"
             VALUE "FileDescription", "Sora Utility v3.3 — Windows Performance & Hybrid VSS"
-            VALUE "FileVersion", "3.3.1.0"
+            VALUE "FileVersion", VOLT_VERSION_FULL_STR
             VALUE "InternalName", "SoraUtility"
             VALUE "OriginalFilename", "SoraUtility.exe"
             VALUE "ProductName", "Sora Utility v3.3"
-            VALUE "ProductVersion", "3.3.1.0"
+            VALUE "ProductVersion", VOLT_VERSION_FULL_STR
         END
     END
     BLOCK "VarFileInfo"

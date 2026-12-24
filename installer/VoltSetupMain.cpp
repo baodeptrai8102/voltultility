@@ -17,6 +17,7 @@
 #include <shobjidl.h>
 #include <tlhelp32.h>
 #include <wincodec.h>
+#include <winver.h>
 
 #include <algorithm>
 #include <atomic>
@@ -599,7 +600,8 @@ BOOL CALLBACK EnumClosePidWindowsProc(HWND hwnd, LPARAM lParam) {
     return TRUE;
 }
 
-void CloseRunningVoltProcesses(const std::wstring& targetInstallDir) {
+void CloseRunningVoltProcesses(const std::wstring& targetInstallDir,
+                               bool forceTerminateImmediately = false) {
     const DWORD selfPid = ::GetCurrentProcessId();
     const std::wstring targetSoraLow =
         targetInstallDir.empty()
@@ -645,9 +647,11 @@ void CloseRunningVoltProcesses(const std::wstring& targetInstallDir) {
         } while (::Process32NextW(snap.Get(), &pe));
     }
 
-    for (DWORD pid : pidsToClose) {
-        ClosePidCtx ctx{pid};
-        ::EnumWindows(EnumClosePidWindowsProc, reinterpret_cast<LPARAM>(&ctx));
+    if (!forceTerminateImmediately) {
+        for (DWORD pid : pidsToClose) {
+            ClosePidCtx ctx{pid};
+            ::EnumWindows(EnumClosePidWindowsProc, reinterpret_cast<LPARAM>(&ctx));
+        }
     }
 
     for (DWORD pid : pidsToClose) {
@@ -656,10 +660,15 @@ void CloseRunningVoltProcesses(const std::wstring& targetInstallDir) {
         if (!hProc) {
             continue;
         }
-        const DWORD waitRes = ::WaitForSingleObject(hProc.Get(), 1400u);
-        if (waitRes == WAIT_TIMEOUT) {
+        if (forceTerminateImmediately) {
             ::TerminateProcess(hProc.Get(), 0u);
-            ::WaitForSingleObject(hProc.Get(), 1200u);
+            ::WaitForSingleObject(hProc.Get(), 2000u);
+        } else {
+            const DWORD waitRes = ::WaitForSingleObject(hProc.Get(), 1400u);
+            if (waitRes == WAIT_TIMEOUT) {
+                ::TerminateProcess(hProc.Get(), 0u);
+                ::WaitForSingleObject(hProc.Get(), 2000u);
+            }
         }
     }
 }
@@ -710,20 +719,92 @@ bool HasRunningVoltProcesses(const std::wstring& targetInstallDir) {
     return false;
 }
 
-void WaitForRunningVoltToExit(const std::wstring& targetInstallDir, uint32_t maxWaitMs = 15000u) {
+bool WaitForRunningVoltToExit(const std::wstring& targetInstallDir, uint32_t maxWaitMs = 5000u) {
     const uint64_t startMs = ::GetTickCount64();
-    const uint64_t graceMs = (maxWaitMs > 3000u) ? static_cast<uint64_t>(maxWaitMs - 3000u) : 1000u;
 
     while (HasRunningVoltProcesses(targetInstallDir)) {
-        const uint64_t elapsed = ::GetTickCount64() - startMs;
-        if (elapsed >= graceMs) {
+        if ((::GetTickCount64() - startMs) >= static_cast<uint64_t>(maxWaitMs)) {
             break;
         }
-        ::Sleep(200u);
+        ::Sleep(150u);
     }
 
     if (HasRunningVoltProcesses(targetInstallDir)) {
-        CloseRunningVoltProcesses(targetInstallDir);
+        CloseRunningVoltProcesses(targetInstallDir, true);
+        const uint64_t termStartMs = ::GetTickCount64();
+        while (HasRunningVoltProcesses(targetInstallDir) &&
+               (::GetTickCount64() - termStartMs) < 2000u) {
+            ::Sleep(100u);
+        }
+    }
+
+    return !HasRunningVoltProcesses(targetInstallDir);
+}
+
+bool VerifyInstalledExeMatchesPayload(const std::wstring& exePath,
+                                      size_t expectedSize,
+                                      std::wstring* errOut = nullptr) noexcept {
+    try {
+        std::error_code ec;
+        if (!std::filesystem::exists(exePath, ec) || ec) {
+            if (errOut) {
+                *errOut = L"Tệp SoraUtility.exe không tồn tại sau khi giải nén.";
+            }
+            return false;
+        }
+        const uintmax_t actualSize = std::filesystem::file_size(exePath, ec);
+        if (ec || actualSize != static_cast<uintmax_t>(expectedSize)) {
+            if (errOut) {
+                *errOut = L"Kích thước SoraUtility.exe sau khi ghi đè không khớp gói cài đặt.";
+            }
+            return false;
+        }
+
+        // Verify FileVersion matches the installer's compiled AppVersion.h
+        DWORD verHandle = 0;
+        const DWORD verSize = ::GetFileVersionInfoSizeW(exePath.c_str(), &verHandle);
+        if (verSize == 0) {
+            if (errOut) {
+                *errOut = L"Không đọc được FileVersion của SoraUtility.exe sau khi cài.";
+            }
+            return false;
+        }
+        std::vector<uint8_t> verBuf(verSize);
+        if (!::GetFileVersionInfoW(exePath.c_str(), verHandle, verSize, verBuf.data())) {
+            if (errOut) {
+                *errOut = L"Lỗi GetFileVersionInfoW trên SoraUtility.exe sau khi cài.";
+            }
+            return false;
+        }
+        VS_FIXEDFILEINFO* ffi = nullptr;
+        UINT ffiLen = 0;
+        if (!::VerQueryValueW(verBuf.data(), L"\\", reinterpret_cast<void**>(&ffi), &ffiLen) ||
+            ffi == nullptr || ffiLen < sizeof(VS_FIXEDFILEINFO)) {
+            if (errOut) {
+                *errOut = L"Không đọc được VS_FIXEDFILEINFO của SoraUtility.exe sau khi cài.";
+            }
+            return false;
+        }
+        const int fMajor = static_cast<int>(HIWORD(ffi->dwFileVersionMS));
+        const int fMinor = static_cast<int>(LOWORD(ffi->dwFileVersionMS));
+        const int fPatch = static_cast<int>(HIWORD(ffi->dwFileVersionLS));
+        if (fMajor != volt::kVoltVersionMajor ||
+            fMinor != volt::kVoltVersionMinor ||
+            fPatch != volt::kVoltVersionPatch) {
+            if (errOut) {
+                *errOut = L"Phiên bản SoraUtility.exe trích xuất (" +
+                          std::to_wstring(fMajor) + L"." + std::to_wstring(fMinor) + L"." +
+                          std::to_wstring(fPatch) + L") không khớp bộ cài (" +
+                          volt::kVoltVersionWide + L").";
+            }
+            return false;
+        }
+        return true;
+    } catch (...) {
+        if (errOut) {
+            *errOut = L"Ngoại lệ khi xác minh SoraUtility.exe sau khi cài.";
+        }
+        return false;
     }
 }
 
@@ -1037,11 +1118,16 @@ bool RunInstallPipeline(const InstallPipelineOptions& opts,
             break;
         }
         if (attempt + 1 < maxWriteTries) {
+            CloseRunningVoltProcesses(cleanDir, true);
             ::Sleep(400u);
         }
     }
     if (!wroteExe) {
         return fail(L"Không thể giải nén SoraUtility.exe: " + writeErr);
+    }
+    std::wstring verifyErr;
+    if (!VerifyInstalledExeMatchesPayload(destExePath, voltSize, &verifyErr)) {
+        return fail(L"Xác minh SoraUtility.exe sau khi ghi đè thất bại: " + verifyErr);
     }
     // Remove legacy VOLT.exe binary inside target dir if upgrading in place
     ::DeleteFileW((cleanDir + L"\\VOLT.exe").c_str());
@@ -1525,12 +1611,14 @@ int RunSilentUpgradeMode(const std::wstring& requestedDir) {
         }
     }
 
-    // 1. Wait cleanly for old VOLT.exe / SoraUtility.exe to exit and release its single-instance mutex
+    // 1. Wait up to 5s for old SoraUtility.exe / VOLT.exe to exit cleanly; force-terminate if still alive
     const bool hadLegacyVoltBinary =
         (::GetFileAttributesW((sourceDir + L"\\VOLT.exe").c_str()) != INVALID_FILE_ATTRIBUTES);
-    WaitForRunningVoltToExit(sourceDir, 8000u);
-    if (migratingLegacyDir) {
-        WaitForRunningVoltToExit(targetDir, 2000u);
+    if (!WaitForRunningVoltToExit(sourceDir, 5000u)) {
+        CloseRunningVoltProcesses(sourceDir, true);
+    }
+    if (migratingLegacyDir && !WaitForRunningVoltToExit(targetDir, 2000u)) {
+        CloseRunningVoltProcesses(targetDir, true);
     }
 
     // 2. Preserve user config/ & tools/ into the new "Sora Utility" folder before extracting

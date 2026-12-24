@@ -1,6 +1,7 @@
 #pragma code_page(65001)
 #include <winver.h>
 #include "SetupResource.h"
+#include "core/AppVersion.h"
 
 1 24 "../resources/app.manifest"
 IDI_SETUP_ICON ICON "../assets/volt.ico"
@@ -9,8 +10,8 @@ IDR_AUTH_CONFIG_JSON RCDATA "default_auth_config.json"
 IDR_UPDATE_CONFIG_JSON RCDATA "default_update_config.json"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 3,3,1,0
- PRODUCTVERSION 3,3,1,0
+ FILEVERSION VOLT_VERSION_MAJOR,VOLT_VERSION_MINOR,VOLT_VERSION_PATCH,VOLT_VERSION_BUILD
+ PRODUCTVERSION VOLT_VERSION_MAJOR,VOLT_VERSION_MINOR,VOLT_VERSION_PATCH,VOLT_VERSION_BUILD
  FILEFLAGSMASK 0x3fL
 #ifdef _DEBUG
  FILEFLAGS 0x1L
@@ -27,12 +28,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Sora Utility\0"
             VALUE "FileDescription", "Sora Utility v3.3 Setup — Native C++20 Installer\0"
-            VALUE "FileVersion", "3.3.1.0\0"
+            VALUE "FileVersion", VOLT_VERSION_FULL_RC_STR
             VALUE "InternalName", "SoraUtility_Setup\0"
             VALUE "LegalCopyright", "Copyright (C) 2026 Sora Utility\0"
             VALUE "OriginalFilename", "SoraUtility_Setup.exe\0"
             VALUE "ProductName", "Sora Utility v3.3\0"
-            VALUE "ProductVersion", "3.3.1.0\0"
+            VALUE "ProductVersion", VOLT_VERSION_FULL_RC_STR
         END
     END
     BLOCK "VarFileInfo"
