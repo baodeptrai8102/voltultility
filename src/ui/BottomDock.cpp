@@ -30,7 +30,8 @@ constexpr std::array<const wchar_t*, BottomDock::kTabCount> kDockLabels = {
     L"Giả lập",
     L"Phân vùng",
     L"Sửa lỗi",
-    L"Cài đặt"
+    L"Cài đặt",
+    L"Tải nhanh"
 };
 
 ID2D1PathGeometry* BuildNormalizedIconGeometry(ID2D1Factory* factory, int tabIndex) noexcept {
@@ -244,8 +245,7 @@ ID2D1PathGeometry* BuildNormalizedIconGeometry(ID2D1Factory* factory, int tabInd
             break;
         }
 
-        case 7:
-        default: {
+        case 7: {
             // Gear (Cài đặt) — 8 radial teeth (concentric circles drawn directly with brush)
             constexpr float kPi    = 3.1415926535f;
             constexpr float kMidR  = 5.4f;
@@ -258,6 +258,28 @@ ID2D1PathGeometry* BuildNormalizedIconGeometry(ID2D1Factory* factory, int tabInd
                 sink->AddLine(pt(cs * kOutR, sn * kOutR));
                 sink->EndFigure(D2D1_FIGURE_END_OPEN);
             }
+            break;
+        }
+
+        case 8:
+        default: {
+            // Download-into-tray (Tải nhanh) — downward arrow + rounded U-tray
+            sink->BeginFigure(pt(0.0f, -7.2f), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink->AddLine(pt(0.0f, 2.2f));
+            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+
+            sink->BeginFigure(pt(-3.9f, -1.2f), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink->AddLine(pt(0.0f, 2.7f));
+            sink->AddLine(pt(3.9f, -1.2f));
+            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+
+            sink->BeginFigure(pt(-7.0f, 2.8f), D2D1_FIGURE_BEGIN_HOLLOW);
+            sink->AddLine(pt(-7.0f, 5.2f));
+            sink->AddArc(D2D1::ArcSegment(pt(-4.8f, 7.2f), D2D1::SizeF(2.2f, 2.0f), 0.0f, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+            sink->AddLine(pt(4.8f, 7.2f));
+            sink->AddArc(D2D1::ArcSegment(pt(7.0f, 5.2f), D2D1::SizeF(2.2f, 2.0f), 0.0f, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+            sink->AddLine(pt(7.0f, 2.8f));
+            sink->EndFigure(D2D1_FIGURE_END_OPEN);
             break;
         }
     }
@@ -489,13 +511,14 @@ bool BottomDock::EnsureCachedResources(const UiResources& ui, ID2D1Factory* fact
         }
     }
 
-    // 5. Cached active Orb diagonal gradient brush (#5CB3FF -> #2B84E6)
+    // 5. Cached active Orb diagonal gradient brush using ActiveTheme
     {
+        const auto& th = Theme::GetActiveTheme();
         D2D1_GRADIENT_STOP stops[2]{};
         stops[0].position = 0.0f;
-        stops[0].color    = Theme::DOCK_CIRCLE_TOP;
+        stops[0].color    = th.dockCircleTop;
         stops[1].position = 1.0f;
-        stops[1].color    = Theme::DOCK_CIRCLE_BOTTOM;
+        stops[1].color    = th.dockCircleBot;
 
         ID2D1GradientStopCollection* stopColl = nullptr;
         if (SUCCEEDED(ui.rt->CreateGradientStopCollection(
@@ -667,7 +690,8 @@ void BottomDock::DrawDockBody(const UiResources& ui, const D2D1_RECT_F& barRect)
     ui.rt->FillGeometry(cachedBarGeo_, cachedDockFillBrush_);
 
     // 3. Crisp 1.2px border (#C5DDF8)
-    ui.brush->SetColor(Theme::DOCK_BORDER);
+    // Outer thin border + active theme tint
+    ui.brush->SetColor(Theme::GetActiveTheme().dockBorder);
     ui.rt->DrawGeometry(cachedBarGeo_, ui.brush, 1.2f);
 }
 

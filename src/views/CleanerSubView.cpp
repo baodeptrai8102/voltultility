@@ -15,6 +15,7 @@ namespace {
 constexpr float kHeaderH = 52.0f;
 constexpr float kSummaryGap = 10.0f;
 constexpr float kSummaryH = 62.0f;
+constexpr float kScanVisualDurationSec = 3.0f;
 constexpr float kViewportTopGap = 10.0f;
 constexpr float kScrollbarLaneW = 12.0f;
 constexpr float kScrollbarWidth = 5.0f;
@@ -381,10 +382,14 @@ void CleanerSubView::SetCallbacks(CleanerSubViewCallbacks cb) {
 
 void CleanerSubView::SetItems(std::vector<CleanItemSpec> items) {
     if (items.empty()) {
-        items_ = DeepCleanerEngine::GetDefaultItems();
-    } else {
-        items_ = std::move(items);
+        items = DeepCleanerEngine::GetDefaultItems();
     }
+    if (scanAnimActive_ && !scanCancelled_) {
+        pendingItems_ = std::move(items);
+        hasPendingItems_ = true;
+        return;
+    }
+    items_ = std::move(items);
 }
 
 void CleanerSubView::SetReport(const DeepCleanReport& report) {
@@ -400,10 +405,35 @@ void CleanerSubView::SetCleanReminderEnabled(bool enabled) noexcept {
     cleanReminderEnabled_ = enabled;
 }
 
+bool CleanerSubView::IsVisualScanning() const noexcept {
+    return scanning_ || scanAnimActive_;
+}
+
+void CleanerSubView::CommitPendingScanItems() noexcept {
+    if (hasPendingItems_) {
+        items_ = std::move(pendingItems_);
+        pendingItems_.clear();
+        hasPendingItems_ = false;
+    }
+}
+
 void CleanerSubView::SetBusy(bool scanning, bool cleaning) noexcept {
+    const bool wasScanning = scanning_;
     scanning_ = scanning;
     cleaning_ = cleaning;
-    if (scanning_ || cleaning_) {
+    if (scanning && !wasScanning) {
+        scanAnimActive_ = true;
+        scanCancelled_ = false;
+        scanAnimElapsed_ = 0.0f;
+        hasPendingItems_ = false;
+        pendingItems_.clear();
+    } else if (!scanning && wasScanning) {
+        if (scanCancelled_ || scanAnimElapsed_ >= kScanVisualDurationSec) {
+            scanAnimActive_ = false;
+            CommitPendingScanItems();
+        }
+    }
+    if (IsVisualScanning() || cleaning_) {
         pressed_ = {};
     }
 }
@@ -528,7 +558,7 @@ CleanerSubView::LayoutMetrics CleanerSubView::ComputeLayout(const D2D1_RECT_F& b
     m.headerRect = D2D1::RectF(x0, y0, x1, y0 + kHeaderH);
     const float btnH = 32.0f;
     const float btnTop = y0 + (kHeaderH - btnH) * 0.5f;
-    const float scanBtnW = 98.0f;
+    const float scanBtnW = 116.0f;
     const float remBtnW = 96.0f;
     m.btnScanDeepRect = D2D1::RectF(x1 - scanBtnW, btnTop, x1, btnTop + btnH);
     m.btnReminderRect = D2D1::RectF(m.btnScanDeepRect.left - 8.0f - remBtnW, btnTop, m.btnScanDeepRect.left - 8.0f, btnTop + btnH);
@@ -543,6 +573,10 @@ CleanerSubView::LayoutMetrics CleanerSubView::ComputeLayout(const D2D1_RECT_F& b
         const float cleanW = 118.0f;
         const float deselW = 72.0f;
         const float safeW = 122.0f;
+        const float cancelW = 92.0f;
+        m.btnCancelScanRect = IsVisualScanning()
+            ? D2D1::RectF(m.summaryRect.right - 14.0f - cancelW, sBtnTop, m.summaryRect.right - 14.0f, sBtnTop + btnH)
+            : D2D1_RECT_F{};
         m.btnCleanNowRect = D2D1::RectF(m.summaryRect.right - 14.0f - cleanW, sBtnTop, m.summaryRect.right - 14.0f, sBtnTop + btnH);
         m.btnDeselectAllRect = D2D1::RectF(m.btnCleanNowRect.left - 8.0f - deselW, sBtnTop, m.btnCleanNowRect.left - 8.0f, sBtnTop + btnH);
         m.btnSelectSafeRect = D2D1::RectF(m.btnDeselectAllRect.left - 8.0f - safeW, sBtnTop, m.btnDeselectAllRect.left - 8.0f, sBtnTop + btnH);
@@ -658,6 +692,9 @@ CleanerSubView::HitTarget CleanerSubView::HitTest(float x, float y, const Layout
     }
 
     if (!showReport_) {
+        if (IsVisualScanning() && draw::PointInRect(x, y, m.btnCancelScanRect)) {
+            return {HitKind::BtnCancelScan, 0};
+        }
         if (draw::PointInRect(x, y, m.btnSelectSafeRect)) {
             return {HitKind::BtnSelectSafe, 0};
         }
@@ -805,10 +842,10 @@ void CleanerSubView::RenderHeader(const UiResources& ui, const LayoutMetrics& m)
         );
     }
 
-    // Button: "Quét sâu" (Tactile Ice-Blue)
+    // Button: "Quét sâu" (Tactile Ice-Blue with vector search icon)
     {
         const D2D1_RECT_F& r = m.btnScanDeepRect;
-        const bool disabled = scanning_ || cleaning_;
+        const bool disabled = IsVisualScanning() || cleaning_;
         const bool hov = !disabled && (hover_.kind == HitKind::BtnScanDeep);
         const bool prs = !disabled && (pressed_.kind == HitKind::BtnScanDeep);
 
@@ -832,11 +869,15 @@ void CleanerSubView::RenderHeader(const UiResources& ui, const LayoutMetrics& m)
             draw::DrawLine(ui, r.left + 9.0f, r.top + 1.0f, r.right - 9.0f, r.top + 1.0f, Theme::TURBO_PURGE_ICE_SHEEN, 1.0f);
         }
 
+        const float cyBtn = (r.top + r.bottom) * 0.5f;
+        const D2D1_RECT_F iconR = D2D1::RectF(r.left + 11.0f, cyBtn - 6.5f, r.left + 24.0f, cyBtn + 6.5f);
+        icons::DrawTweakIcon(ui, IconType::Search, iconR, txtCol, 1.55f);
+
         draw::DrawTextClipped(
             ui,
-            scanning_ ? L"Đang quét..." : L"Quét sâu",
+            IsVisualScanning() ? L"Đang quét..." : L"Quét sâu",
             ui.fontSmall,
-            r,
+            D2D1::RectF(r.left + 27.0f, r.top, r.right - 8.0f, r.bottom),
             txtCol,
             DWRITE_TEXT_ALIGNMENT_CENTER,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER
@@ -863,27 +904,52 @@ void CleanerSubView::RenderSummaryStrip(const UiResources& ui, const LayoutMetri
     }
 
     const float leftX = sr.left + 16.0f;
-    const float leftRight = (std::max)(leftX + 120.0f, m.btnSelectSafeRect.left - 12.0f);
+    const bool visualScan = IsVisualScanning();
+    const float leftRight = visualScan
+        ? (std::max)(leftX + 120.0f, m.btnCancelScanRect.left - 14.0f)
+        : (std::max)(leftX + 120.0f, m.btnSelectSafeRect.left - 12.0f);
 
-    if (scanning_) {
-        draw::DrawTextClipped(
+    if (visualScan) {
+        const float rawPct = std::clamp(scanAnimElapsed_ / kScanVisualDurationSec, 0.04f, 1.0f);
+        const float progress = (!scanning_ && hasPendingItems_)
+            ? rawPct
+            : (std::min)(0.94f, rawPct);
+        const int pctInt = static_cast<int>(std::lround(progress * 100.0f));
+        static constexpr std::array<const wchar_t*, 4> kPhaseLabels = {
+            L"Hệ thống Windows & Tệp tạm",
+            L"Trình duyệt & Dữ liệu ứng dụng",
+            L"Shader & Bộ nhớ đệm GPU",
+            L"Nhật ký & Tệp Dump lỗi"
+        };
+        const size_t phaseIdx = (std::min<size_t>)(3u, static_cast<size_t>(progress * 4.0f));
+        const std::wstring headline =
+            std::wstring(L"Đang quét: ") + kPhaseLabels[phaseIdx] + L" (" + std::to_wstring(pctInt) + L"%)";
+        draw::DrawTextEllipsis(
             ui,
-            L"Đang quét rác hệ thống...",
-            fmtSum18_ ? fmtSum18_ : ui.fontHeading,
-            D2D1::RectF(leftX, sr.top + 10.0f, leftRight, sr.top + 34.0f),
+            headline,
+            fmtSemi135_ ? fmtSemi135_ : ui.fontCardTitle,
+            D2D1::RectF(leftX, sr.top + 9.0f, leftRight, sr.top + 31.0f),
             Theme::CLEAN_FREED_BLUE,
             DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER
         );
-        draw::DrawTextEllipsis(
+
+        const D2D1_RECT_F trackR = D2D1::RectF(leftX, sr.top + 38.0f, leftRight, sr.top + 46.0f);
+        draw::FillRoundRect(ui, trackR, 4.0f, Theme::BG_SURFACE_SUBTLE);
+        draw::DrawRoundRect(ui, trackR, 4.0f, Theme::BORDER_DEFAULT, 1.0f);
+        const float fillW = (std::max)(8.0f, (trackR.right - trackR.left) * progress);
+        const D2D1_RECT_F fillR = D2D1::RectF(trackR.left, trackR.top, (std::min)(trackR.right, trackR.left + fillW), trackR.bottom);
+        draw::FillRoundRect(ui, fillR, 4.0f, Theme::GetActiveTheme().accent);
+
+        draw::DrawSecondaryButton(
             ui,
-            L"Đang kiểm tra 13 danh mục tệp tạm, bộ nhớ đệm trình duyệt và ứng dụng.",
-            fmtSmall115_ ? fmtSmall115_ : ui.fontSmall,
-            D2D1::RectF(leftX, sr.top + 36.0f, leftRight, sr.bottom - 8.0f),
-            Theme::TEXT_SECONDARY,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+            m.btnCancelScanRect,
+            L"Hủy quét",
+            hover_.kind == HitKind::BtnCancelScan,
+            pressed_.kind == HitKind::BtnCancelScan,
+            9.0f
         );
+        return;
     } else if (cleaning_) {
         draw::DrawTextClipped(
             ui,
@@ -941,7 +1007,7 @@ void CleanerSubView::RenderSummaryStrip(const UiResources& ui, const LayoutMetri
         );
     }
 
-    const bool busy = scanning_ || cleaning_;
+    const bool busy = IsVisualScanning() || cleaning_;
 
     // Secondary buttons: "Chọn mục an toàn" & "Bỏ chọn"
     draw::DrawSecondaryButton(
@@ -1097,7 +1163,7 @@ void CleanerSubView::RenderChecklistState(const UiResources& ui, const LayoutMet
             );
 
             // Group total scanned size on right
-            const std::wstring grpSizeStr = scanning_ ? L"..." : DeepCleanerEngine::FormatBytesHuman(grp.groupBytes);
+            const std::wstring grpSizeStr = IsVisualScanning() ? L"..." : DeepCleanerEngine::FormatBytesHuman(grp.groupBytes);
             draw::DrawTextClipped(
                 scrollUi,
                 grpSizeStr,
@@ -1123,7 +1189,7 @@ void CleanerSubView::RenderChecklistState(const UiResources& ui, const LayoutMet
                 m.scrollViewport.left + slot.contentX + slot.width,
                 bottom
             );
-            const bool hov = (!scanning_ && !cleaning_ &&
+            const bool hov = (!IsVisualScanning() && !cleaning_ &&
                               hover_.kind == HitKind::ItemRow &&
                               hover_.index == static_cast<int>(slot.itemIndex));
 
@@ -1154,7 +1220,7 @@ void CleanerSubView::RenderChecklistState(const UiResources& ui, const LayoutMet
             RenderItemIcon(scrollUi, item, icoR, icoCol);
 
             // Right-aligned scanned size
-            const std::wstring sizeStr = scanning_ ? L"..." : DeepCleanerEngine::FormatBytesHuman(item.scannedBytes);
+            const std::wstring sizeStr = IsVisualScanning() ? L"..." : DeepCleanerEngine::FormatBytesHuman(item.scannedBytes);
             const float sizeBoxW = 74.0f;
             const D2D1_RECT_F sizeR = D2D1::RectF(rowR.right - 12.0f - sizeBoxW, rowR.top, rowR.right - 12.0f, rowR.bottom);
             draw::DrawTextClipped(
@@ -1162,7 +1228,7 @@ void CleanerSubView::RenderChecklistState(const UiResources& ui, const LayoutMet
                 sizeStr,
                 scrollUi.fontSmall,
                 sizeR,
-                (!scanning_ && item.scannedBytes > 0) ? Theme::CLEAN_FREED_BLUE : Theme::TEXT_MUTED,
+                (!IsVisualScanning() && item.scannedBytes > 0) ? Theme::CLEAN_FREED_BLUE : Theme::TEXT_MUTED,
                 DWRITE_TEXT_ALIGNMENT_TRAILING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER
             );
@@ -1638,9 +1704,18 @@ bool CleanerSubView::OnMouseUp(float x, float y, const D2D1_RECT_F& contentBound
         return true;
     }
 
-    const bool busy = scanning_ || cleaning_;
+    const bool busy = IsVisualScanning() || cleaning_;
 
     switch (upHit.kind) {
+    case HitKind::BtnCancelScan:
+        if (IsVisualScanning()) {
+            DeepCleanerEngine::RequestCancel();
+            scanCancelled_ = true;
+            scanAnimActive_ = false;
+            CommitPendingScanItems();
+        }
+        break;
+
     case HitKind::BtnReminder:
         cleanReminderEnabled_ = !cleanReminderEnabled_;
         if (callbacks_.onToggleCleanReminder) {
@@ -1752,9 +1827,10 @@ bool CleanerSubView::WantsHandCursor() const noexcept {
     if (draggingScrollbar_) {
         return true;
     }
-    const bool busy = scanning_ || cleaning_;
+    const bool busy = IsVisualScanning() || cleaning_;
     switch (hover_.kind) {
     case HitKind::BtnReminder:
+    case HitKind::BtnCancelScan:
     case HitKind::ReportBtnDone:
     case HitKind::ScrollbarThumb:
     case HitKind::ScrollbarTrack:
@@ -1776,19 +1852,30 @@ bool CleanerSubView::WantsHandCursor() const noexcept {
 }
 
 bool CleanerSubView::UpdateAnimation(float dtSeconds) {
-    if (!scroll_.IsAnimating()) {
-        return false;
+    bool updated = false;
+    if (scanAnimActive_) {
+        const float dt = (std::clamp)(dtSeconds, 0.0f, 0.1f);
+        scanAnimElapsed_ += dt;
+        updated = true;
+        if (!scanning_ && scanAnimElapsed_ >= kScanVisualDurationSec) {
+            scanAnimActive_ = false;
+            CommitPendingScanItems();
+        }
     }
-    const bool updated = scroll_.Update(dtSeconds);
-    if (updated && hasLastBounds_ && lastMouseX_ >= 0.0f && lastMouseY_ >= 0.0f) {
-        const LayoutMetrics m = ComputeLayout(lastBounds_);
-        hover_ = HitTest(lastMouseX_, lastMouseY_, m);
+    if (scroll_.IsAnimating()) {
+        if (scroll_.Update(dtSeconds)) {
+            updated = true;
+            if (hasLastBounds_ && lastMouseX_ >= 0.0f && lastMouseY_ >= 0.0f) {
+                const LayoutMetrics m = ComputeLayout(lastBounds_);
+                hover_ = HitTest(lastMouseX_, lastMouseY_, m);
+            }
+        }
     }
     return updated;
 }
 
 bool CleanerSubView::NeedsAnimation() const noexcept {
-    return scroll_.IsAnimating();
+    return scroll_.IsAnimating() || scanAnimActive_;
 }
 
 } // namespace volt

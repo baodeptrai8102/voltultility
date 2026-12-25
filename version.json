@@ -1,16 +1,19 @@
 {
-  "version": "3.3.4",
-  "releaseDate": "2026-12-24",
-  "downloadUrl": "https://github.com/baodeptrai8102/voltultility/releases/download/v3.3.4/SoraUtility_Setup.exe",
-  "sha256": "11ef10d4ad238934433cbc56c22493c6d6dc689ab203b278ec9971c0dd433d2f",
+  "version": "3.3.5",
+  "releaseDate": "2026-12-25",
+  "downloadUrl": "https://github.com/baodeptrai8102/voltultility/releases/download/v3.3.5/SoraUtility_Setup.exe",
+  "sha256": "05b15fc5dfa9936ed9abe84145511e3e6577c0b461f5d82801466124244a2fec",
   "assetName": "SoraUtility_Setup.exe",
-  "sizeBytes": 8890880,
+  "sizeBytes": 9592832,
   "mandatory": false,
   "isSetupPackage": true,
   "changelog": [
-    "Sửa triệt để lỗi cập nhật xong mở lại vẫn hiện bảng cập nhật: đồng bộ 1 nguồn phiên bản duy nhất (3.3.4.0) cho SoraUtility.exe, SoraUtility_Setup.exe và version.json.",
-    "Cố định thứ tự build CMake/Ninja (BYPRODUCTS) để SoraUtility_Setup.exe luôn đóng gói đúng SoraUtility.exe mới nhất.",
-    "Cứng hóa chế độ nâng cấp ngầm (--silent-upgrade): chờ tiến trình cũ thoát tối đa 5s rồi terminate sạch nếu còn kẹt, và xác minh kích thước + FileVersion sau khi ghi đè trước khi mở lại app.",
-    "Sửa triệt để lỗi treo cứng khi hủy tải cập nhật (cưỡng bức đóng HINTERNET, hủy không khóa giao diện) và giữ nguyên toàn bộ tối ưu tốc độ tải 4–6 luồng HTTP Range từ v3.3.3."
+    "Làm gọn menu Tối ưu hóa thành 5 nhóm xổ xuống (mượt 60 FPS, có cuộn ẩn không thanh trượt).",
+    "Thêm tính năng Đổi phím nhanh (Scancode Map Windows), căn lại khung dài trọn xuống sát thanh Dock.",
+    "Thêm tính năng Sao lưu & Khôi phục Driver và Quét tệp trùng lặp.",
+    "Đưa mục Tải nhanh đa luồng ra thanh Dock dưới cùng (giữ nguyên animation trượt mượt 46px).",
+    "Nâng cấp xả RAM sâu thật sự (báo rõ RAM trống Trước → Sau) và gỡ phím tắt nền Ctrl + Shift + T.",
+    "Hỗ trợ đầy đủ Fishstrap, Bloxstrap, Voidstrap, Froststrap & Roblox gốc.",
+    "Sửa lỗi ghi nhận sai trong nhật ký lỗi & tự thử lại khi rớt kết nối cập nhật."
   ]
 }

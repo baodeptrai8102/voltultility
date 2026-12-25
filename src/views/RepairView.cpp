@@ -969,7 +969,7 @@ void RepairView::SubmitRestoreModal() {
         modalWaitingRestoreFinish_ = true;
         restoreBusy_ = true;
         restoreProgress_ = HybridProgressInfo{
-            2, 0, 8, L"Đang chuẩn bị tiến trình khôi phục hệ thống..."
+            2, 0, 8, L"Phát hiện & kiểm tra nền tảng (VSS/Vault) → Chuẩn bị khôi phục..."
         };
         restoreCb_.onStartRestore(target, mode);
     } else {

@@ -3221,10 +3221,9 @@ void HyperCoreSubView::DrawTextNoSnap(const UiResources& ui,
     useFmt->SetParagraphAlignment(vAlign);
     useFmt->SetWordWrapping(wordWrap ? DWRITE_WORD_WRAPPING_WRAP : DWRITE_WORD_WRAPPING_NO_WRAP);
 
-    const D2D1_RECT_F drawRect = ui.isScrolling ? draw::SnapRect(ui, rect) : rect;
-    const D2D1_DRAW_TEXT_OPTIONS opts = ui.isScrolling
-        ? D2D1_DRAW_TEXT_OPTIONS_CLIP
-        : (D2D1_DRAW_TEXT_OPTIONS_NO_SNAP | D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    const D2D1_RECT_F drawRect = ui.isScrolling ? rect : draw::SnapRect(ui, rect);
+    const D2D1_DRAW_TEXT_OPTIONS opts =
+        D2D1_DRAW_TEXT_OPTIONS_NO_SNAP | D2D1_DRAW_TEXT_OPTIONS_CLIP;
 
     ui.brush->SetColor(eff);
     ui.rt->DrawText(

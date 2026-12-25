@@ -1115,6 +1115,153 @@ std::vector<TweakDef> BuildHardwareTweaks() {
             MakeDiskWriteCacheFlushOff(),
         });
 
+    // 100i. hw_disk_reserved_storage_off (Disable Windows Reserved Storage ~7GB claim on disk)
+    AddTweak(list,
+        "hw_disk_reserved_storage_off",
+        L"Giải phóng dung lượng lưu trữ dự phòng hệ thống",
+        L"Tắt cơ chế giữ trước khoảng trống ổ đĩa cho bản cập nhật Windows; có hiệu lực sau lần khởi động lại.",
+        TweakSubGroup::Disk, TweakRisk::Caution, true, true, 0, GpuVendorFilter::Any, IconType::HardDrive,
+        {
+            MakeRegDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\ReserveManager", L"ShippedWithReserves", 0, 1, true),
+        });
+
+    // 100j. hw_disk_reliability_ts_off (Stop periodic 5-minute disk heartbeat timestamp writes)
+    AddTweak(list,
+        "hw_disk_reliability_ts_off",
+        L"Tắt ghi dấu thời gian định kỳ lên ổ đĩa SSD",
+        L"Ngừng ghi nhật ký nhịp hoạt động mỗi vài phút giúp giảm hao mòn ghi nền không cần thiết trên ổ SSD.",
+        TweakSubGroup::Disk, TweakRisk::Safe, false, false, 0, GpuVendorFilter::Any, IconType::Clock,
+        {
+            MakeRegDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Reliability", L"TimeStampInterval", 0, 1, true),
+        });
+
+    // 100k. hw_disk_quota_policy_off (Disable NTFS Disk Quota background tracking overhead)
+    AddTweak(list,
+        "hw_disk_quota_policy_off",
+        L"Tắt theo dõi hạn mức dung lượng ổ đĩa nền",
+        L"Giảm tải kiểm tra giới hạn dung lượng theo tài khoản trên máy cá nhân khi đọc ghi nhiều tệp nhỏ.",
+        TweakSubGroup::Disk, TweakRisk::Safe, false, false, 0, GpuVendorFilter::Any, IconType::Shield,
+        {
+            MakeRegDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Windows NT\\DiskQuota", L"Enable", 0, 1, false),
+        });
+
+    // 100l. hw_disk_file_history_off (Disable Windows File History background disk indexing/writes)
+    AddTweak(list,
+        "hw_disk_file_history_off",
+        L"Tắt sao lưu lịch sử tệp chạy nền của Windows",
+        L"Ngừng theo dõi và ghi bản nháp tệp tự động nếu bạn không dùng tính năng File History tích hợp sẵn.",
+        TweakSubGroup::Disk, TweakRisk::Caution, false, true, 0, GpuVendorFilter::Any, IconType::Layers,
+        {
+            MakeRegDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Windows\\FileHistory", L"Disabled", 1, 0, false),
+        });
+
+    // 100m. hw_cpu_mmcss_net_games_prio (MMCSS Tasks\Games GPU & Scheduling Priority only — NEVER touches Tasks\Audio!)
+    AddTweak(list,
+        "hw_cpu_mmcss_net_games_prio",
+        L"Đẩy ưu tiên luồng đồ họa và CPU cho tác vụ trò chơi",
+        L"Tối ưu nhánh ưu tiên đa phương tiện riêng cho trò chơi, tuyệt đối không chạm vào tác vụ âm thanh.",
+        TweakSubGroup::Cpu, TweakRisk::Safe, false, false, 0, GpuVendorFilter::Any, IconType::Cpu,
+        {
+            MakeRegDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile\\Tasks\\Games", L"GPU Priority", 8, 8, false),
+            MakeRegDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile\\Tasks\\Games", L"Priority", 6, 2, false),
+            MakeRegString(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile\\Tasks\\Games", L"Scheduling Category", L"High", L"Medium", false),
+            MakeRegString(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile\\Tasks\\Games", L"SFIO Priority", L"High", L"Normal", false),
+        });
+
+    // 100n. hw_cpu_bg_services_prio_balance (Keep SystemResponsiveness=10 valid decimal for low game latency)
+    AddTweak(list,
+        "hw_cpu_bg_services_prio_balance",
+        L"Cân bằng tỷ lệ CPU dành cho game và ứng dụng nền",
+        L"Giảm phần CPU dự trữ cho dịch vụ phụ từ 20% xuống mức tối ưu 10% hợp lệ của Windows.",
+        TweakSubGroup::Cpu, TweakRisk::Safe, false, false, 0, GpuVendorFilter::Any, IconType::Gauge,
+        {
+            MakeRegDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile", L"SystemResponsiveness", 10, 20, true),
+        });
+
+    // 100o. hw_gpu_shader_cache_unlimited_d3d (Enable DirectX Shader Cache retention)
+    AddTweak(list,
+        "hw_gpu_shader_cache_unlimited_d3d",
+        L"Giữ ổn định bộ nhớ đệm đổ bóng DirectX",
+        L"Giảm khựng khung hình do biên dịch lại hiệu ứng đồ họa mỗi khi mở lại trò chơi quen thuộc.",
+        TweakSubGroup::Gpu, TweakRisk::Safe, false, false, 0, GpuVendorFilter::Any, IconType::Monitor,
+        {
+            MakeRegDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Direct3D", L"DisableVidMemManager", 0, 0, false),
+            MakeRegDword(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers\\Scheduler", L"EnablePreemption", 1, 1, false),
+        });
+
+    // 100p. hw_gpu_tdr_delay_safe (Raise TDR recovery window safely from 2s to 8s to avoid false driver resets)
+    AddTweak(list,
+        "hw_gpu_tdr_delay_safe",
+        L"Mở rộng ngưỡng chờ phản hồi trình điều khiển đồ họa",
+        L"Hạn chế lỗi văng game do card đồ họa bận xử lý cảnh nặng vượt mốc 2 giây mặc định của Windows.",
+        TweakSubGroup::Gpu, TweakRisk::Caution, true, true, 0, GpuVendorFilter::Any, IconType::Shield,
+        {
+            MakeRegDword(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers", L"TdrDelay", 8, 2, false),
+            MakeRegDword(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers", L"TdrDdiDelay", 10, 5, false),
+        });
+
+    // 100q. hw_gpu_fullscreen_fso_opt (Disable GameBar/Fullscreen auto-nagging overlays globally)
+    AddTweak(list,
+        "hw_gpu_fullscreen_fso_opt",
+        L"Tắt tối ưu cửa sổ toàn màn hình cũ của GameDVR",
+        L"Giúp trò chơi DirectX giữ tốc độ quét trực tiếp ổn định hơn khi chuyển qua lại giữa các màn hình.",
+        TweakSubGroup::Gpu, TweakRisk::Caution, false, false, 0, GpuVendorFilter::Any, IconType::Monitor,
+        {
+            MakeRegDword(HKEY_CURRENT_USER, L"System\\GameConfigStore", L"GameDVR_FSEBehaviorMode", 2, 0, true),
+            MakeRegDword(HKEY_CURRENT_USER, L"System\\GameConfigStore", L"GameDVR_HonorUserFSEBehaviorMode", 1, 0, false),
+            MakeRegDword(HKEY_CURRENT_USER, L"System\\GameConfigStore", L"GameDVR_DXGIHonorFSEWindowsCompatible", 1, 0, false),
+        });
+
+    // 100r. hw_ram_prefetch_superfetch_ssd_opt (Optimize Prefetcher parameters for fast SSD game launches)
+    AddTweak(list,
+        "hw_ram_prefetch_superfetch_ssd_opt",
+        L"Tối ưu bộ nạp trước chỉ dành cho khởi động máy",
+        L"Giảm đọc ghi ngầm của Prefetch cho ứng dụng nền mà vẫn giữ tăng tốc khởi động hệ điều hành.",
+        TweakSubGroup::Ram, TweakRisk::Safe, false, false, 0, GpuVendorFilter::Any, IconType::Gauge,
+        {
+            MakeRegDword(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management\\PrefetchParameters", L"EnablePrefetcher", 2, 3, true),
+        });
+
+    // 100s. hw_ram_clear_pagefile_shutdown_off (Ensure ClearPageFileAtShutdown stays 0 for fast shutdown)
+    AddTweak(list,
+        "hw_ram_clear_pagefile_shutdown_off",
+        L"Tắt xóa tệp hoán đổi bộ nhớ khi tắt máy",
+        L"Giúp tắt và khởi động lại máy nhanh hơn rõ rệt bằng cách bỏ bước ghi đè toàn bộ tệp bộ nhớ ảo.",
+        TweakSubGroup::Ram, TweakRisk::Safe, false, false, 0, GpuVendorFilter::Any, IconType::Clock,
+        {
+            MakeRegDword(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management", L"ClearPageFileAtShutdown", 0, 0, true),
+        });
+
+    // 100t. hw_disk_ntfs_8dot3_off (Disable legacy 8.3 short filename creation on NTFS volumes)
+    AddTweak(list,
+        "hw_disk_ntfs_8dot3_off",
+        L"Tắt tạo tên tệp ngắn 8.3 cũ trên ổ đĩa NTFS",
+        L"Tăng tốc tạo và quét thư mục chứa hàng nghìn tệp trò chơi nhỏ mà không ảnh hưởng phần mềm hiện đại.",
+        TweakSubGroup::Disk, TweakRisk::Safe, false, true, 0, GpuVendorFilter::Any, IconType::HardDrive,
+        {
+            MakeRegDword(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\FileSystem", L"NtfsDisable8dot3NameCreation", 1, 2, true),
+        });
+
+    // 100u. hw_disk_ntfs_memory_usage_2 (Increase NTFS metadata paged cache safely for large game libraries)
+    AddTweak(list,
+        "hw_disk_ntfs_memory_usage_2",
+        L"Mở rộng bộ nhớ đệm tra cứu thư mục ổ đĩa NTFS",
+        L"Giúp duyệt tệp và nạp bản đồ có nhiều tài nguyên nhỏ nhanh hơn, an toàn trên cả RAM 8 GB trở lên.",
+        TweakSubGroup::Disk, TweakRisk::Caution, true, true, 0, GpuVendorFilter::Any, IconType::HardDrive,
+        {
+            MakeRegDword(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\FileSystem", L"NtfsMemoryUsage", 2, 1, false),
+        });
+
+    // 100v. hw_disk_nvme_coalescing_off (Reduce NVMe interrupt/power coalescing delay on desktop/AC)
+    AddTweak(list,
+        "hw_disk_nvme_coalescing_off",
+        L"Tắt gom ngắt kiểm tra ổ cứng tiết kiệm điện",
+        L"Giảm độ trễ truy xuất tức thời cho ổ SSD khi nạp màn chơi lớn; có hiệu lực sau khi khởi động lại.",
+        TweakSubGroup::Disk, TweakRisk::Caution, true, true, 0, GpuVendorFilter::Any, IconType::HardDrive,
+        {
+            MakeRegDword(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power", L"CoalescingTimerInterval", 0, 1, false),
+        });
+
     ApplyWave53ClassificationToList(list);
     return list;
 }

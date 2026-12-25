@@ -38,6 +38,8 @@ struct PartitionSegment {
     PartitionRole role = PartitionRole::Data;
     bool isLocked = false;
     bool isPendingPreview = false;
+    bool is4kAligned = true;
+    bool supportsTrim = false;
 };
 
 struct PhysicalDiskInfo {
@@ -67,6 +69,23 @@ struct PartitionOpExecResult {
     bool success = false;
     std::wstring message;
     std::wstring detail;
+};
+
+struct PartitionCapEntry {
+    bool supported = false;
+    std::wstring reason;
+};
+
+struct PartitionAdvancedCaps {
+    PartitionCapEntry canFormat;
+    PartitionCapEntry canChangeLetter;
+    PartitionCapEntry canChkdskScan;
+    PartitionCapEntry canChkdskFix;
+    PartitionCapEntry canTrimSsd;
+    PartitionCapEntry canDefragHdd;
+    PartitionCapEntry canSplit;
+    PartitionCapEntry canMerge;
+    PartitionCapEntry canCheck4k;
 };
 
 // Hard Safety Guard protecting EFI, MSR, Recovery, OS minimum free floor (20 GB),
@@ -180,6 +199,29 @@ public:
     // or /O (HDD optimize), logging to config/partition_audit.log.
     // MUST be called on a Worker Thread.
     static PartitionOpExecResult RunCleanAndTrimSync(wchar_t driveLetter, bool isSsd);
+
+    // Evaluates real per-disk / per-partition capabilities (with Vietnamese reason when unsupported).
+    static PartitionAdvancedCaps QueryPartitionAdvancedCaps(const PhysicalDiskInfo& disk,
+                                                            const PartitionSegment& seg);
+
+    // Quick-formats a non-OS, non-protected Data partition (NTFS / exFAT / FAT32).
+    // Hidden diskpart.exe (CREATE_NO_WINDOW), audit-logged. MUST run on a Worker Thread.
+    static PartitionOpExecResult FormatPartitionSync(int diskIndex,
+                                                     int partitionNumber,
+                                                     wchar_t driveLetter,
+                                                     const std::wstring& fsType,
+                                                     const std::wstring& label);
+
+    // Reassigns drive letter on a non-OS, non-protected Data partition (D–Z).
+    // Hidden diskpart.exe (CREATE_NO_WINDOW), audit-logged. MUST run on a Worker Thread.
+    static PartitionOpExecResult ChangeDriveLetterSync(int diskIndex,
+                                                       int partitionNumber,
+                                                       wchar_t oldLetter,
+                                                       wchar_t newLetter);
+
+    // Runs hidden chkdsk.exe X: /scan (read-only online NTFS) or /f (non-OS Data volume only).
+    // Hidden chkdsk.exe (CREATE_NO_WINDOW), audit-logged. MUST run on a Worker Thread.
+    static PartitionOpExecResult RunChkdskSync(wchar_t driveLetter, bool fixErrors);
 
 private:
     std::atomic<bool> cancelRequested_{false};

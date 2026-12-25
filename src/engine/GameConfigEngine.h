@@ -22,6 +22,8 @@ enum class GameId : int {
     Valorant = 2,
     Fortnite = 3,
     CS2 = 4,
+    GenshinImpact = 5,
+    LeagueOfLegends = 6,
 };
 
 enum class GamePreset : int {
@@ -42,6 +44,7 @@ struct GameProfileInfo {
     bool running = false;
     bool hasBackup = false;
     bool applied = false;
+    bool highPerfGpu = false;
     std::wstring jvmArgsHint;     // Minecraft Java only (copy-only, NEVER auto-written!)
 };
 
@@ -66,17 +69,21 @@ struct NvidiaDrsStatus {
 
 class GameConfigEngine {
 public:
-    // 1. Auto-detect all 5 official games safely (read-only, zero game binary/memory access)
+    // 1. Auto-detect all 7 official games safely (read-only, zero game binary/memory access)
     static std::vector<GameProfileInfo> DetectAllGamesSync();
 
     // 2. Apply safe config preset (atomic temp->MoveFileExW, First-Touch Backup, read-back verified)
     static GameConfigOpResult ApplyGamePresetSync(GameId id, GamePreset preset, int fpsCapOverride = 0);
 
-    // 3. Restore original backed-up config files 100% atomically (or remove VOLT-created files)
+    // 3. Restore original backed-up config files 100% atomically (or remove Sora-created files)
     static GameConfigOpResult RestoreGameBackupSync(GameId id);
 
-    // 4. Gate 6 sandbox self-test covering all 5 games, READONLY clear, running-refusal, atomic apply & 100% restore
+    // 4. Sandbox self-test covering all 7 games, READONLY clear, running-refusal, atomic apply & 100% restore
     static bool RunGameConfigSelfTestSync(std::wstring& outReport);
+
+    // 4b. Per-game Windows High-Performance GPU preference (HKCU\...\DirectX\UserGpuPreferences)
+    static bool QueryGameHighPerfGpu(GameId id);
+    static GameConfigOpResult SetGameHighPerfGpuSync(GameId id, bool enable);
 
     // 5. Safe IFEO PerfOptions manager (writes ONLY PerfOptions CpuPriorityClass/IoPriority — NEVER Debugger!)
     static std::vector<IfeoGameEntry> GetIfeoPresetEntries();

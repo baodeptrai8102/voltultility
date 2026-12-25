@@ -1,6 +1,7 @@
 #include "views/SettingsView.h"
 
 #include <windows.h>
+#include <commdlg.h>
 
 #include <algorithm>
 #include <cmath>
@@ -39,11 +40,37 @@ constexpr float kBottomFadeH = 18.0f;
 constexpr float kCaretBlinkPeriodSec = 0.53f;
 constexpr size_t kMaxSearchLen = 64u;
 
-constexpr std::array<std::wstring_view, 4> kLeftSubTabLabels = {
+constexpr std::array<std::wstring_view, 5> kLeftSubTabLabels = {
     L"Ứng dụng",
+    L"Giao diện & Màu sắc",
     L"Hồ sơ & Hệ thống",
     L"Nhật ký",
     L"Cập nhật"
+};
+
+constexpr std::array<uint32_t, 12> kCustomAccentSwatches = {
+    0x2B84E6u, // Ice Sky
+    0x0EA5E9u, // Ocean Cyan
+    0x0D9488u, // Teal
+    0x10B981u, // Emerald Mint
+    0x22C55Eu, // Fresh Leaf
+    0x2563EBu, // Cobalt
+    0x6366F1u, // Indigo
+    0x7C3AEDu, // Lavender
+    0xA855F7u, // Orchid
+    0xEC4899u, // Sakura
+    0xE11D48u, // Rose
+    0xD97706u  // Amber
+};
+
+constexpr std::array<const wchar_t*, 7> kThemePresetLabels = {
+    L"Ice Sky",
+    L"Bạc Hà",
+    L"Lavender",
+    L"Sakura",
+    L"Cobalt",
+    L"Hổ Phách",
+    L"Tùy chỉnh"
 };
 
 struct SettingCardMeta {
@@ -947,10 +974,9 @@ void DrawTextSingleLineTrimmed(const UiResources& ui,
     const DWRITE_PARAGRAPH_ALIGNMENT prevV = format->GetParagraphAlignment();
     format->SetTextAlignment(hAlign);
     format->SetParagraphAlignment(vAlign);
-    const D2D1_RECT_F drawRect = ui.isScrolling ? draw::SnapRect(ui, rect) : rect;
-    const D2D1_DRAW_TEXT_OPTIONS opts = ui.isScrolling
-        ? D2D1_DRAW_TEXT_OPTIONS_CLIP
-        : (D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_NO_SNAP);
+    const D2D1_RECT_F drawRect = ui.isScrolling ? rect : draw::SnapRect(ui, rect);
+    const D2D1_DRAW_TEXT_OPTIONS opts =
+        D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_NO_SNAP;
     ui.brush->SetColor(effective);
     ui.rt->DrawText(
         text.data(),
@@ -1052,7 +1078,7 @@ void SettingsView::SetLeftSubTab(int idx) {
     if (clamped != leftSubTab_) {
         leftSubTab_ = clamped;
         draggingLogScrollbar_ = false;
-        if (leftSubTab_ == 2 && logLines_.empty() && onRefreshLogs_) {
+        if (leftSubTab_ == 3 && logLines_.empty() && onRefreshLogs_) {
             onRefreshLogs_();
         }
     }
@@ -1182,6 +1208,41 @@ void SettingsView::SetOnCheckUpdatesNow(std::function<void()> cb) {
 
 void SettingsView::SetOnToggleAutoUpdate(std::function<void(bool enabled)> cb) {
     onToggleAutoUpdate_ = std::move(cb);
+}
+
+void SettingsView::SetOnThemeChanged(
+    std::function<void(int presetId, uint32_t customAccentRgb, bool sparkleEnabled)> cb) {
+    onThemeChanged_ = std::move(cb);
+}
+
+void SettingsView::OpenCustomColorDialog() {
+    static COLORREF s_customColors[16] = {
+        RGB(0x2B, 0x84, 0xE6), RGB(0x10, 0xB9, 0x81), RGB(0x7C, 0x3A, 0xED), RGB(0xEC, 0x48, 0x99),
+        RGB(0x0E, 0xA5, 0xE9), RGB(0x25, 0x63, 0xEB), RGB(0xD9, 0x77, 0x06), RGB(0xE1, 0x1D, 0x48),
+        RGB(0x14, 0xB8, 0xA6), RGB(0x63, 0x66, 0xF1), RGB(0xF9, 0x73, 0x16), RGB(0x84, 0xCC, 0x16),
+        RGB(0x64, 0x74, 0x8B), RGB(0x0F, 0x76, 0x6E), RGB(0x43, 0x38, 0xCA), RGB(0xBE, 0x12, 0x3C)
+    };
+    const uint32_t cur = settings_.customAccentRgb & 0xFFFFFFu;
+    CHOOSECOLORW cc{};
+    cc.lStructSize = sizeof(cc);
+    cc.hwndOwner = ::GetActiveWindow();
+    cc.lpCustColors = s_customColors;
+    cc.rgbResult = RGB((cur >> 16) & 0xFFu, (cur >> 8) & 0xFFu, cur & 0xFFu);
+    cc.Flags = CC_FULLOPEN | CC_RGBINIT;
+    if (::ChooseColorW(&cc)) {
+        const uint32_t rgb =
+            (static_cast<uint32_t>(GetRValue(cc.rgbResult)) << 16) |
+            (static_cast<uint32_t>(GetGValue(cc.rgbResult)) << 8) |
+            static_cast<uint32_t>(GetBValue(cc.rgbResult));
+        settings_.themePresetId = static_cast<int>(Theme::ThemePresetId::Custom);
+        settings_.customAccentRgb = rgb;
+        Theme::SetActiveTheme(settings_.themePresetId, settings_.customAccentRgb, settings_.sparkleEnabled);
+        if (onThemeChanged_) {
+            onThemeChanged_(settings_.themePresetId, settings_.customAccentRgb, settings_.sparkleEnabled);
+        } else if (onSettingsChanged_) {
+            onSettingsChanged_(settings_);
+        }
+    }
 }
 
 void SettingsView::SetExpertMode(bool enabled) noexcept {
@@ -1416,129 +1477,170 @@ SettingsView::LayoutMetrics SettingsView::ComputeLayout(const D2D1_RECT_F& bound
     const float bodyTop = bounds.top;
     const float bodyBottom = (std::max)(bodyTop + 340.0f, bounds.bottom - kViewportBottomMargin);
 
-    // 1. Unified Left Column Card (dynamic w = clamp(innerW * 0.39, 430, 476), y = bodyTop..bodyBottom)
-    const float leftColW = (std::clamp)(std::round(innerW * 0.39f), 430.0f, 476.0f);
-    const float lx0 = x0;
-    const float lx1 = (std::min)(x1 - 380.0f, lx0 + leftColW);
-    m.leftCard = D2D1::RectF(lx0, bodyTop, lx1, bodyBottom);
+    // Full-width unified Settings card (duplicate right-side Tạo khôi phục panel removed — RepairView owns VSS!)
+    m.leftCard = D2D1::RectF(x0, bodyTop, x1, bodyBottom);
 
-    const float lPadX = 16.0f;
+    const float lPadX = 22.0f;
     const float lix0 = m.leftCard.left + lPadX;
     const float lix1 = m.leftCard.right - lPadX;
-    const float lInnerW = (std::max)(220.0f, lix1 - lix0);
+    const float lInnerW = (std::max)(420.0f, lix1 - lix0);
 
-    // Top 4-Segment Obsidian Switcher inside Left Card (h = 38px)
-    m.segWrapRect = D2D1::RectF(m.leftCard.left + 14.0f, m.leftCard.top + 12.0f,
-                                m.leftCard.right - 14.0f, m.leftCard.top + 50.0f);
+    // Top 5-Segment Switcher centered cleanly across the full-width card
+    m.segWrapRect = D2D1::RectF(m.leftCard.left + 18.0f, m.leftCard.top + 14.0f,
+                                m.leftCard.right - 18.0f, m.leftCard.top + 54.0f);
     {
         const float segPad = 3.0f;
-        const float segGap = 3.0f;
-        const float availW = (std::max)(160.0f, (m.segWrapRect.right - m.segWrapRect.left) - 2.0f * segPad - 3.0f * segGap);
-        const float w0 = std::round(availW * 0.225f);
-        const float w1 = std::round(availW * 0.365f);
-        const float w2 = std::round(availW * 0.185f);
-        const float w3 = availW - w0 - w1 - w2;
+        const float segGap = 4.0f;
+        const float availW = (std::max)(360.0f, (m.segWrapRect.right - m.segWrapRect.left) - 2.0f * segPad - 4.0f * segGap);
+        constexpr std::array<float, 5> kWeights = {0.16f, 0.24f, 0.24f, 0.16f, 0.20f};
         const float stTop = m.segWrapRect.top + segPad;
         const float stBot = m.segWrapRect.bottom - segPad;
         float cx = m.segWrapRect.left + segPad;
-        m.subTabRects[0] = D2D1::RectF(cx, stTop, cx + w0, stBot);
-        cx += w0 + segGap;
-        m.subTabRects[1] = D2D1::RectF(cx, stTop, cx + w1, stBot);
-        cx += w1 + segGap;
-        m.subTabRects[2] = D2D1::RectF(cx, stTop, cx + w2, stBot);
-        cx += w2 + segGap;
-        m.subTabRects[3] = D2D1::RectF(cx, stTop, cx + w3, stBot);
+        float usedW = 0.0f;
+        for (int i = 0; i < kLeftSubTabCount; ++i) {
+            const float wi = (i == kLeftSubTabCount - 1) ? (availW - usedW) : std::round(availW * kWeights[static_cast<size_t>(i)]);
+            m.subTabRects[static_cast<size_t>(i)] = D2D1::RectF(cx, stTop, cx + wi, stBot);
+            cx += wi + segGap;
+            usedW += wi;
+        }
     }
-    m.leftHeaderDividerY = m.segWrapRect.bottom + 8.0f;
+    m.leftHeaderDividerY = m.segWrapRect.bottom + 10.0f;
 
-    // Sub-tab 0: Ứng dụng — 8 crisp BẬT/TẮT tech cards + bottom Obsidian keycap strip (ZERO scroll!)
+    // Sub-tab 0: Ứng dụng — clean balanced 2-column × 4-row grid (shortcut strip removed)
     {
-        const float stripH = 38.0f;
-        const float stripBot = m.leftCard.bottom - 10.0f;
-        const float stripTop = stripBot - stripH;
-        m.shortcutStripRect = D2D1::RectF(lix0, stripTop, lix1, stripBot);
+        m.shortcutStripRect = D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
 
-        const float areaTop = m.leftHeaderDividerY + 6.0f;
-        const float areaBot = stripTop - 6.0f;
-        const float availH = (std::max)(316.0f, areaBot - areaTop);
-        const float cardGap = (availH < 436.0f) ? 4.0f : kSettingCardGap;
-        const float totalGapH = cardGap * static_cast<float>(kSettingCount - 1);
-        const float cardH = (std::clamp)(
-            std::floor((availH - totalGapH) / static_cast<float>(kSettingCount)),
-            kSettingCardMinH,
-            kSettingCardMaxH);
-        const float badgeH = (std::min)(kBadgeH, (std::max)(20.0f, cardH - 10.0f));
-        const float totalStackH = cardH * static_cast<float>(kSettingCount) + totalGapH;
-        const float startY = areaTop + (std::max)(0.0f, (availH - totalStackH) * 0.5f);
+        const float areaTop = m.leftHeaderDividerY + 16.0f;
+        const float areaBot = m.leftCard.bottom - 18.0f;
+        const float availH = (std::max)(260.0f, areaBot - areaTop);
+        constexpr float kGridGapX = 14.0f;
+        constexpr float kGridGapY = 14.0f;
+        const float colW = (lInnerW - kGridGapX) * 0.5f;
+        const float rowH = (std::clamp)(std::floor((availH - 3.0f * kGridGapY) / 4.0f), 68.0f, 96.0f);
+        const float totalGridH = rowH * 4.0f + 3.0f * kGridGapY;
+        const float startY = areaTop + (std::max)(0.0f, (availH - totalGridH) * 0.5f);
 
+        constexpr float kPillW = 44.0f;
+        constexpr float kPillH = 24.0f;
         for (int i = 0; i < kSettingCount; ++i) {
-            const float ct = startY + static_cast<float>(i) * (cardH + cardGap);
-            const float cb = ct + cardH;
-            m.settingCards[static_cast<size_t>(i)] = D2D1::RectF(lix0, ct, lix1, cb);
+            const int col = i % 2;
+            const int row = i / 2;
+            const float cl = lix0 + static_cast<float>(col) * (colW + kGridGapX);
+            const float ct = startY + static_cast<float>(row) * (rowH + kGridGapY);
+            const float cr = cl + colW;
+            const float cb = ct + rowH;
+            m.settingCards[static_cast<size_t>(i)] = D2D1::RectF(cl, ct, cr, cb);
             const float cy = (ct + cb) * 0.5f;
             m.settingBadges[static_cast<size_t>(i)] = D2D1::RectF(
-                lix1 - 12.0f - kBadgeW,
-                cy - badgeH * 0.5f,
-                lix1 - 12.0f,
-                cy + badgeH * 0.5f);
+                cr - 16.0f - kPillW,
+                cy - kPillH * 0.5f,
+                cr - 16.0f,
+                cy + kPillH * 0.5f);
         }
     }
 
-    // Sub-tab 1: Hồ sơ & Hệ thống (Tài khoản + Hồ sơ + Thông tin máy & VSS + Công cụ nhanh — ZERO scroll!)
+    // Sub-tab 1: Giao diện & Màu sắc — 4+3 Theme Preview Cards + Custom Color Card + Sparkle Card
     {
-        const float areaTop = m.leftHeaderDividerY + 10.0f;
-        const float areaBot = m.leftCard.bottom - 12.0f;
-        const float availH = (std::max)(340.0f, areaBot - areaTop);
-        const bool compact = (availH < 500.0f);
+        const float tTop = m.leftHeaderDividerY + 14.0f;
+        const float cardGap = 12.0f;
+        const float gridTop = tTop + 26.0f;
+        const float cardH = 88.0f;
+        // Row 1: 4 cards (0..3)
+        const float row1W = (lInnerW - 3.0f * cardGap) / 4.0f;
+        for (int i = 0; i < 4; ++i) {
+            const float pl = lix0 + static_cast<float>(i) * (row1W + cardGap);
+            m.themePresetCards[static_cast<size_t>(i)] = D2D1::RectF(pl, gridTop, pl + row1W, gridTop + cardH);
+        }
+        // Row 2: 3 cards (4..6)
+        const float row2Y = gridTop + cardH + cardGap;
+        const float row2W = (lInnerW - 2.0f * cardGap) / 3.0f;
+        for (int i = 4; i < kThemePresetCount; ++i) {
+            const float pl = lix0 + static_cast<float>(i - 4) * (row2W + cardGap);
+            m.themePresetCards[static_cast<size_t>(i)] = D2D1::RectF(pl, row2Y, pl + row2W, row2Y + cardH);
+        }
 
-        const float accH = compact ? 82.0f : 88.0f;
-        const float secGap = compact ? 6.0f : 8.0f;
-        const float profH = compact ? 78.0f : 86.0f;
-        const float qBtnH = compact ? 30.0f : 32.0f;
-        const float allocH = compact ? 28.0f : 30.0f;
-        const float btnInCardH = compact ? 26.0f : 28.0f;
-        const float btnInCardPad = compact ? 8.0f : 9.0f;
+        // Custom color card area
+        const float customCardTop = row2Y + cardH + 14.0f;
+        const float customCardH = 98.0f;
+        m.themePreviewCard = D2D1::RectF(lix0, customCardTop, lix1, customCardTop + customCardH);
 
-        // 1) Tài khoản & Phiên đăng nhập card
-        const float aTop = areaTop;
-        const float aBot = aTop + accH;
-        m.accountBoxRect = D2D1::RectF(lix0, aTop, lix1, aBot);
+        const float swatchSz = 28.0f;
+        const float swatchGap = 8.0f;
+        const float swatchY = customCardTop + 44.0f;
+        for (int i = 0; i < kCustomSwatchCount; ++i) {
+            const float sl = lix0 + 16.0f + static_cast<float>(i) * (swatchSz + swatchGap);
+            m.themeCustomSwatches[static_cast<size_t>(i)] = D2D1::RectF(sl, swatchY, sl + swatchSz, swatchY + swatchSz);
+        }
+        m.btnThemeColorPicker = D2D1::RectF(lix1 - 178.0f, customCardTop + 40.0f, lix1 - 16.0f, customCardTop + 74.0f);
+
+        // Sparkle card
+        const float sparkTop = m.themePreviewCard.bottom + 14.0f;
+        const float sparkH = 74.0f;
+        m.themeSparkleCard = D2D1::RectF(lix0, sparkTop, lix1, sparkTop + sparkH);
+        const float scy = (m.themeSparkleCard.top + m.themeSparkleCard.bottom) * 0.5f;
+        constexpr float kPillW = 44.0f;
+        constexpr float kPillH = 24.0f;
+        m.themeSparkleBadge = D2D1::RectF(
+            lix1 - 16.0f - kPillW, scy - kPillH * 0.5f, lix1 - 16.0f, scy + kPillH * 0.5f);
+    }
+
+    // Sub-tab 2: Hồ sơ & Hệ thống — balanced 2-column layout
+    {
+        const float areaTop = m.leftHeaderDividerY + 14.0f;
+        const float areaBot = m.leftCard.bottom - 16.0f;
+        constexpr float kTwoColGap = 20.0f;
+        const float colW = (lInnerW - kTwoColGap) * 0.5f;
+        const float c0L = lix0;
+        const float c0R = c0L + colW;
+        const float c1L = c0R + kTwoColGap;
+        const float c1R = lix1;
+
+        // Left sub-col: Account + Profile
+        const float accH = 112.0f;
+        m.accountBoxRect = D2D1::RectF(c0L, areaTop, c0R, areaTop + accH);
         {
-            const float aBtnGap = 8.0f;
-            const float aInnerW = (std::max)(180.0f, (m.accountBoxRect.right - m.accountBoxRect.left) - 24.0f - aBtnGap);
+            const float aBtnGap = 10.0f;
+            const float aInnerW = (c0R - c0L) - 28.0f - aBtnGap;
             const float wLegal = std::round(aInnerW * 0.58f);
-            const float aBtnBot = aBot - btnInCardPad;
-            const float aBtnTop = aBtnBot - btnInCardH;
-            m.btnOpenLegal = D2D1::RectF(
-                m.accountBoxRect.left + 12.0f, aBtnTop,
-                m.accountBoxRect.left + 12.0f + wLegal, aBtnBot);
-            m.btnSignOut = D2D1::RectF(
-                m.btnOpenLegal.right + aBtnGap, aBtnTop,
-                m.accountBoxRect.right - 12.0f, aBtnBot);
+            const float aBtnBot = m.accountBoxRect.bottom - 14.0f;
+            const float aBtnTop = aBtnBot - 34.0f;
+            m.btnOpenLegal = D2D1::RectF(c0L + 14.0f, aBtnTop, c0L + 14.0f + wLegal, aBtnBot);
+            m.btnSignOut = D2D1::RectF(m.btnOpenLegal.right + aBtnGap, aBtnTop, c0R - 14.0f, aBtnBot);
         }
 
-        // 2) Quản lý Hồ sơ Cấu hình card
-        const float pTop = aBot + secGap;
-        const float pBot = pTop + profH;
-        m.profileBoxRect = D2D1::RectF(lix0, pTop, lix1, pBot);
+        const float pTop = m.accountBoxRect.bottom + 14.0f;
+        const float pBot = pTop + 104.0f;
+        m.profileBoxRect = D2D1::RectF(c0L, pTop, c0R, pBot);
         {
-            const float pBtnGap = 8.0f;
-            const float pBtnW = ((m.profileBoxRect.right - m.profileBoxRect.left) - 24.0f - pBtnGap) * 0.5f;
-            const float pBtnBot = pBot - btnInCardPad;
-            const float pBtnTop = pBtnBot - btnInCardH;
-            m.btnExportProfile = D2D1::RectF(m.profileBoxRect.left + 12.0f, pBtnTop,
-                                             m.profileBoxRect.left + 12.0f + pBtnW, pBtnBot);
-            m.btnImportProfile = D2D1::RectF(m.btnExportProfile.right + pBtnGap, pBtnTop,
-                                             m.profileBoxRect.right - 12.0f, pBtnBot);
+            const float pBtnGap = 10.0f;
+            const float pBtnW = ((c0R - c0L) - 28.0f - pBtnGap) * 0.5f;
+            const float pBtnBot = pBot - 14.0f;
+            const float pBtnTop = pBtnBot - 34.0f;
+            m.btnExportProfile = D2D1::RectF(c0L + 14.0f, pBtnTop, c0L + 14.0f + pBtnW, pBtnBot);
+            m.btnImportProfile = D2D1::RectF(m.btnExportProfile.right + pBtnGap, pBtnTop, c0R - 14.0f, pBtnBot);
         }
 
-        // 3) Bottom 3 quick action buttons
+        // Right sub-col: Hardware/VSS telemetry + Allocate VSS 10%
+        m.infoHeadingY = areaTop;
+        const float rowsTop = m.infoHeadingY + 28.0f;
+        const float allocBot = pBot;
+        const float allocTop = allocBot - 34.0f;
+        m.btnAllocateVss10 = D2D1::RectF(c1L, allocTop, c1R, allocBot);
+        const float availRowsH = (std::max)(120.0f, allocTop - 10.0f - rowsTop);
+        const float rowStep = (std::clamp)(availRowsH / static_cast<float>(kTelemetryCount), 24.0f, 34.0f);
+        for (int i = 0; i < kTelemetryCount; ++i) {
+            const float rt = rowsTop + static_cast<float>(i) * rowStep;
+            m.infoRows[static_cast<size_t>(i)] = D2D1::RectF(c1L, rt, c1R, rt + rowStep);
+        }
+
+        // Bottom full-width quick action strip
+        const float qBtnH = 38.0f;
         const float qBtnBot = areaBot;
         const float qBtnTop = qBtnBot - qBtnH;
-        const float qGap = 8.0f;
-        const float qAvailW = (std::max)(220.0f, lInnerW - 2.0f * qGap);
-        const float wClean = std::round(qAvailW * 0.340f);
-        const float wConfig = std::round(qAvailW * 0.285f);
+        const float qGap = 12.0f;
+        const float qAvailW = lInnerW - 2.0f * qGap;
+        const float wClean = std::round(qAvailW * 0.34f);
+        const float wConfig = std::round(qAvailW * 0.32f);
         const float wReset = qAvailW - wClean - wConfig;
 
         m.btnQuickClean = D2D1::RectF(lix0, qBtnTop, lix0 + wClean, qBtnBot);
@@ -1546,38 +1648,20 @@ SettingsView::LayoutMetrics SettingsView::ComputeLayout(const D2D1_RECT_F& bound
                                       m.btnQuickClean.right + qGap + wConfig, qBtnBot);
         m.btnRestoreDefaults = D2D1::RectF(m.btnOpenConfig.right + qGap, qBtnTop,
                                            m.btnOpenConfig.right + qGap + wReset, qBtnBot);
-        m.toolsDividerY = qBtnTop - (compact ? 8.0f : 10.0f);
-
-        // 4) Allocate 10% VSS compact button above bottom divider
-        const float allocBot = m.toolsDividerY - (compact ? 7.0f : 9.0f);
-        const float allocTop = allocBot - allocH;
-        m.btnAllocateVss10 = D2D1::RectF(lix0, allocTop, lix1, allocBot);
-
-        // 5) Telemetry heading + 6 rows
-        m.infoHeadingY = pBot + (compact ? 7.0f : 10.0f);
-        const float rowsTop = m.infoHeadingY + (compact ? 21.0f : 23.0f);
-        const float rowsBot = allocTop - (compact ? 5.0f : 7.0f);
-        const float availRowsH = (std::max)(108.0f, rowsBot - rowsTop);
-        const float rowStep = (std::clamp)(availRowsH / static_cast<float>(kTelemetryCount), 18.0f, 26.0f);
-        const float totalRowsH = rowStep * static_cast<float>(kTelemetryCount);
-        const float rowStartY = rowsTop + (std::max)(0.0f, (availRowsH - totalRowsH) * 0.5f);
-        for (int i = 0; i < kTelemetryCount; ++i) {
-            const float rt = rowStartY + static_cast<float>(i) * rowStep;
-            m.infoRows[static_cast<size_t>(i)] = D2D1::RectF(lix0, rt, lix1, rt + rowStep);
-        }
+        m.toolsDividerY = qBtnTop - 14.0f;
     }
 
-    // Sub-tab 2: Nhật ký & Chẩn đoán
+    // Sub-tab 3: Nhật ký & Chẩn đoán (full width)
     {
-        m.logHeaderRect = D2D1::RectF(lix0, m.leftHeaderDividerY + 10.0f, lix1, m.leftHeaderDividerY + 34.0f);
+        m.logHeaderRect = D2D1::RectF(lix0, m.leftHeaderDividerY + 12.0f, lix1, m.leftHeaderDividerY + 36.0f);
 
-        const float lbH = 34.0f;
-        const float lbBot = m.leftCard.bottom - 14.0f;
+        const float lbH = 36.0f;
+        const float lbBot = m.leftCard.bottom - 16.0f;
         const float lbTop = lbBot - lbH;
-        const float lbGap = 8.0f;
-        const float lbAvailW = (std::max)(220.0f, lInnerW - 2.0f * lbGap);
-        const float wRef = std::round(lbAvailW * 0.285f);
-        const float wOpen = std::round(lbAvailW * 0.330f);
+        const float lbGap = 10.0f;
+        const float lbAvailW = (std::max)(300.0f, lInnerW - 2.0f * lbGap);
+        const float wRef = std::round(lbAvailW * 0.28f);
+        const float wOpen = std::round(lbAvailW * 0.34f);
         const float wClr = lbAvailW - wRef - wOpen;
 
         m.btnRefreshLogs = D2D1::RectF(lix0, lbTop, lix0 + wRef, lbBot);
@@ -1586,9 +1670,9 @@ SettingsView::LayoutMetrics SettingsView::ComputeLayout(const D2D1_RECT_F& bound
         m.btnClearLogsAndCache = D2D1::RectF(m.btnOpenLogsFolder.right + lbGap, lbTop,
                                              m.btnOpenLogsFolder.right + lbGap + wClr, lbBot);
 
-        m.logBoxFrame = D2D1::RectF(lix0, m.logHeaderRect.bottom + 8.0f, lix1, lbTop - 12.0f);
-        m.logViewport = D2D1::RectF(m.logBoxFrame.left + 8.0f, m.logBoxFrame.top + 8.0f,
-                                    m.logBoxFrame.right - kScrollbarLaneW - 2.0f, m.logBoxFrame.bottom - 8.0f);
+        m.logBoxFrame = D2D1::RectF(lix0, m.logHeaderRect.bottom + 10.0f, lix1, lbTop - 12.0f);
+        m.logViewport = D2D1::RectF(m.logBoxFrame.left + 10.0f, m.logBoxFrame.top + 8.0f,
+                                    m.logBoxFrame.right - kScrollbarLaneW - 4.0f, m.logBoxFrame.bottom - 8.0f);
 
         const float vpH = (std::max)(1.0f, m.logViewport.bottom - m.logViewport.top);
         m.logContentHeight = static_cast<float>(logLines_.size()) * kLogLineH;
@@ -1609,129 +1693,33 @@ SettingsView::LayoutMetrics SettingsView::ComputeLayout(const D2D1_RECT_F& bound
         }
     }
 
-    // Sub-tab 3: Cập nhật ứng dụng (Auto-Update Wave 48 — ZERO scroll, >= 100px Dock clearance)
+    // Sub-tab 4: Cập nhật ứng dụng — balanced 2-column layout
     {
-        const float uTop = m.leftHeaderDividerY + 12.0f;
-        const float uBotLimit = m.leftCard.bottom - 14.0f;
-        const float uAvailH = (std::max)(320.0f, uBotLimit - uTop);
-        const bool compact = (uAvailH < 460.0f);
+        const float uTop = m.leftHeaderDividerY + 18.0f;
+        constexpr float kTwoColGap = 18.0f;
+        const float colW = (lInnerW - kTwoColGap) * 0.5f;
+        const float c0L = lix0;
+        const float c0R = c0L + colW;
+        const float c1L = c0R + kTwoColGap;
+        const float c1R = lix1;
 
-        const float heroH = updateUnconfigured_
-            ? (compact ? 140.0f : 152.0f)
-            : (compact ? 124.0f : 134.0f);
-        const float gap1 = compact ? 8.0f : 10.0f;
-        const float toggleH = compact ? 52.0f : 58.0f;
-        const float btnH = compact ? 34.0f : 36.0f;
+        m.updateHeroCard = D2D1::RectF(c0L, uTop, c0R, uTop + 178.0f);
+        m.btnCheckUpdatesNow = D2D1::RectF(c0L, m.updateHeroCard.bottom + 12.0f, c0R, m.updateHeroCard.bottom + 54.0f);
 
-        m.updateHeroCard = D2D1::RectF(lix0, uTop, lix1, uTop + heroH);
-
-        const float togTop = m.updateHeroCard.bottom + gap1;
-        const float togBot = togTop + toggleH;
-        m.updateAutoToggleCard = D2D1::RectF(lix0, togTop, lix1, togBot);
-        const float togCy = (togTop + togBot) * 0.5f;
+        m.updateAutoToggleCard = D2D1::RectF(c1L, uTop, c1R, uTop + 72.0f);
+        const float togCy = (m.updateAutoToggleCard.top + m.updateAutoToggleCard.bottom) * 0.5f;
         m.updateAutoToggleBadge = D2D1::RectF(
-            lix1 - 12.0f - kBadgeW,
+            c1R - 14.0f - kBadgeW,
             togCy - kBadgeH * 0.5f,
-            lix1 - 12.0f,
+            c1R - 14.0f,
             togCy + kBadgeH * 0.5f);
-
-        const float actTop = togBot + gap1;
-        const float actBot = actTop + btnH;
-        m.btnCheckUpdatesNow = D2D1::RectF(lix0, actTop, lix1, actBot);
-
-        const float infoTop = actBot + (compact ? 10.0f : 12.0f);
-        const float infoMaxH = (std::max)(96.0f, uBotLimit - infoTop);
-        const float infoH = (std::min)(compact ? 116.0f : 132.0f, infoMaxH);
-        m.updateInfoCard = D2D1::RectF(lix0, infoTop, lix1, infoTop + infoH);
+        m.updateInfoCard = D2D1::RectF(c1L, m.updateAutoToggleCard.bottom + 12.0f, c1R, m.btnCheckUpdatesNow.bottom);
     }
 
-    // 2. Right Column (Tạo khôi phục — fills remaining width cleanly, flush top & bottom with Left Card)
-    const float rx0 = lx1 + kColGap;
-    const float rx1 = (std::max)(rx0 + 380.0f, x1);
-    m.vssCard = D2D1::RectF(rx0, bodyTop, rx1, bodyBottom);
-
-    const float padX = 18.0f;
-    const float vx0 = m.vssCard.left + padX;
-    const float vx1 = m.vssCard.right - padX;
-
-    m.vssTitleRect = D2D1::RectF(vx0, m.vssCard.top + 14.0f, vx1, m.vssCard.top + 38.0f);
-    m.vssSubtitleRect = D2D1::RectF(vx0, m.vssCard.top + 40.0f, vx1, m.vssCard.top + 58.0f);
-
-    // Toolbar (h = 36px, gap = 6px — zero text clipping at 120% DPI)
-    const float toolTop = m.vssCard.top + 68.0f;
-    const float toolBot = toolTop + 36.0f;
-    const float toolGap = 6.0f;
-    const float refreshW = 34.0f;
-    const float repairW = 84.0f;
-    const float createW = 128.0f;
-    const float deleteW = 118.0f;
-
-    m.btnRefreshList = D2D1::RectF(vx1 - refreshW, toolTop, vx1, toolBot);
-    m.btnRepairVss = D2D1::RectF(m.btnRefreshList.left - toolGap - repairW, toolTop,
-                                 m.btnRefreshList.left - toolGap, toolBot);
-    m.btnCreatePoint = D2D1::RectF(m.btnRepairVss.left - toolGap - createW, toolTop,
-                                   m.btnRepairVss.left - toolGap, toolBot);
-    m.btnDeleteSelected = D2D1::RectF(m.btnCreatePoint.left - toolGap - deleteW, toolTop,
-                                      m.btnCreatePoint.left - toolGap, toolBot);
-    m.searchBox = D2D1::RectF(vx0, toolTop,
-                              (std::max)(vx0 + 120.0f, m.btnDeleteSelected.left - toolGap), toolBot);
-    m.searchClearBtn = D2D1::RectF(m.searchBox.right - 26.0f, toolTop + 6.0f, m.searchBox.right - 4.0f, toolBot - 6.0f);
-
-    // VSS Table Frame
-    m.tableFrame = D2D1::RectF(vx0, toolBot + 14.0f, vx1, m.vssCard.bottom - 16.0f);
-    m.tableHeader = D2D1::RectF(m.tableFrame.left, m.tableFrame.top, m.tableFrame.right,
-                                m.tableFrame.top + kTableHeaderH);
-    m.tableBodyViewport = D2D1::RectF(m.tableFrame.left + 1.0f, m.tableHeader.bottom,
-                                      m.tableFrame.right - 1.0f, m.tableFrame.bottom - 1.0f);
-
-    const float colBaseX = m.tableFrame.left;
-    const float usableW = (std::max)(340.0f, (m.tableFrame.right - m.tableFrame.left) - kScrollbarLaneW);
-    const float checkW = 36.0f;
-    const float actionW = 94.0f;
-    const float typeW = 132.0f;
-    const float timeW = 116.0f;
-    const float nameW = (std::max)(120.0f, usableW - checkW - actionW - typeW - timeW);
-
-    m.colCheckX = colBaseX;
-    m.colNameX = m.colCheckX + checkW;
-    m.colNameW = nameW;
-    m.colTimeX = m.colNameX + m.colNameW;
-    m.colTimeW = timeW;
-    m.colTypeX = m.colTimeX + m.colTimeW;
-    m.colTypeW = typeW;
-    m.colActionX = m.colTypeX + m.colTypeW;
-    m.colActionW = actionW;
-
-    const float hdrCy = (m.tableHeader.top + m.tableHeader.bottom) * 0.5f;
-    const float chkCx = m.colCheckX + checkW * 0.5f;
-    m.selectAllCheck = D2D1::RectF(
-        chkCx - kCheckboxSize * 0.5f,
-        hdrCy - kCheckboxSize * 0.5f,
-        chkCx + kCheckboxSize * 0.5f,
-        hdrCy + kCheckboxSize * 0.5f);
-
-    const float vpH = (std::max)(1.0f, m.tableBodyViewport.bottom - m.tableBodyViewport.top);
-    m.contentHeight = static_cast<float>(filteredIndices_.size()) * kTableRowH;
-    m.maxScroll = (std::max)(0.0f, m.contentHeight - vpH);
-
-    m.scrollTrackRect = D2D1::RectF(
-        m.tableFrame.right - kScrollbarLaneW,
-        m.tableBodyViewport.top + 6.0f,
-        m.tableFrame.right - 3.0f,
-        m.tableBodyViewport.bottom - 6.0f);
-
-    if (m.maxScroll > 0.5f) {
-        const float trackH = (std::max)(16.0f, m.scrollTrackRect.bottom - m.scrollTrackRect.top);
-        const float visibleRatio = (std::clamp)(vpH / (std::max)(vpH, m.contentHeight), 0.14f, 1.0f);
-        const float thumbH = (std::max)(28.0f, trackH * visibleRatio);
-        const float ratio = (std::clamp)(scroll_.CurrentY() / m.maxScroll, 0.0f, 1.0f);
-        const float thumbTop = m.scrollTrackRect.top + (trackH - thumbH) * ratio;
-        m.scrollThumbRect = D2D1::RectF(
-            m.scrollTrackRect.left,
-            thumbTop,
-            m.scrollTrackRect.right,
-            thumbTop + thumbH);
-    }
+    // Right VSS panel intentionally removed — zero unused layout rect
+    m.vssCard = D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
+    m.maxScroll = 0.0f;
+    m.contentHeight = 0.0f;
 
     // 3. Centered Modal geometry (centered dynamically in bounds & clamped safely for smaller screens)
     const float mcx = (bounds.left + bounds.right) * 0.5f;
@@ -1826,7 +1814,7 @@ SettingsView::HitResult SettingsView::HitTest(float x, float y, const LayoutMetr
         }
     }
 
-    // Active Left Sub-Tab controls
+    // Active Sub-Tab controls (right VSS panel removed — RepairView owns restore points)
     if (leftSubTab_ == 0) {
         for (int i = 0; i < kSettingCount; ++i) {
             if (draw::PointInRect(x, y, m.settingCards[static_cast<size_t>(i)])) {
@@ -1834,6 +1822,23 @@ SettingsView::HitResult SettingsView::HitTest(float x, float y, const LayoutMetr
             }
         }
     } else if (leftSubTab_ == 1) {
+        for (int i = 0; i < kThemePresetCount; ++i) {
+            if (draw::PointInRect(x, y, m.themePresetCards[static_cast<size_t>(i)])) {
+                return {HitKind::ThemePresetCard, i};
+            }
+        }
+        for (int i = 0; i < kCustomSwatchCount; ++i) {
+            if (draw::PointInRect(x, y, m.themeCustomSwatches[static_cast<size_t>(i)])) {
+                return {HitKind::ThemeCustomSwatch, i};
+            }
+        }
+        if (draw::PointInRect(x, y, m.btnThemeColorPicker)) {
+            return {HitKind::BtnThemeColorPicker, 0};
+        }
+        if (draw::PointInRect(x, y, m.themeSparkleCard)) {
+            return {HitKind::ThemeSparkleToggle, 0};
+        }
+    } else if (leftSubTab_ == 2) {
         if (draw::PointInRect(x, y, m.btnOpenLegal)) {
             return {HitKind::BtnOpenLegal, 0};
         }
@@ -1858,7 +1863,7 @@ SettingsView::HitResult SettingsView::HitTest(float x, float y, const LayoutMetr
         if (draw::PointInRect(x, y, m.btnRestoreDefaults)) {
             return {HitKind::BtnRestoreDefaults, 0};
         }
-    } else if (leftSubTab_ == 2) {
+    } else if (leftSubTab_ == 3) {
         if (m.logMaxScroll > 0.5f) {
             const D2D1_RECT_F thumbHit = D2D1::RectF(
                 m.logScrollThumb.left - 4.0f, m.logScrollThumb.top,
@@ -1882,89 +1887,12 @@ SettingsView::HitResult SettingsView::HitTest(float x, float y, const LayoutMetr
         if (draw::PointInRect(x, y, m.btnClearLogsAndCache)) {
             return {HitKind::BtnClearLogsAndCache, 0};
         }
-    } else if (leftSubTab_ == 3) {
+    } else if (leftSubTab_ == 4) {
         if (draw::PointInRect(x, y, m.updateAutoToggleCard)) {
             return {HitKind::UpdateAutoToggle, 0};
         }
         if (!updateChecking_ && draw::PointInRect(x, y, m.btnCheckUpdatesNow)) {
             return {HitKind::BtnCheckUpdatesNow, 0};
-        }
-    }
-
-    // Right Column Toolbar
-    if (!searchQuery_.empty() && draw::PointInRect(x, y, m.searchClearBtn)) {
-        return {HitKind::SearchClear, 0};
-    }
-    if (draw::PointInRect(x, y, m.searchBox)) {
-        return {HitKind::SearchBox, 0};
-    }
-    const bool vssBusy = creatingPoint_ || deletingPoints_ || repairingVss_;
-    if (!vssBusy && !selectedSeqs_.empty() && draw::PointInRect(x, y, m.btnDeleteSelected)) {
-        return {HitKind::BtnDeleteSelected, 0};
-    }
-    if (!vssBusy && draw::PointInRect(x, y, m.btnCreatePoint)) {
-        return {HitKind::BtnCreatePoint, 0};
-    }
-    if (!vssBusy && draw::PointInRect(x, y, m.btnRepairVss)) {
-        return {HitKind::BtnRepairVss, 0};
-    }
-    if (!loadingList_ && !vssBusy && draw::PointInRect(x, y, m.btnRefreshList)) {
-        return {HitKind::BtnRefreshList, 0};
-    }
-
-    // Table Header Select-All Checkbox
-    if (!filteredIndices_.empty()) {
-        const D2D1_RECT_F selectAllHit = D2D1::RectF(
-            m.selectAllCheck.left - 6.0f,
-            m.selectAllCheck.top - 6.0f,
-            m.selectAllCheck.right + 6.0f,
-            m.selectAllCheck.bottom + 6.0f);
-        if (draw::PointInRect(x, y, selectAllHit)) {
-            return {HitKind::SelectAllCheckbox, 0};
-        }
-    }
-
-    // Table Scrollbar
-    if (m.maxScroll > 0.5f) {
-        const D2D1_RECT_F thumbHit = D2D1::RectF(
-            m.scrollThumbRect.left - 4.0f,
-            m.scrollThumbRect.top,
-            m.scrollThumbRect.right + 3.0f,
-            m.scrollThumbRect.bottom);
-        if (draw::PointInRect(x, y, thumbHit)) {
-            return {HitKind::ScrollbarThumb, 0};
-        }
-        const D2D1_RECT_F trackHit = D2D1::RectF(
-            m.scrollTrackRect.left - 4.0f,
-            m.scrollTrackRect.top,
-            m.scrollTrackRect.right + 3.0f,
-            m.scrollTrackRect.bottom);
-        if (draw::PointInRect(x, y, trackHit)) {
-            return {HitKind::ScrollbarTrack, 0};
-        }
-    }
-
-    // Table Body Rows
-    if (draw::PointInRect(x, y, m.tableBodyViewport) && !filteredIndices_.empty()) {
-        for (size_t pos = 0; pos < filteredIndices_.size(); ++pos) {
-            const D2D1_RECT_F rowR = ComputeTableRowRect(m, pos);
-            if (rowR.bottom < m.tableBodyViewport.top || rowR.top > m.tableBodyViewport.bottom) {
-                continue;
-            }
-            if (!draw::PointInRect(x, y, rowR)) {
-                continue;
-            }
-            const D2D1_RECT_F restoreBtn = ComputeRowRestoreBtnRect(m, rowR);
-            if (!vssBusy && draw::PointInRect(x, y, restoreBtn)) {
-                return {HitKind::RowRestoreBtn, static_cast<int>(pos)};
-            }
-            const D2D1_RECT_F chkR = ComputeRowCheckboxRect(m, rowR);
-            const D2D1_RECT_F chkHit = D2D1::RectF(
-                chkR.left - 6.0f, chkR.top - 6.0f, chkR.right + 6.0f, chkR.bottom + 6.0f);
-            if (draw::PointInRect(x, y, chkHit)) {
-                return {HitKind::RowCheckbox, static_cast<int>(pos)};
-            }
-            return {HitKind::RowBody, static_cast<int>(pos)};
         }
     }
 
@@ -1989,7 +1917,6 @@ void SettingsView::Render(const UiResources& ui, const D2D1_RECT_F& bounds) {
     ui.rt->PushAxisAlignedClip(bounds, D2D1_ANTIALIAS_MODE_ALIASED);
 
     RenderLeftColumnCard(ui, m);
-    RenderRestorePointsCard(ui, m);
 
     if (activeModal_ != ActiveModal::None) {
         RenderActiveModal(ui, bounds, m);
@@ -2057,7 +1984,7 @@ void SettingsView::RenderLeftColumnCard(const UiResources& ui, const LayoutMetri
             DWRITE_TEXT_ALIGNMENT_CENTER,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
-        if (i == 3 && updateAvailable_) {
+        if (i == 4 && updateAvailable_) {
             draw::FillCircle(ui, r.right - 8.0f, r.top + 8.0f, 3.2f, Theme::VSS36_OK_DOT);
         }
     }
@@ -2074,18 +2001,196 @@ void SettingsView::RenderLeftColumnCard(const UiResources& ui, const LayoutMetri
     if (leftSubTab_ == 0) {
         RenderLeftSubTabApp(ui, m);
     } else if (leftSubTab_ == 1) {
-        RenderLeftSubTabProfileSystem(ui, m);
+        RenderLeftSubTabTheme(ui, m);
     } else if (leftSubTab_ == 2) {
+        RenderLeftSubTabProfileSystem(ui, m);
+    } else if (leftSubTab_ == 3) {
         RenderLeftSubTabLogs(ui, m);
     } else {
         RenderLeftSubTabUpdates(ui, m);
     }
 }
 
+void SettingsView::RenderLeftSubTabTheme(const UiResources& ui, const LayoutMetrics& m) const {
+    IDWriteTextFormat* secFmt = fontSection135Semi_ ? fontSection135Semi_ : ui.fontCardTitle;
+    IDWriteTextFormat* titleFmt = fontCardTitle125Semi_ ? fontCardTitle125Semi_ : ui.fontBody;
+    IDWriteTextFormat* subFmt = fontCardSub105_ ? fontCardSub105_ : ui.fontBadge;
+    IDWriteTextFormat* btnFmt = fontBtn12Semi_ ? fontBtn12Semi_ : ui.fontSmall;
+    IDWriteTextFormat* badgeFmt = fontBadge11Bold_ ? fontBadge11Bold_ : ui.fontBadge;
+
+    const auto& curPal = Theme::GetActiveTheme();
+    const float lx0 = m.themePresetCards[0].left;
+    const float lx1 = m.themePresetCards[kThemePresetCount - 1].right;
+
+    // 1. Theme Preview Cards Grid (4 + 3)
+    DrawTextSingleLineTrimmed(
+        ui,
+        L"Chọn phong cách màu sắc",
+        secFmt,
+        D2D1::RectF(lx0, m.leftHeaderDividerY + 12.0f, lx1, m.leftHeaderDividerY + 34.0f),
+        Theme::TITLE_GENZ);
+
+    for (int i = 0; i < kThemePresetCount; ++i) {
+        const size_t idx = static_cast<size_t>(i);
+        const D2D1_RECT_F& r = m.themePresetCards[idx];
+        const bool selected = (settings_.themePresetId == i);
+        const bool hov = (activeModal_ == ActiveModal::None &&
+                          hover_.kind == HitKind::ThemePresetCard && hover_.index == i);
+        const auto pal = Theme::BuildThemePalette(i, settings_.customAccentRgb);
+
+        // Card shell (mini app background gradient)
+        draw::FillRoundRect(ui, r, 14.0f, pal.bgStop1);
+        draw::DrawRoundRect(ui, r, 14.0f,
+                            selected ? pal.accent : (hov ? pal.dockBorder : pal.outerBorder),
+                            selected ? 2.0f : 1.0f);
+
+        // Mini inner preview bar (gradient strip + accent bar + status dots)
+        const D2D1_RECT_F miniWin = D2D1::RectF(r.left + 10.0f, r.top + 10.0f, r.right - 10.0f, r.bottom - 32.0f);
+        draw::FillRoundRect(ui, miniWin, 8.0f, Theme::HexColor(0xFFFFFF, 0.92f));
+        draw::DrawRoundRect(ui, miniWin, 8.0f, pal.cardBorder, 0.9f);
+        draw::FillRoundRect(ui, D2D1::RectF(miniWin.left + 6.0f, miniWin.top + 6.0f, miniWin.left + 10.0f, miniWin.bottom - 6.0f),
+                            2.0f, pal.accent);
+        draw::FillCircle(ui, miniWin.left + 20.0f, miniWin.top + 14.0f, 3.2f, pal.accent);
+        draw::FillCircle(ui, miniWin.left + 30.0f, miniWin.top + 14.0f, 3.2f, Theme::STATUS_OK);
+        draw::FillRoundRect(ui, D2D1::RectF(miniWin.left + 17.0f, miniWin.top + 23.0f, miniWin.right - 14.0f, miniWin.top + 28.0f),
+                            2.5f, pal.accentSoftBg);
+        draw::FillRoundRect(ui, D2D1::RectF(miniWin.right - 44.0f, miniWin.top + 9.0f, miniWin.right - 8.0f, miniWin.top + 19.0f),
+                            4.5f, pal.accent);
+
+        // Title at bottom
+        DrawTextSingleLineTrimmed(
+            ui,
+            kThemePresetLabels[idx],
+            titleFmt,
+            D2D1::RectF(r.left + 12.0f, r.bottom - 28.0f, r.right - 12.0f, r.bottom - 6.0f),
+            selected ? pal.accentText : Theme::TEXT_PRIMARY,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+        // Selected checkmark badge at top-right
+        if (selected) {
+            const float bx = r.right - 13.0f;
+            const float by = r.top + 13.0f;
+            draw::FillCircle(ui, bx, by, 9.0f, pal.accent);
+            ui.brush->SetColor(pal.onAccentText);
+            ui.rt->DrawLine(D2D1::Point2F(bx - 3.5f, by + 0.2f), D2D1::Point2F(bx - 1.0f, by + 2.8f), ui.brush, 1.7f, roundStrokeStyle_);
+            ui.rt->DrawLine(D2D1::Point2F(bx - 1.0f, by + 2.8f), D2D1::Point2F(bx + 3.8f, by - 2.6f), ui.brush, 1.7f, roundStrokeStyle_);
+        }
+    }
+
+    // 2. Custom Color Card (12 pastel/refined dots + gradient strip + ChooseColorW button + Hex code)
+    {
+        const D2D1_RECT_F& cc = m.themePreviewCard;
+        draw::FillRoundRect(ui, cc, 14.0f, Theme::BG_CARD_TOP);
+        draw::DrawRoundRect(ui, cc, 14.0f, Theme::BORDER_DEFAULT, 1.0f);
+
+        wchar_t hexBuf[16]{};
+        std::swprintf(hexBuf, 16, L"#%06X", static_cast<unsigned int>(curPal.accentHex & 0xFFFFFFu));
+        DrawTextSingleLineTrimmed(
+            ui,
+            L"Màu nhấn tùy chỉnh",
+            titleFmt,
+            D2D1::RectF(cc.left + 16.0f, cc.top + 11.0f, cc.left + 210.0f, cc.top + 31.0f),
+            Theme::TEXT_PRIMARY);
+
+        // Hex pill + mini gradient preview bar
+        const D2D1_RECT_F hexPill = D2D1::RectF(cc.left + 178.0f, cc.top + 11.0f, cc.left + 250.0f, cc.top + 31.0f);
+        draw::FillRoundRect(ui, hexPill, 6.0f, curPal.accentSoftBg);
+        DrawTextSingleLineTrimmed(
+            ui,
+            hexBuf,
+            badgeFmt,
+            hexPill,
+            curPal.accentText,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+        const D2D1_RECT_F gradBar = D2D1::RectF(hexPill.right + 12.0f, cc.top + 16.0f, cc.right - 16.0f, cc.top + 26.0f);
+        draw::FillRoundRect(ui, gradBar, 5.0f, curPal.accentSoftBg);
+        draw::FillRoundRect(ui, D2D1::RectF(gradBar.left, gradBar.top, (gradBar.left + gradBar.right) * 0.55f, gradBar.bottom),
+                            5.0f, curPal.dockCircleTop);
+        draw::FillRoundRect(ui, D2D1::RectF((gradBar.left + gradBar.right) * 0.48f, gradBar.top, gradBar.right, gradBar.bottom),
+                            5.0f, curPal.accent);
+
+        for (int i = 0; i < kCustomSwatchCount; ++i) {
+            const size_t idx = static_cast<size_t>(i);
+            const D2D1_RECT_F& sr = m.themeCustomSwatches[idx];
+            const uint32_t rgb = kCustomAccentSwatches[idx];
+            const bool isActive = (settings_.themePresetId == static_cast<int>(Theme::ThemePresetId::Custom) &&
+                                   (settings_.customAccentRgb & 0xFFFFFFu) == rgb);
+            const bool hov = (activeModal_ == ActiveModal::None &&
+                              hover_.kind == HitKind::ThemeCustomSwatch && hover_.index == i);
+            const float cx = (sr.left + sr.right) * 0.5f;
+            const float cy = (sr.top + sr.bottom) * 0.5f;
+            if (isActive || hov) {
+                draw::DrawCircle(ui, cx, cy, 13.5f, Theme::HexColor(rgb), isActive ? 2.0f : 1.2f);
+            }
+            draw::FillCircle(ui, cx, cy, 10.5f, Theme::HexColor(rgb));
+            if (isActive) {
+                draw::DrawCircle(ui, cx, cy, 10.5f, Theme::HexColor(0xFFFFFF, 0.9f), 1.4f);
+            }
+        }
+
+        const bool hov = (activeModal_ == ActiveModal::None && hover_.kind == HitKind::BtnThemeColorPicker);
+        draw::FillRoundRect(ui, m.btnThemeColorPicker, 9.0f, hov ? Theme::BTN_SEC_HOVER_BG : Theme::BTN_SEC_BG);
+        draw::DrawRoundRect(ui, m.btnThemeColorPicker, 9.0f, hov ? curPal.accent : Theme::BTN_SEC_BORDER, 1.0f);
+        // Tiny color wheel dot inside button
+        draw::FillCircle(ui, m.btnThemeColorPicker.left + 18.0f, (m.btnThemeColorPicker.top + m.btnThemeColorPicker.bottom) * 0.5f, 5.5f, curPal.accent);
+        DrawTextSingleLineTrimmed(
+            ui,
+            L"Bảng chọn màu...",
+            btnFmt,
+            D2D1::RectF(m.btnThemeColorPicker.left + 26.0f, m.btnThemeColorPicker.top, m.btnThemeColorPicker.right - 8.0f, m.btnThemeColorPicker.bottom),
+            curPal.accentText,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    }
+
+    // 3. Sparkle Effect toggle card with mini sparkle preview + pill switch
+    {
+        const bool isOn = settings_.sparkleEnabled;
+        const bool hov = (activeModal_ == ActiveModal::None && hover_.kind == HitKind::ThemeSparkleToggle);
+        const D2D1_RECT_F& sc = m.themeSparkleCard;
+        draw::FillRoundRect(ui, sc, 14.0f, isOn ? curPal.accentSoftBg : Theme::BG_CARD_TOP);
+        draw::DrawRoundRect(ui, sc, 14.0f, hov ? curPal.accent : (isOn ? curPal.dockBorder : Theme::BORDER_DEFAULT), 1.0f);
+
+        // Mini sparkle preview box on the left of toggle
+        const D2D1_RECT_F spPrev = D2D1::RectF(m.themeSparkleBadge.left - 86.0f, sc.top + 16.0f, m.themeSparkleBadge.left - 16.0f, sc.bottom - 16.0f);
+        draw::FillRoundRect(ui, spPrev, 9.0f, curPal.bgStop1);
+        draw::DrawRoundRect(ui, spPrev, 9.0f, curPal.cardBorder, 0.9f);
+        const D2D1_COLOR_F spCol = isOn ? curPal.sparkleColor : Theme::WithAlpha(Theme::TEXT_MUTED, 0.4f);
+        icons::DrawSparkleMini(ui, D2D1::RectF(spPrev.left + 10.0f, spPrev.top + 8.0f, spPrev.left + 22.0f, spPrev.top + 20.0f), spCol);
+        icons::DrawSparkleMini(ui, D2D1::RectF(spPrev.left + 32.0f, spPrev.top + 18.0f, spPrev.left + 41.0f, spPrev.top + 27.0f), Theme::WithAlpha(curPal.accent, isOn ? 0.65f : 0.3f));
+        icons::DrawSparkleMini(ui, D2D1::RectF(spPrev.right - 22.0f, spPrev.top + 10.0f, spPrev.right - 12.0f, spPrev.top + 20.0f), spCol);
+
+        DrawTextSingleLineTrimmed(
+            ui,
+            L"Hiệu ứng lấp lánh dịu nhẹ",
+            titleFmt,
+            D2D1::RectF(sc.left + 16.0f, sc.top + 15.0f, spPrev.left - 12.0f, sc.top + 36.0f),
+            Theme::TEXT_PRIMARY);
+        DrawTextSingleLineTrimmed(
+            ui,
+            L"Tự dừng hoàn toàn khi thu nhỏ xuống khay hệ thống (0.0% CPU Idle).",
+            subFmt,
+            D2D1::RectF(sc.left + 16.0f, sc.top + 38.0f, spPrev.left - 12.0f, sc.top + 57.0f),
+            Theme::TEXT_SECONDARY);
+
+        // Smooth Pill Switch
+        const D2D1_RECT_F& bd = m.themeSparkleBadge;
+        const float ph = bd.bottom - bd.top;
+        draw::FillRoundRect(ui, bd, ph * 0.5f, isOn ? curPal.accent : Theme::TOGGLE_OFF_BG);
+        if (!isOn) {
+            draw::DrawRoundRect(ui, bd, ph * 0.5f, Theme::TOGGLE_OFF_BORDER, 1.0f);
+        }
+        const float kx = isOn ? (bd.right - ph * 0.5f) : (bd.left + ph * 0.5f);
+        draw::FillCircle(ui, kx, (bd.top + bd.bottom) * 0.5f, ph * 0.5f - 3.0f, Theme::HexColor(0xFFFFFF));
+    }
+}
+
 void SettingsView::RenderLeftSubTabApp(const UiResources& ui, const LayoutMetrics& m) const {
     IDWriteTextFormat* titleFmt = fontCardTitle125Semi_ ? fontCardTitle125Semi_ : ui.fontBody;
     IDWriteTextFormat* subFmt = fontCardSub105_ ? fontCardSub105_ : ui.fontBadge;
-    IDWriteTextFormat* badgeFmt = fontBadge11Bold_ ? fontBadge11Bold_ : ui.fontBadge;
 
     for (int i = 0; i < kSettingCount; ++i) {
         const size_t idx = static_cast<size_t>(i);
@@ -2155,58 +2260,16 @@ void SettingsView::RenderLeftSubTabApp(const UiResources& ui, const LayoutMetric
             D2D1::RectF(textLeft, blockTop + titleH + gapY, textRight, blockTop + titleH + gapY + subH),
             Theme::TEXT_SECONDARY);
 
-        // Right Square-Cut Status Badge (54x26px, r = 7px): BẬT (#2563EB) / TẮT (#EBF1F8)
-        if (isOn) {
-            draw::FillRoundRect(ui, badgeR, kBadgeRadius, Theme::SET32_BADGE_ON_BG);
-            DrawTextSingleLineTrimmed(
-                ui,
-                L"BẬT",
-                badgeFmt,
-                badgeR,
-                Theme::SET32_BADGE_ON_TEXT,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        } else {
-            draw::FillRoundRect(ui, badgeR, kBadgeRadius, Theme::SET32_BADGE_OFF_BG);
-            draw::DrawRoundRect(ui, badgeR, kBadgeRadius, Theme::SET32_BADGE_OFF_BORDER, 1.0f);
-            DrawTextSingleLineTrimmed(
-                ui,
-                L"TẮT",
-                badgeFmt,
-                badgeR,
-                Theme::SET32_BADGE_OFF_TEXT,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        // Right smooth pill switch (synchronized with TweaksView)
+        const auto& curPal = Theme::GetActiveTheme();
+        const float ph = badgeR.bottom - badgeR.top;
+        draw::FillRoundRect(ui, badgeR, ph * 0.5f, isOn ? curPal.accent : Theme::TOGGLE_OFF_BG);
+        if (!isOn) {
+            draw::DrawRoundRect(ui, badgeR, ph * 0.5f, Theme::TOGGLE_OFF_BORDER, 1.0f);
         }
+        const float kx = isOn ? (badgeR.right - ph * 0.5f) : (badgeR.left + ph * 0.5f);
+        draw::FillCircle(ui, kx, (badgeR.top + badgeR.bottom) * 0.5f, ph * 0.5f - 3.0f, Theme::HexColor(0xFFFFFF));
     }
-
-    // Bottom global shortcut tech card with crisp Obsidian keycap (SET32_KEYCAP_BG)
-    draw::FillRoundRect(ui, m.shortcutStripRect, 10.0f, Theme::BG_CARD_TINT);
-    draw::DrawRoundRect(ui, m.shortcutStripRect, 10.0f, Theme::BORDER_DEFAULT, 1.0f);
-
-    const float scy = (m.shortcutStripRect.top + m.shortcutStripRect.bottom) * 0.5f;
-    const D2D1_RECT_F keycapR = D2D1::RectF(
-        m.shortcutStripRect.left + 10.0f,
-        scy - 12.0f,
-        m.shortcutStripRect.left + 120.0f,
-        scy + 12.0f);
-    draw::FillRoundRect(ui, keycapR, 6.0f, Theme::SET32_KEYCAP_BG);
-    DrawTextSingleLineTrimmed(
-        ui,
-        L"Ctrl + Shift + T",
-        badgeFmt,
-        keycapR,
-        Theme::SET32_KEYCAP_TEXT,
-        DWRITE_TEXT_ALIGNMENT_CENTER,
-        DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-
-    DrawTextSingleLineTrimmed(
-        ui,
-        L"Khôi phục Siêu nhẹ / Dừng Overdrive",
-        ui.fontSmall,
-        D2D1::RectF(keycapR.right + 10.0f, m.shortcutStripRect.top,
-                    m.shortcutStripRect.right - 10.0f, m.shortcutStripRect.bottom),
-        Theme::TEXT_SECONDARY);
 }
 
 void SettingsView::RenderLeftSubTabProfileSystem(const UiResources& ui, const LayoutMetrics& m) const {
@@ -2383,8 +2446,8 @@ void SettingsView::RenderLeftSubTabProfileSystem(const UiResources& ui, const La
         ui,
         L"Thông tin Máy tính & Bộ nhớ VSS",
         secFmt,
-        D2D1::RectF(m.leftCard.left + 16.0f, m.infoHeadingY,
-                    m.leftCard.right - 16.0f, m.infoHeadingY + 22.0f),
+        D2D1::RectF(m.infoRows[0].left, m.infoHeadingY,
+                    m.infoRows[0].right, m.infoHeadingY + 22.0f),
         Theme::TITLE_GENZ);
 
     for (int i = 0; i < kTelemetryCount; ++i) {
@@ -3918,7 +3981,7 @@ bool SettingsView::OnMouseMove(float x, float y, const D2D1_RECT_F& bounds) {
     logScroll_.SetMaxScroll(m.logMaxScroll);
 
     if (draggingLogScrollbar_) {
-        if (leftSubTab_ == 2 && m.logMaxScroll > 0.5f) {
+        if (leftSubTab_ == 3 && m.logMaxScroll > 0.5f) {
             const float trackH = m.logScrollTrack.bottom - m.logScrollTrack.top;
             const float thumbH = m.logScrollThumb.bottom - m.logScrollThumb.top;
             const float travel = (std::max)(1.0f, trackH - thumbH);
@@ -4173,6 +4236,47 @@ bool SettingsView::OnMouseUp(float x, float y, const D2D1_RECT_F& bounds) {
             }
             return true;
 
+        case HitKind::ThemePresetCard:
+            if (releaseHit.index >= 0 && releaseHit.index < kThemePresetCount) {
+                settings_.themePresetId = releaseHit.index;
+                Theme::SetActiveTheme(settings_.themePresetId, settings_.customAccentRgb, settings_.sparkleEnabled);
+                if (onThemeChanged_) {
+                    onThemeChanged_(settings_.themePresetId, settings_.customAccentRgb, settings_.sparkleEnabled);
+                } else if (onSettingsChanged_) {
+                    onSettingsChanged_(settings_);
+                }
+                return true;
+            }
+            return false;
+
+        case HitKind::ThemeCustomSwatch:
+            if (releaseHit.index >= 0 && releaseHit.index < kCustomSwatchCount) {
+                settings_.themePresetId = static_cast<int>(Theme::ThemePresetId::Custom);
+                settings_.customAccentRgb = kCustomAccentSwatches[static_cast<size_t>(releaseHit.index)];
+                Theme::SetActiveTheme(settings_.themePresetId, settings_.customAccentRgb, settings_.sparkleEnabled);
+                if (onThemeChanged_) {
+                    onThemeChanged_(settings_.themePresetId, settings_.customAccentRgb, settings_.sparkleEnabled);
+                } else if (onSettingsChanged_) {
+                    onSettingsChanged_(settings_);
+                }
+                return true;
+            }
+            return false;
+
+        case HitKind::BtnThemeColorPicker:
+            OpenCustomColorDialog();
+            return true;
+
+        case HitKind::ThemeSparkleToggle:
+            settings_.sparkleEnabled = !settings_.sparkleEnabled;
+            Theme::SetActiveTheme(settings_.themePresetId, settings_.customAccentRgb, settings_.sparkleEnabled);
+            if (onThemeChanged_) {
+                onThemeChanged_(settings_.themePresetId, settings_.customAccentRgb, settings_.sparkleEnabled);
+            } else if (onSettingsChanged_) {
+                onSettingsChanged_(settings_);
+            }
+            return true;
+
         case HitKind::SearchClear:
             if (!searchQuery_.empty()) {
                 searchQuery_.clear();
@@ -4278,8 +4382,8 @@ bool SettingsView::OnMouseWheel(float delta, const D2D1_RECT_F& bounds) {
     scroll_.SetMaxScroll(m.maxScroll);
     logScroll_.SetMaxScroll(m.logMaxScroll);
 
-    // Route wheel to Log Box when pointer is hovering over Sub-tab 2's log container
-    if (leftSubTab_ == 2 && draw::PointInRect(lastMouseX_, lastMouseY_, m.logBoxFrame)) {
+    // Route wheel to Log Box when pointer is hovering over Sub-tab 3's log container
+    if (leftSubTab_ == 3 && draw::PointInRect(lastMouseX_, lastMouseY_, m.logBoxFrame)) {
         if (m.logMaxScroll <= 0.5f) {
             if (logScroll_.CurrentY() > 0.0f || logScroll_.IsAnimating()) {
                 logScroll_.ResetToTop();
@@ -4499,6 +4603,10 @@ bool SettingsView::WantsHandCursor() const noexcept {
         case HitKind::BtnClearLogsAndCache:
         case HitKind::UpdateAutoToggle:
         case HitKind::BtnCheckUpdatesNow:
+        case HitKind::ThemePresetCard:
+        case HitKind::ThemeCustomSwatch:
+        case HitKind::BtnThemeColorPicker:
+        case HitKind::ThemeSparkleToggle:
         case HitKind::SearchClear:
         case HitKind::BtnDeleteSelected:
         case HitKind::BtnCreatePoint:

@@ -10,8 +10,11 @@
 #include <ipexport.h>
 #include <iphlpapi.h>
 #include <icmpapi.h>
+#include <objbase.h>
+#include <oleauto.h>
 #include <powrprof.h>
 #include <psapi.h>
+#include <taskschd.h>
 #include <tlhelp32.h>
 #include <winsvc.h>
 
@@ -800,26 +803,38 @@ bool IsIdeOrVoiceOrImeOrEmuApp(const wchar_t* exeName) noexcept {
 }
 
 bool IsNonEssentialBgThrottleTarget(const wchar_t* exeName) noexcept {
-    static constexpr std::array<const wchar_t*, 19> kBgThrottleTargets = {
+    static constexpr std::array<const wchar_t*, 31> kBgThrottleTargets = {
         L"OneDrive.exe",
+        L"OneDriveStandaloneUpdater.exe",
         L"GoogleDriveFS.exe",
         L"Dropbox.exe",
         L"Creative Cloud.exe",
         L"AdobeUpdateService.exe",
+        L"AdobeCollabSync.exe",
         L"CCXProcess.exe",
         L"GoogleUpdate.exe",
+        L"GoogleUpdater.exe",
         L"MicrosoftEdgeUpdate.exe",
         L"SteamWebHelper.exe",
         L"EpicWebHelper.exe",
+        L"Battle.net Helper.exe",
+        L"OriginWebHelperService.exe",
         L"TiWorker.exe",
         L"MoUsoCoreWorker.exe",
         L"UsoClient.exe",
         L"SearchIndexer.exe",
+        L"SearchApp.exe",
         L"Widgets.exe",
         L"WidgetService.exe",
         L"PhoneExperienceHost.exe",
         L"YourPhone.exe",
         L"GameBarPresenceWriter.exe",
+        L"CompatTelRunner.exe",
+        L"DeviceCensus.exe",
+        L"backgroundTaskHost.exe",
+        L"Microsoft.Photos.exe",
+        L"Video.UI.exe",
+        L"Cortana.exe",
     };
 
     for (const wchar_t* name : kBgThrottleTargets) {
@@ -870,11 +885,17 @@ void FlushSystemFileCacheAndSweepTemp(uint64_t& outFreedMB, int& outDeletedFiles
     outFreedMB = 0;
     outDeletedFiles = 0;
 
+    const auto totalDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+
     // 1. Flush System File Cache working set
     EnablePrivilege(L"SeIncreaseQuotaPrivilege");
     ::SetSystemFileCacheSize(static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1), 0);
 
-    // 2. Fast bounded non-blocking sweep of unlocked top-level files in %TEMP% (max 400 files, 180ms cap)
+    // 2. Fast bounded non-blocking sweep of unlocked top-level files in %TEMP% (strict <=250ms total budget)
+    if (std::chrono::steady_clock::now() >= totalDeadline) {
+        return;
+    }
+
     wchar_t tempDir[MAX_PATH]{};
     const DWORD len = ::GetTempPathW(MAX_PATH, tempDir);
     if (len == 0 || len >= MAX_PATH) {
@@ -899,7 +920,8 @@ void FlushSystemFileCacheAndSweepTemp(uint64_t& outFreedMB, int& outDeletedFiles
         return;
     }
 
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(180);
+    const auto sweepCap = std::chrono::steady_clock::now() + std::chrono::milliseconds(180);
+    const auto deadline = (sweepCap < totalDeadline) ? sweepCap : totalDeadline;
     int inspected = 0;
     uint64_t freedBytes = 0;
 
@@ -924,8 +946,111 @@ void FlushSystemFileCacheAndSweepTemp(uint64_t& outFreedMB, int& outDeletedFiles
     outFreedMB = freedBytes / kBytesPerMB;
 }
 
+std::vector<std::wstring> PauseSafeMaintenanceTasks() {
+    static constexpr std::array<const wchar_t*, 4> kSafeMaintenanceTasks = {
+        L"\\Microsoft\\Windows\\Application Experience\\Microsoft Compatibility Appraiser",
+        L"\\Microsoft\\Windows\\Application Experience\\ProgramDataUpdater",
+        L"\\Microsoft\\Windows\\Defrag\\ScheduledDefrag",
+        L"\\Microsoft\\Windows\\DiskDiagnostic\\Microsoft-Windows-DiskDiagnosticDataCollector",
+    };
+
+    std::vector<std::wstring> disabled;
+    const HRESULT coHr = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool needUninit = (coHr == S_OK || coHr == S_FALSE);
+    if (FAILED(coHr) && coHr != RPC_E_CHANGED_MODE) {
+        return disabled;
+    }
+
+    ITaskService* service = nullptr;
+    if (SUCCEEDED(::CoCreateInstance(
+            CLSID_TaskScheduler, nullptr, CLSCTX_INPROC_SERVER,
+            IID_ITaskService, reinterpret_cast<void**>(&service))) && service) {
+        VARIANT empty{};
+        ::VariantInit(&empty);
+        if (SUCCEEDED(service->Connect(empty, empty, empty, empty))) {
+            BSTR rootName = ::SysAllocString(L"\\");
+            ITaskFolder* rootFolder = nullptr;
+            if (rootName && SUCCEEDED(service->GetFolder(rootName, &rootFolder)) && rootFolder) {
+                for (const wchar_t* taskPath : kSafeMaintenanceTasks) {
+                    BSTR bPath = ::SysAllocString(taskPath);
+                    if (!bPath) {
+                        continue;
+                    }
+                    IRegisteredTask* task = nullptr;
+                    if (SUCCEEDED(rootFolder->GetTask(bPath, &task)) && task) {
+                        VARIANT_BOOL enabled = VARIANT_FALSE;
+                        if (SUCCEEDED(task->get_Enabled(&enabled)) && enabled == VARIANT_TRUE) {
+                            if (SUCCEEDED(task->put_Enabled(VARIANT_FALSE))) {
+                                disabled.emplace_back(taskPath);
+                            }
+                        }
+                        task->Release();
+                    }
+                    ::SysFreeString(bPath);
+                }
+                rootFolder->Release();
+            }
+            if (rootName) {
+                ::SysFreeString(rootName);
+            }
+        }
+        service->Release();
+    }
+
+    if (needUninit) {
+        ::CoUninitialize();
+    }
+    return disabled;
+}
+
+void RestoreSafeMaintenanceTasks(const std::vector<std::wstring>& tasks) noexcept {
+    if (tasks.empty()) {
+        return;
+    }
+    const HRESULT coHr = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool needUninit = (coHr == S_OK || coHr == S_FALSE);
+    if (FAILED(coHr) && coHr != RPC_E_CHANGED_MODE) {
+        return;
+    }
+
+    ITaskService* service = nullptr;
+    if (SUCCEEDED(::CoCreateInstance(
+            CLSID_TaskScheduler, nullptr, CLSCTX_INPROC_SERVER,
+            IID_ITaskService, reinterpret_cast<void**>(&service))) && service) {
+        VARIANT empty{};
+        ::VariantInit(&empty);
+        if (SUCCEEDED(service->Connect(empty, empty, empty, empty))) {
+            BSTR rootName = ::SysAllocString(L"\\");
+            ITaskFolder* rootFolder = nullptr;
+            if (rootName && SUCCEEDED(service->GetFolder(rootName, &rootFolder)) && rootFolder) {
+                for (const std::wstring& taskPath : tasks) {
+                    BSTR bPath = ::SysAllocString(taskPath.c_str());
+                    if (!bPath) {
+                        continue;
+                    }
+                    IRegisteredTask* task = nullptr;
+                    if (SUCCEEDED(rootFolder->GetTask(bPath, &task)) && task) {
+                        (void)task->put_Enabled(VARIANT_TRUE);
+                        task->Release();
+                    }
+                    ::SysFreeString(bPath);
+                }
+                rootFolder->Release();
+            }
+            if (rootName) {
+                ::SysFreeString(rootName);
+            }
+        }
+        service->Release();
+    }
+
+    if (needUninit) {
+        ::CoUninitialize();
+    }
+}
+
 std::vector<std::wstring> BuildSafeCandidateServices() {
-    static constexpr std::array<const wchar_t*, 22> kWindowsSafeServices = {
+    static constexpr std::array<const wchar_t*, 30> kWindowsSafeServices = {
         L"SysMain",
         L"WSearch",
         L"DiagTrack",
@@ -948,6 +1073,14 @@ std::vector<std::wstring> BuildSafeCandidateServices() {
         L"UsoSvc",
         L"TabletInputService",
         L"StiSvc",
+        L"XblAuthManager",
+        L"XblGameSave",
+        L"XboxGipSvc",
+        L"XboxNetApiSvc",
+        L"InventorySvc",
+        L"diagnosticshub.standardcollector.service",
+        L"wisvc",
+        L"CscService",
     };
 
     static constexpr std::array<const wchar_t*, 4> kVmwareSafeServices = {
@@ -1685,9 +1818,107 @@ bool ShouldRunLowMemStandbyPurge() noexcept {
     return true;
 }
 
+RamPurgeResult PurgeRamDeepInternal() {
+    RamPurgeResult res{};
+    const RamSnapshot before = ReadLiveRamSnapshot();
+    res.availBeforeMB = before.availMB;
+    EnablePrivilege(L"SeProfileSingleProcessPrivilege");
+    EnablePrivilege(L"SeIncreaseQuotaPrivilege");
+
+    bool anyPurgeOk = false;
+    HMODULE hNtdll = ::GetModuleHandleW(L"ntdll.dll");
+    auto ntSetSysInfo = hNtdll
+                            ? reinterpret_cast<NtSetSystemInformationFn>(
+                                  ::GetProcAddress(hNtdll, "NtSetSystemInformation"))
+                            : nullptr;
+    if (ntSetSysInfo != nullptr) {
+        // Sequential deep purge: EmptyWorkingSets -> FlushModified -> LowPrioStandby -> Standby -> Combine
+        const int cmds[] = {2, 3, 5, 4};
+        for (int cmd : cmds) {
+            int c = cmd;
+            if (ntSetSysInfo(kSystemMemoryListInformation, &c, sizeof(c)) >= 0) {
+                anyPurgeOk = true;
+            }
+        }
+        struct MemoryCombineInfoEx {
+            HANDLE handle;
+            ULONG_PTR pagesCombined;
+            ULONG flags;
+        } combineInfo{};
+        (void)ntSetSysInfo(kSystemCombinePhysicalMemoryInformation, &combineInfo, sizeof(combineInfo));
+    }
+
+    // Fallback: RAMMap64 -accepteula -Em -E0 -Et (NEVER use -Ew per 03_PC_OPTIMIZATION_RULES.md)
+    if (!anyPurgeOk) {
+        if (const std::wstring rammapPath = ToolBootstrapEngine::GetToolPath("rammap"); !rammapPath.empty()) {
+            if (ToolRunner::RunSilent(rammapPath, L"-accepteula -Em -E0 -Et", 15000)) {
+                anyPurgeOk = true;
+            }
+        }
+    }
+
+    // Safe per-process working set trim (skip foreground, SoraUtility.exe, and core OS processes)
+    {
+        const DWORD selfPid = ::GetCurrentProcessId();
+        DWORD fgPid = 0;
+        if (HWND hFg = ::GetForegroundWindow(); hFg != nullptr) {
+            ::GetWindowThreadProcessId(hFg, &fgPid);
+        }
+        HANDLE snap = ::CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snap != INVALID_HANDLE_VALUE) {
+            PROCESSENTRY32W pe{};
+            pe.dwSize = sizeof(pe);
+            if (::Process32FirstW(snap, &pe)) {
+                do {
+                    const DWORD pid = pe.th32ProcessID;
+                    if (pid <= 4 || pid == selfPid || pid == fgPid) {
+                        continue;
+                    }
+                    const wchar_t* exe = pe.szExeFile;
+                    if (_wcsicmp(exe, L"SoraUtility.exe") == 0 ||
+                        _wcsicmp(exe, L"dwm.exe") == 0 ||
+                        _wcsicmp(exe, L"csrss.exe") == 0 ||
+                        _wcsicmp(exe, L"lsass.exe") == 0 ||
+                        _wcsicmp(exe, L"winlogon.exe") == 0 ||
+                        _wcsicmp(exe, L"services.exe") == 0 ||
+                        _wcsicmp(exe, L"audiodg.exe") == 0 ||
+                        _wcsicmp(exe, L"smss.exe") == 0 ||
+                        _wcsicmp(exe, L"TextInputHost.exe") == 0) {
+                        continue;
+                    }
+                    HANDLE hProc = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA, FALSE, pid);
+                    if (hProc) {
+                        if (::K32EmptyWorkingSet(hProc)) {
+                            anyPurgeOk = true;
+                        }
+                        ::CloseHandle(hProc);
+                    }
+                } while (::Process32NextW(snap, &pe));
+            }
+            ::CloseHandle(snap);
+        }
+    }
+
+    ::Sleep(80);
+
+    const RamSnapshot after = ReadLiveRamSnapshot();
+    res.totalMB = after.totalMB;
+    res.availMB = after.availMB;
+    res.usedMB = after.usedMB;
+    res.freedMB = (after.availBytes > before.availBytes)
+                      ? ((after.availBytes - before.availBytes) / kBytesPerMB)
+                      : 0ULL;
+    res.success = anyPurgeOk;
+    if (!anyPurgeOk) {
+        res.errorDetail = L"Không thể xả RAM sâu (cần quyền Quản trị viên).";
+    }
+    return res;
+}
+
 RamPurgeResult PurgeStandbyLightInternal(bool allowRammapE0Fallback) {
     RamPurgeResult res{};
     const RamSnapshot before = ReadLiveRamSnapshot();
+    res.availBeforeMB = before.availMB;
     EnablePrivilege(L"SeProfileSingleProcessPrivilege");
 
     // Gentle single-pass Standby List purge ONLY (ZERO K32EmptyWorkingSet storm,
@@ -2044,6 +2275,10 @@ BoostEngine::~BoostEngine() {
 
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (!pausedMaintenanceTasks_.empty()) {
+            RestoreSafeMaintenanceTasks(pausedMaintenanceTasks_);
+            pausedMaintenanceTasks_.clear();
+        }
         if (timerResActive_) {
             SetHalfMsTimerResolution(false);
             timerResActive_ = false;
@@ -2085,7 +2320,7 @@ void BoostEngine::StartLowMemGuard() {
                 if (ShouldRunLowMemStandbyPurge()) {
                     PurgeStandbyListOnceQuiet();
                 }
-                const DWORD coolRes = ::WaitForSingleObject(rawStopEvt, 90000);
+                const DWORD coolRes = ::WaitForSingleObject(rawStopEvt, 120000);
                 if (coolRes == WAIT_OBJECT_0) {
                     break;
                 }
@@ -2500,13 +2735,14 @@ int BoostEngine::MeasureNetworkPingMs() noexcept {
 }
 
 RamPurgeResult BoostEngine::PurgeRamNowSync() {
-    const RamPurgeResult res = PurgeStandbyLightInternal(true);
+    const RamPurgeResult res = PurgeRamDeepInternal();
 
     BackupManager::Instance().RecordChange(
         "turbo_ram_purge",
         "boost",
-        "freedMB=" + std::to_string(res.freedMB) +
-            " usedMB=" + std::to_string(res.usedMB) +
+        "deep freedMB=" + std::to_string(res.freedMB) +
+            " beforeMB=" + std::to_string(res.availBeforeMB) +
+            " afterMB=" + std::to_string(res.availMB) +
             " totalMB=" + std::to_string(res.totalMB),
         res.success);
 
@@ -2700,12 +2936,12 @@ TurboStatus BoostEngine::ActivateTurboSync(const TurboOptions& opts,
                     wroteAnyPowerIndex = true;
                 }
 
-                // PROCTHROTTLEMIN: safe Laptop AC 20/35/50% (DC=5%) to avoid idle 4.03 GHz heat/throttle;
+                // PROCTHROTTLEMIN: safe Laptop AC 5/10/15% (DC=5%) to avoid idle heat/throttle & 4GHz lock;
                 // Desktop AC 50/80/100% (DC=5%) depending on selected intensity.
                 const int pwrInt = static_cast<int>(effectiveOpts.intensities[2]);
                 const DWORD targetThrottleMinAc = isDesktop
                     ? ((pwrInt >= 2) ? 100u : ((pwrInt == 1) ? 80u : 50u))
-                    : ((pwrInt >= 2) ? 50u : ((pwrInt == 1) ? 35u : 20u));
+                    : ((pwrInt >= 2) ? 15u : ((pwrInt == 1) ? 10u : 5u));
                 if (!hasOrigThrottleMin_) {
                     DWORD acVal = 5;
                     DWORD dcVal = 5;
@@ -2783,13 +3019,13 @@ TurboStatus BoostEngine::ActivateTurboSync(const TurboOptions& opts,
                     }
                 }
 
-                // PERFEPP: Laptop AC=25/20/15 & DC=35 (smooth ramp, zero idle 4GHz lock/throttle);
+                // PERFEPP: Laptop AC=55/45/35 & DC=45 (cool & smooth ramp, zero idle 4GHz lock/throttle);
                 // Desktop AC=15/5/0 & DC=20.
                 const int eppInt = static_cast<int>(effectiveOpts.intensities[2]);
                 const DWORD targetEppAc = isDesktop
                     ? ((eppInt >= 2) ? 0u : ((eppInt == 1) ? 5u : 15u))
-                    : ((eppInt >= 2) ? 15u : ((eppInt == 1) ? 20u : 25u));
-                const DWORD targetEppDc = isDesktop ? 20u : 35u;
+                    : ((eppInt >= 2) ? 35u : ((eppInt == 1) ? 45u : 55u));
+                const DWORD targetEppDc = isDesktop ? 20u : 45u;
                 savedOverdriveEppAc_ = targetEppAc;
                 if (!hasOrigPerfEpp_) {
                     DWORD acVal = 50;
@@ -2848,11 +3084,14 @@ TurboStatus BoostEngine::ActivateTurboSync(const TurboOptions& opts,
         }
 
         // -------------------------------------------------------------------
-        // Mod 05: Process & I/O Isolation (Mechanisms #11, #12)
+        // Mod 05: Process & I/O Isolation (Mechanisms #11, #12) + Safe Maintenance Task Pause
         // -------------------------------------------------------------------
         if (effectiveOpts.processAndIoIsolation) {
             activeMech += 2;
             ApplySmartPriorityAndQosLocked(triggerGamePid);
+            if (pausedMaintenanceTasks_.empty()) {
+                pausedMaintenanceTasks_ = PauseSafeMaintenanceTasks();
+            }
         }
 
         // -------------------------------------------------------------------
@@ -3203,14 +3442,16 @@ TurboStatus BoostEngine::ActivateTurboSync(const TurboOptions& opts,
         }
 
         // -------------------------------------------------------------------
-        // Mod 01: Gentle Standby List Purge (NO blanket WorkingSet trim, NO RAMMap -Em/-Et!)
+        // Mod 01: Gentle Standby List Purge (native NtSetSystemInformation ONLY;
+        // NO blanket WorkingSet trim, NO automatic RAMMap64.exe -E0/-Em/-Et!)
         // -------------------------------------------------------------------
         uint64_t purgeFreedMB = 0;
         if (effectiveOpts.cleanStandbyRam) {
             ++activeMech;
-            const bool allowE0Fallback =
-                (effectiveOpts.intensities[0] == TurboIntensity::Deep) && (ramBefore.availMB < 1536ULL);
-            const RamPurgeResult purgeRes = PurgeStandbyLightInternal(allowE0Fallback);
+            const bool deepPurge = (effectiveOpts.intensities[0] == TurboIntensity::Deep);
+            const RamPurgeResult purgeRes = deepPurge
+                                                ? PurgeRamDeepInternal()
+                                                : PurgeStandbyLightInternal(false);
             purgeFreedMB = purgeRes.freedMB;
             if (!purgeRes.success && !purgeRes.errorDetail.empty()) {
                 errors.push_back(purgeRes.errorDetail);
@@ -3219,8 +3460,8 @@ TurboStatus BoostEngine::ActivateTurboSync(const TurboOptions& opts,
             ::Sleep(30);
         }
 
-        // Allow terminated bloat processes & stopped services to fully exit before measuring final delta
-        ::Sleep(250);
+        // Brief settle so stopped services/bloat finish exiting before measuring final delta
+        ::Sleep(60);
 
         pausedServices_.shrink_to_fit();
 
@@ -3357,10 +3598,14 @@ TurboStatus BoostEngine::DeactivateAndRestoreSync() {
         timerResActive_ = false;
     }
 
-    // 2. Revert Module 13 CPU Core Isolation + Module 14 Frozen Apps + process priorities/QoS
+    // 2. Revert Module 13 CPU Core Isolation + Module 14 Frozen Apps + process priorities/QoS + paused maintenance tasks
     (void)cpuIsolation_.Revert();
     dynamicPriorityEngine_.RestoreAll();
     RestoreModifiedProcessesLocked();
+    if (!pausedMaintenanceTasks_.empty()) {
+        RestoreSafeMaintenanceTasks(pausedMaintenanceTasks_);
+        pausedMaintenanceTasks_.clear();
+    }
 
     // 3. Load persisted session in case in-memory state was partial
     const auto savedSession = BackupManager::Instance().LoadTurboSession();
@@ -3910,7 +4155,11 @@ void BoostEngine::DeactivateTurboFastSync(uint32_t budgetMs) noexcept {
                 prevScheme);
         }
 
-        // 6. Restore modified process priorities & QoS within budget
+        // 6. Restore modified process priorities, QoS & paused maintenance tasks within budget
+        if (!pausedMaintenanceTasks_.empty()) {
+            RestoreSafeMaintenanceTasks(pausedMaintenanceTasks_);
+            pausedMaintenanceTasks_.clear();
+        }
         if (elapsedMs() + 40ULL < effectiveBudget) {
             RestoreModifiedProcessesLocked();
         } else {

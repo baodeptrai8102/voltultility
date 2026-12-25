@@ -210,6 +210,7 @@ struct RamPurgeResult {
     uint64_t freedMB = 0;
     uint64_t usedMB = 0;
     uint64_t totalMB = 0;
+    uint64_t availBeforeMB = 0;
     uint64_t availMB = 0;
     std::wstring errorDetail;
 };
@@ -429,6 +430,7 @@ private:
     bool origGamesSchedCatExisted_ = false;
     std::wstring origGamesSchedCatVal_;
     std::vector<std::wstring> pausedServices_;
+    std::vector<std::wstring> pausedMaintenanceTasks_;
     std::vector<ModifiedProcessState> modifiedProcesses_;
     DynamicPriorityEngine dynamicPriorityEngine_;
 

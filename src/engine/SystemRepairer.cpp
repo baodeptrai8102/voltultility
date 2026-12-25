@@ -2425,6 +2425,43 @@ RepairResult SystemRepairer::RunRepairSync(const std::string& id) {
         result = {false, item->id, item->title, L"Mục sửa lỗi chưa được đăng ký xử lý."};
     }
 
+    if (!result.success) {
+        // Auto Self-Heal & Retry once for platform services (VSS, swprv, SDRSVC, Winmgmt, BITS, wuauserv, RpcSs)
+        DWORD healErr = 0;
+        static const wchar_t* const kCoreHealServices[] = {
+            L"RpcSs", L"Winmgmt", L"BITS", L"wuauserv", L"VSS", L"swprv", L"SDRSVC"
+        };
+        for (const wchar_t* svcName : kCoreHealServices) {
+            (void)EnsureServiceStartType(item->id + "_heal", svcName, SERVICE_DEMAND_START, true, healErr, false);
+        }
+
+        RepairResult retryResult{};
+        if (id == "net_wifi_full_restore") retryResult = RunNetWifiFullRestore(*item);
+        else if (id == "repair_net_vpn") retryResult = RunRepairNetVpn(*item);
+        else if (id == "repair_dns") retryResult = RunRepairDns(*item);
+        else if (id == "repair_hotspot") retryResult = RunRepairHotspot(*item);
+        else if (id == "repair_bluetooth") retryResult = RunRepairBluetooth(*item);
+        else if (id == "repair_search") retryResult = RunRepairSearch(*item);
+        else if (id == "repair_clipboard") retryResult = RunRepairClipboard(*item);
+        else if (id == "repair_icon_cache") retryResult = RunRepairIconCache(*item);
+        else if (id == "repair_snap") retryResult = RunRepairSnap(*item);
+        else if (id == "repair_winupdate") retryResult = RunRepairWinUpdate(*item);
+        else if (id == "repair_winsxs") retryResult = RunRepairWinSxS(*item);
+        else if (id == "repair_msstore") retryResult = RunRepairMsStore(*item);
+        else if (id == "repair_firewall") retryResult = RunRepairFirewall(*item);
+        else if (id == "repair_audio") retryResult = RunRepairAudio(*item);
+        else if (id == "repair_webcam") retryResult = RunRepairWebcam(*item);
+        else if (id == "repair_printer") retryResult = RunRepairPrinter(*item);
+        else if (id == "repair_clock") retryResult = RunRepairClock(*item);
+
+        if (retryResult.success) {
+            result = std::move(retryResult);
+            result.detail = L"[Tự sửa nền tảng → Thử lại thành công] " + result.detail;
+        } else if (!retryResult.detail.empty()) {
+            result.detail = L"[Đã tự sửa nền tảng & thử lại] " + retryResult.detail;
+        }
+    }
+
     BackupManager::Instance().RecordChange(
         result.id,
         "repair",

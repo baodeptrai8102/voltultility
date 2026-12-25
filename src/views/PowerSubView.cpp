@@ -206,10 +206,9 @@ void DrawTextTrimmed(const UiResources& ui,
     const DWRITE_PARAGRAPH_ALIGNMENT prevV = format->GetParagraphAlignment();
     format->SetTextAlignment(hAlign);
     format->SetParagraphAlignment(vAlign);
-    const D2D1_RECT_F drawRect = ui.isScrolling ? draw::SnapRect(ui, rect) : rect;
-    const D2D1_DRAW_TEXT_OPTIONS opts = ui.isScrolling
-        ? D2D1_DRAW_TEXT_OPTIONS_CLIP
-        : (D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_NO_SNAP);
+    const D2D1_RECT_F drawRect = ui.isScrolling ? rect : draw::SnapRect(ui, rect);
+    const D2D1_DRAW_TEXT_OPTIONS opts =
+        D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_NO_SNAP;
     ui.brush->SetColor(effective);
     ui.rt->DrawText(
         text.data(),

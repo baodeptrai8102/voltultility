@@ -123,6 +123,9 @@ struct AppSettingsRecord {
     bool warnRestorePointBeforeRisky = true;
     bool cleanReminderEnabled = true;
     uint64_t lastCleanedEpochSec = 0;
+    int themePresetId = 0;             // 0=IceSky,1=Mint,2=Lavender,3=Sakura,4=Cobalt,5=Amber,6=Custom
+    uint32_t customAccentRgb = 0x2563EBu;
+    bool sparkleEnabled = false;
 };
 
 std::string WideToUtf8(const std::wstring& wide);

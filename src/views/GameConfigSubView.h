@@ -27,6 +27,8 @@ struct GameConfigSubViewCallbacks {
     std::function<void(GameId id, GamePreset preset)> onApplyGamePreset;
     std::function<void(GameId id)> onRestoreGameBackup;
     std::function<void(const std::wstring& text)> onCopyJvmArgs;
+    std::function<void(GameId id, bool enable)> onToggleGameHighPerfGpu;
+    std::function<void(bool enable)> onToggleNvidiaDrs;
     std::function<void(const std::wstring& exeName, bool enable, bool isUpdaterLower)> onToggleIfeo;
 };
 
@@ -39,6 +41,7 @@ public:
     void SetGames(std::vector<GameProfileInfo> games,
                   int recommendedFpsCap,
                   uint32_t displayMaxHz);
+    void SetNvidiaDrsStatus(const NvidiaDrsStatus& status);
     void SetIfeoEntries(std::vector<IfeoGameEntry> entries);
     void SetBusy(bool busy, const std::wstring& statusText = L"");
 
@@ -68,8 +71,10 @@ private:
         PresetBalanced,
         PresetMaxFps,
         BtnRescanGames,
+        NvidiaDrsToggle,
         GameApplyPreset,
         GameRestoreBackup,
+        GameToggleHighPerfGpu,
         GameCopyJvmArgs,
         IfeoToggleRow,
         ScrollbarThumb,
@@ -92,6 +97,7 @@ private:
         D2D1_RECT_F card{};
         D2D1_RECT_F btnApply{};
         D2D1_RECT_F btnRestore{};
+        D2D1_RECT_F btnGpuPref{};
         D2D1_RECT_F btnCopyJvm{};
     };
 
@@ -119,6 +125,8 @@ private:
         D2D1_RECT_F btnPresetBalanced{};
         D2D1_RECT_F btnPresetMaxFps{};
         D2D1_RECT_F btnRescanGames{};
+        D2D1_RECT_F nvidiaDrsCard{};
+        D2D1_RECT_F nvidiaDrsToggle{};
         std::vector<GameCardRects> gameCards;
 
         // Sub-Tab 1: Ưu tiên CPU / I/O theo ứng dụng (IFEO PerfOptions)
@@ -142,6 +150,9 @@ private:
     GameConfigSubViewCallbacks callbacks_{};
 
     std::vector<GameProfileInfo> games_;
+    NvidiaDrsStatus nvidiaDrs_{};
+    float nvidiaDrsToggleAnim_ = 0.0f;
+    bool nvidiaDrsAnimActive_ = false;
     int recommendedFpsCap_ = 57;
     uint32_t displayMaxHz_ = 60;
     GamePreset selectedPreset_ = GamePreset::MaxFps;

@@ -10,9 +10,11 @@
 #include "ui/IconRenderer.h"
 
 #include <windows.h>
+#include <shellapi.h>
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <cwctype>
 #include <string_view>
 #include <utility>
@@ -30,6 +32,49 @@ constexpr float kTableRowHeight = 46.0f;
 constexpr std::array<std::wstring_view, 3> kQuickLabelChips = {
     L"Data", L"Games", L"Backup"
 };
+
+constexpr std::array<std::wstring_view, 3> kFormatFsChips = {
+    L"NTFS", L"exFAT", L"FAT32"
+};
+
+struct CtxMenuEntry {
+    std::wstring label;
+    std::wstring reason;
+    bool enabled = false;
+    bool danger = false;
+    bool sepBefore = false;
+    bool isHeader = false;
+};
+
+std::array<CtxMenuEntry, 15> BuildCtxMenuEntries(const PhysicalDiskInfo& disk,
+                                                 const PartitionSegment& seg,
+                                                 const PartitionAdvancedCaps& caps) {
+    const bool isUnalloc = (seg.role == PartitionRole::Unallocated);
+    const bool isSsd = (::_wcsicmp(disk.mediaType.c_str(), L"SSD") == 0 ||
+                        ::_wcsicmp(disk.busType.c_str(), L"NVMe") == 0);
+    const bool hasLetter = (!isUnalloc && !seg.isPendingPreview && seg.driveLetter != 0);
+    std::wstring renameReason;
+    const bool canRename = PartitionSafetyGuard::CanRename(seg, renameReason);
+    const bool canCleanOrTrim = hasLetter && (isSsd ? caps.canTrimSsd.supported : caps.canDefragHdd.supported);
+
+    return {{
+        {L"Mở trong Explorer", hasLetter ? L"" : L"Chưa gắn ký tự", hasLetter, false, false, false},
+        {L"Xem chi tiết / S.M.A.R.T.", !isUnalloc ? L"" : L"Vùng trống", !isUnalloc, false, false, false},
+        {L"Kiểm tra căn chỉnh 4K", caps.canCheck4k.reason, caps.canCheck4k.supported, false, false, false},
+        {L"Sao chép thông tin ổ", L"", true, false, false, false},
+        {L"BẢO TRÌ & KIỂM TRA", L"", false, false, true, true},
+        {isSsd ? L"Dọn rác & TRIM SSD (/L)" : L"Dọn rác & Chống phân mảnh HDD", L"", canCleanOrTrim, false, false, false},
+        {L"Kiểm tra lỗi (/scan)", caps.canChkdskScan.reason, caps.canChkdskScan.supported, false, false, false},
+        {L"Sửa lỗi ổ (/f)", caps.canChkdskFix.reason, caps.canChkdskFix.supported, false, false, false},
+        {L"QUẢN LÝ PHÂN VÙNG", L"", false, false, true, true},
+        {isUnalloc ? L"Tạo phân vùng mới…" : L"Chia ổ đĩa…", caps.canSplit.reason, caps.canSplit.supported, false, false, false},
+        {L"Gộp / Mở rộng ổ đĩa…", caps.canMerge.reason, caps.canMerge.supported, false, false, false},
+        {L"Đổi nhãn ổ đĩa…", renameReason, canRename, false, false, false},
+        {L"Đổi ký tự ổ (D–Z)…", caps.canChangeLetter.reason, caps.canChangeLetter.supported, false, false, false},
+        {L"Định dạng an toàn…", caps.canFormat.reason, caps.canFormat.supported, true, false, false},
+        {L"Thuộc tính phân vùng", !isUnalloc && !seg.isPendingPreview ? L"" : L"Không khả dụng", !isUnalloc && !seg.isPendingPreview, false, false, false},
+    }};
+}
 
 template <typename T>
 struct ComScoped {
@@ -549,7 +594,7 @@ void PartitionView::ClearQueueAfterApply() {
 }
 
 bool PartitionView::IsModalOpen() const noexcept {
-    return modalKind_ != ModalKind::None;
+    return modalKind_ != ModalKind::None || ctxMenuOpen_;
 }
 
 void PartitionView::OpenSplitModalForSelected() {
@@ -747,6 +792,7 @@ void PartitionView::OnDeactivate() {
     hover_ = {};
     pressed_ = {};
     sliderDragging_ = false;
+    ctxMenuOpen_ = false;
 }
 
 // ============================================================================
@@ -763,11 +809,11 @@ PartitionView::LayoutMetrics PartitionView::ComputeLayout(const D2D1_RECT_F& bou
     const float bodyBottom = (std::max)(y0 + 380.0f, bounds.bottom - kViewportBottomMargin);
     const float availH = (std::max)(320.0f, bodyBottom - y0);
 
-    // 1. Header (h = 38px)
-    m.headerRect = D2D1::RectF(x0, y0, x1, y0 + 38.0f);
+    // 1. Header (h = 34px)
+    m.headerRect = D2D1::RectF(x0, y0, x1, y0 + 34.0f);
     {
         const float pillH = 26.0f;
-        const float pTop = y0 + (38.0f - pillH) * 0.5f;
+        const float pTop = y0 + (34.0f - pillH) * 0.5f;
         float rightCursor = x1;
 
         if (disks_.size() > 1) {
@@ -786,12 +832,12 @@ PartitionView::LayoutMetrics PartitionView::ComputeLayout(const D2D1_RECT_F& bou
         m.countPillRect = D2D1::RectF(rightCursor - countPillW, pTop, rightCursor, pTop + pillH);
     }
 
-    // 2. Action Toolbar Card (h = 50px, dynamically scaled so buttons fit cleanly at any width)
-    const float toolbarTop = m.headerRect.bottom + 8.0f;
-    m.toolbarCard = D2D1::RectF(x0, toolbarTop, x1, toolbarTop + 50.0f);
+    // 2. Action Toolbar Card (h = 46px, dynamically scaled so buttons fit cleanly at any width)
+    const float toolbarTop = m.headerRect.bottom + 6.0f;
+    m.toolbarCard = D2D1::RectF(x0, toolbarTop, x1, toolbarTop + 46.0f);
     {
-        const float btnH = 32.0f;
-        const float bTop = m.toolbarCard.top + (50.0f - btnH) * 0.5f;
+        const float btnH = 30.0f;
+        const float bTop = m.toolbarCard.top + (46.0f - btnH) * 0.5f;
         const float bBot = bTop + btnH;
 
         // Base combined button widths = 844px + 7*6 gaps + 24 pad + 28 divider = 938px
@@ -811,48 +857,43 @@ PartitionView::LayoutMetrics PartitionView::ComputeLayout(const D2D1_RECT_F& bou
         lx = m.btnClear.right + gap;
         m.btnApply = D2D1::RectF(lx, bTop, lx + sw(114.0f), bBot);
 
-        // Right-aligned operation group
-        float rx = m.toolbarCard.right - padX;
-        m.btnRescan = D2D1::RectF(rx - sw(86.0f), bTop, rx, bBot);
-        rx = m.btnRescan.left - gap;
-        m.btnCleanTrim = D2D1::RectF(rx - sw(108.0f), bTop, rx, bBot);
-        rx = m.btnCleanTrim.left - gap;
-        m.btnRename = D2D1::RectF(rx - sw(88.0f), bTop, rx, bBot);
-        rx = m.btnRename.left - gap;
-        m.btnMerge = D2D1::RectF(rx - sw(98.0f), bTop, rx, bBot);
-        rx = m.btnMerge.left - gap;
-        m.btnSplitOrCreate = D2D1::RectF(rx - sw(106.0f), bTop, rx, bBot);
-
-        const float openGap = (std::max)(8.0f, m.btnSplitOrCreate.left - m.btnApply.right);
-        m.toolbarDividerX = m.btnApply.right + (std::min)(18.0f, openGap * 0.5f);
+        // Right-aligned: only 1 clean "Làm mới" button (all partition ops live cleanly in right-click menu)
+        const float rx = m.toolbarCard.right - padX;
+        m.btnRescan = D2D1::RectF(rx - 96.0f, bTop, rx, bBot);
+        m.btnCleanTrim = D2D1::RectF(0, 0, 0, 0);
+        m.btnRename = D2D1::RectF(0, 0, 0, 0);
+        m.btnMerge = D2D1::RectF(0, 0, 0, 0);
+        m.btnSplitOrCreate = D2D1::RectF(0, 0, 0, 0);
+        m.toolbarDividerX = m.btnRescan.left - 12.0f;
     }
 
     // 3. Visual Disk Map Card (scales gently with availH)
-    const float mapTop = m.toolbarCard.bottom + 10.0f;
-    const float mapCardH = (availH >= 590.0f) ? 146.0f : ((availH >= 510.0f) ? 134.0f : 124.0f);
+    const float mapTop = m.toolbarCard.bottom + 8.0f;
+    const float mapCardH = (availH >= 590.0f) ? 124.0f : ((availH >= 510.0f) ? 116.0f : 110.0f);
     m.mapCard = D2D1::RectF(x0, mapTop, x1, mapTop + mapCardH);
     m.mapBarRect = D2D1::RectF(
         m.mapCard.left + 14.0f,
-        m.mapCard.top + 48.0f,
+        m.mapCard.top + 46.0f,
         m.mapCard.right - 14.0f,
-        m.mapCard.bottom - 12.0f);
+        m.mapCard.bottom - 10.0f);
     if (hasDisk_ && !previewDisk_.segments.empty()) {
         m.mapSegRects = ComputeProportionalSegmentRects(m.mapBarRect, previewDisk_.segments);
     }
 
-    // 4. Partition Details Table Card (fills cleanly down to bodyBottom)
-    const float tableTop = m.mapCard.bottom + 10.0f;
-    m.tableCard = D2D1::RectF(x0, tableTop, x1, bodyBottom);
+    // 4. Partition Details Table Card (fills cleanly down to bodyBottom with >= 100px clearance above BottomDock)
+    const float tableTop = m.mapCard.bottom + 8.0f;
+    const float tableBottom = (std::max)(tableTop + 160.0f, bodyBottom);
+    m.tableCard = D2D1::RectF(x0, tableTop, x1, tableBottom);
     m.tableHeaderRect = D2D1::RectF(
         m.tableCard.left + 1.0f,
-        m.tableCard.top + 40.0f,
+        m.tableCard.top + 36.0f,
         m.tableCard.right - 1.0f,
-        m.tableCard.top + 70.0f);
+        m.tableCard.top + 64.0f);
     m.tableBodyRect = D2D1::RectF(
         m.tableCard.left + 1.0f,
         m.tableHeaderRect.bottom,
         m.tableCard.right - 1.0f,
-        (std::max)(m.tableHeaderRect.bottom + 48.0f, m.tableCard.bottom - 6.0f));
+        (std::max)(m.tableHeaderRect.bottom + 46.0f, m.tableCard.bottom - 6.0f));
     m.tableRowHeight = kTableRowHeight;
 
     const float contentH = hasDisk_
@@ -860,6 +901,34 @@ PartitionView::LayoutMetrics PartitionView::ComputeLayout(const D2D1_RECT_F& bou
                                : 0.0f;
     const float viewH = m.tableBodyRect.bottom - m.tableBodyRect.top;
     m.tableMaxScroll = (std::max)(0.0f, contentH - viewH);
+
+    // 4c. Right-click Context Menu (clamped cleanly inside viewport bounds, grouped cleanly)
+    if (ctxMenuOpen_) {
+        constexpr float kCtxW = 312.0f;
+        constexpr float kCtxItemH = 28.0f;
+        constexpr float kCtxHeaderH = 22.0f;
+        constexpr float kCtxPad = 6.0f;
+        float kCtxH = kCtxPad * 2.0f;
+        for (int i = 0; i < kContextMenuItemCount; ++i) {
+            kCtxH += (i == 4 || i == 8) ? kCtxHeaderH : kCtxItemH;
+        }
+        float left = ctxMenuX_;
+        float top = ctxMenuY_;
+        if (left + kCtxW > x1) {
+            left = (std::max)(x0, x1 - kCtxW);
+        }
+        if (top + kCtxH > bodyBottom) {
+            top = (std::max)(y0, bodyBottom - kCtxH);
+        }
+        m.ctxMenuRect = D2D1::RectF(left, top, left + kCtxW, top + kCtxH);
+        float iy = top + kCtxPad;
+        for (int i = 0; i < kContextMenuItemCount; ++i) {
+            const float ih = (i == 4 || i == 8) ? kCtxHeaderH : kCtxItemH;
+            m.ctxItemRects[static_cast<size_t>(i)] =
+                D2D1::RectF(left + kCtxPad, iy, left + kCtxW - kCtxPad, iy + ih);
+            iy += ih;
+        }
+    }
 
     // 5. Active Modal Card Layout (100% dynamically centered & clamped inside bounds)
     if (modalKind_ != ModalKind::None) {
@@ -885,6 +954,18 @@ PartitionView::LayoutMetrics PartitionView::ComputeLayout(const D2D1_RECT_F& bou
             case ModalKind::ConfirmApply:
                 baseW = 564.0f;
                 baseH = 356.0f;
+                break;
+            case ModalKind::Format:
+                baseW = 524.0f;
+                baseH = 352.0f;
+                break;
+            case ModalKind::ChangeLetter:
+                baseW = 488.0f;
+                baseH = 266.0f;
+                break;
+            case ModalKind::Properties:
+                baseW = 510.0f;
+                baseH = 326.0f;
                 break;
             case ModalKind::None:
                 break;
@@ -973,6 +1054,37 @@ PartitionView::LayoutMetrics PartitionView::ComputeLayout(const D2D1_RECT_F& bou
                 m.modalCard.top + 66.0f,
                 m.modalCard.right - 20.0f,
                 m.modalCard.bottom - 118.0f);
+        } else if (modalKind_ == ModalKind::Format) {
+            const float fsY = m.modalCard.top + 148.0f;
+            float fx = m.modalCard.left + 22.0f;
+            for (int i = 0; i < kQuickChipCount; ++i) {
+                m.modalFsChipRects[static_cast<size_t>(i)] =
+                    D2D1::RectF(fx, fsY, fx + 82.0f, fsY + 28.0f);
+                fx += 90.0f;
+            }
+            const float inputY = fsY + 56.0f;
+            m.modalInputRect = D2D1::RectF(
+                m.modalCard.left + 22.0f, inputY, m.modalCard.right - 22.0f, inputY + 34.0f);
+            float chipX = m.modalCard.left + 22.0f;
+            const float chipY = inputY + 42.0f;
+            for (int i = 0; i < kQuickChipCount; ++i) {
+                m.modalQuickChipRects[static_cast<size_t>(i)] =
+                    D2D1::RectF(chipX, chipY, chipX + 68.0f, chipY + 25.0f);
+                chipX += 76.0f;
+            }
+        } else if (modalKind_ == ModalKind::ChangeLetter) {
+            const float cardInnerW = (m.modalCard.right - m.modalCard.left) - 44.0f;
+            const int maxFitLetters = (std::max)(1, static_cast<int>((cardInnerW + 5.0f) / 40.0f));
+            const float letterY = m.modalCard.top + 126.0f;
+            m.modalLetterCount = static_cast<int>(
+                (std::min)(modalAvailLetters_.size(),
+                           static_cast<size_t>((std::min)(kMaxLetterPills, maxFitLetters))));
+            float lx = m.modalCard.left + 22.0f;
+            for (int i = 0; i < m.modalLetterCount; ++i) {
+                m.modalLetterRects[static_cast<size_t>(i)] =
+                    D2D1::RectF(lx, letterY, lx + 35.0f, letterY + 28.0f);
+                lx += 40.0f;
+            }
         }
     }
 
@@ -990,10 +1102,12 @@ PartitionView::HitResult PartitionView::HitTest(float x, float y, const LayoutMe
             if (draw::PointInRect(x, y, m.modalCloseBtn)) {
                 return {HitKind::ModalClose, 0};
             }
-            if (draw::PointInRect(x, y, m.modalCancelBtn)) {
+            if (!busy_ && draw::PointInRect(x, y, m.modalCancelBtn) &&
+                modalKind_ != ModalKind::Properties) {
                 return {HitKind::ModalCancel, 0};
             }
             if ((modalKind_ != ModalKind::Rename || IsRenameLabelValid()) &&
+                (modalKind_ != ModalKind::ChangeLetter || modalDriveLetter_ != 0) &&
                 draw::PointInRect(x, y, m.modalConfirmBtn)) {
                 return {HitKind::ModalConfirm, 0};
             }
@@ -1025,10 +1139,45 @@ PartitionView::HitResult PartitionView::HitTest(float x, float y, const LayoutMe
             if (draw::PointInRect(x, y, m.modalInputRect)) {
                 return {HitKind::ModalInputBox, 0};
             }
+        } else if (!busy_ && modalKind_ == ModalKind::Format) {
+            for (int i = 0; i < kQuickChipCount; ++i) {
+                if (draw::PointInRect(x, y, m.modalFsChipRects[static_cast<size_t>(i)])) {
+                    return {HitKind::ModalFsChip, i};
+                }
+            }
+            for (int i = 0; i < kQuickChipCount; ++i) {
+                if (draw::PointInRect(x, y, m.modalQuickChipRects[static_cast<size_t>(i)])) {
+                    return {HitKind::ModalQuickChip, i};
+                }
+            }
+            if (draw::PointInRect(x, y, m.modalInputRect)) {
+                return {HitKind::ModalInputBox, 0};
+            }
+        } else if (!busy_ && modalKind_ == ModalKind::ChangeLetter) {
+            for (int i = 0; i < m.modalLetterCount; ++i) {
+                if (draw::PointInRect(x, y, m.modalLetterRects[static_cast<size_t>(i)])) {
+                    return {HitKind::ModalLetterPill, i};
+                }
+            }
         }
 
         if (!busy_ && !draw::PointInRect(x, y, m.modalCard)) {
             return {HitKind::ModalScrim, 0};
+        }
+        return {HitKind::None, -1};
+    }
+
+    if (ctxMenuOpen_) {
+        if (draw::PointInRect(x, y, m.ctxMenuRect) && hasDisk_ && selectedSegIdx_ < previewDisk_.segments.size()) {
+            const auto caps = PartitionEngine::QueryPartitionAdvancedCaps(previewDisk_, previewDisk_.segments[selectedSegIdx_]);
+            const auto items = BuildCtxMenuEntries(previewDisk_, previewDisk_.segments[selectedSegIdx_], caps);
+            for (int i = 0; i < kContextMenuItemCount; ++i) {
+                if (!items[static_cast<size_t>(i)].isHeader &&
+                    items[static_cast<size_t>(i)].enabled &&
+                    draw::PointInRect(x, y, m.ctxItemRects[static_cast<size_t>(i)])) {
+                    return {HitKind::CtxMenuItem, i};
+                }
+            }
         }
         return {HitKind::None, -1};
     }
@@ -1196,9 +1345,61 @@ void PartitionView::OpenConfirmApplyModal() {
     if (queue_.Empty() || busy_) {
         return;
     }
+    CloseContextMenu();
     modalKind_ = ModalKind::ConfirmApply;
     sliderDragging_ = false;
     modalListScrollY_ = 0.0f;
+}
+
+void PartitionView::OpenFormatModal() {
+    if (busy_ || !hasDisk_ || selectedSegIdx_ >= previewDisk_.segments.size()) {
+        return;
+    }
+    const PartitionSegment& seg = previewDisk_.segments[selectedSegIdx_];
+    const auto caps = PartitionEngine::QueryPartitionAdvancedCaps(previewDisk_, seg);
+    if (!caps.canFormat.supported) {
+        return;
+    }
+    CloseContextMenu();
+    modalKind_ = ModalKind::Format;
+    sliderDragging_ = false;
+    modalTargetDrive_ = seg.driveLetter;
+    modalTargetPartNum_ = seg.partitionNumber;
+    modalTargetOffset_ = seg.offsetBytes;
+    modalTargetFs_ = seg.fileSystem;
+    modalFormatFs_ = L"NTFS";
+    modalLabel_ = seg.label.empty() ? L"Data" : seg.label;
+    modalGuardHint_ = caps.canFormat.reason;
+}
+
+void PartitionView::OpenChangeLetterModal() {
+    if (busy_ || !hasDisk_ || selectedSegIdx_ >= previewDisk_.segments.size()) {
+        return;
+    }
+    const PartitionSegment& seg = previewDisk_.segments[selectedSegIdx_];
+    const auto caps = PartitionEngine::QueryPartitionAdvancedCaps(previewDisk_, seg);
+    if (!caps.canChangeLetter.supported) {
+        return;
+    }
+    CloseContextMenu();
+    modalKind_ = ModalKind::ChangeLetter;
+    sliderDragging_ = false;
+    modalTargetDrive_ = seg.driveLetter;
+    modalTargetPartNum_ = seg.partitionNumber;
+    modalTargetOffset_ = seg.offsetBytes;
+    modalAvailLetters_ = PartitionSafetyGuard::GetAvailableDriveLetters();
+    modalDriveLetter_ = modalAvailLetters_.empty() ? 0 : modalAvailLetters_.front();
+    modalGuardHint_ = caps.canChangeLetter.reason;
+}
+
+void PartitionView::OpenPropertiesModal() {
+    if (!hasDisk_ || selectedSegIdx_ >= previewDisk_.segments.size()) {
+        return;
+    }
+    CloseContextMenu();
+    modalKind_ = ModalKind::Properties;
+    sliderDragging_ = false;
+    modalPropsSeg_ = previewDisk_.segments[selectedSegIdx_];
 }
 
 void PartitionView::CloseModal() {
@@ -1206,6 +1407,110 @@ void PartitionView::CloseModal() {
     sliderDragging_ = false;
     hover_ = {};
     pressed_ = {};
+}
+
+void PartitionView::CloseContextMenu() noexcept {
+    ctxMenuOpen_ = false;
+}
+
+void PartitionView::ExecuteAdvAction(int idx) {
+    if (busy_ || !hasDisk_ || selectedSegIdx_ >= previewDisk_.segments.size()) {
+        return;
+    }
+    const PartitionSegment& seg = previewDisk_.segments[selectedSegIdx_];
+    const auto caps = PartitionEngine::QueryPartitionAdvancedCaps(previewDisk_, seg);
+    switch (idx) {
+        case 0:
+            if (caps.canFormat.supported) OpenFormatModal();
+            break;
+        case 1:
+            if (caps.canChangeLetter.supported) OpenChangeLetterModal();
+            break;
+        case 2:
+            if (caps.canChkdskScan.supported && cbs_.onRunChkdsk && seg.driveLetter != 0) {
+                cbs_.onRunChkdsk(seg.driveLetter, false);
+            }
+            break;
+        case 3:
+            if (caps.canChkdskFix.supported && cbs_.onRunChkdsk && seg.driveLetter != 0) {
+                cbs_.onRunChkdsk(seg.driveLetter, true);
+            }
+            break;
+        case 4:
+            if (caps.canTrimSsd.supported && cbs_.onCleanAndTrim && seg.driveLetter != 0) {
+                cbs_.onCleanAndTrim(seg.driveLetter, true);
+            }
+            break;
+        case 5:
+            if (caps.canDefragHdd.supported && cbs_.onCleanAndTrim && seg.driveLetter != 0) {
+                cbs_.onCleanAndTrim(seg.driveLetter, false);
+            }
+            break;
+        case 6:
+            if (caps.canCheck4k.supported) OpenPropertiesModal();
+            break;
+        default:
+            break;
+    }
+}
+
+void PartitionView::ExecuteContextMenuItem(int idx) {
+    CloseContextMenu();
+    if (!hasDisk_ || selectedSegIdx_ >= previewDisk_.segments.size()) {
+        return;
+    }
+    const PartitionSegment& seg = previewDisk_.segments[selectedSegIdx_];
+    const bool isSsd = IsSsdDisk(previewDisk_);
+    switch (idx) {
+        case 0: // Mở trong Explorer
+            if (seg.driveLetter != 0) {
+                const std::wstring root = std::wstring(1, seg.driveLetter) + L":\\";
+                ::ShellExecuteW(nullptr, L"explore", root.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            }
+            break;
+        case 1: // Xem chi tiết / S.M.A.R.T.
+        case 2: // Kiểm tra căn chỉnh 4K
+        case 14: // Thuộc tính phân vùng
+            OpenPropertiesModal();
+            break;
+        case 3: { // Sao chép thông tin ổ
+            std::wstring info = L"Disk " + std::to_wstring(previewDisk_.diskIndex) + L" - " + previewDisk_.model +
+                                L"\r\nLoại: " + previewDisk_.mediaType + L" (" + previewDisk_.busType + L") " + previewDisk_.partitionStyle +
+                                L"\r\nPhân vùng: " + SegmentDisplayName(seg) + L" | " + (seg.fileSystem.empty() ? L"RAW" : seg.fileSystem) +
+                                L" | " + PartitionEngine::FormatBytesHuman(seg.sizeBytes) +
+                                L" | 4K: " + (seg.is4kAligned ? L"Chuẩn" : L"Lệch");
+            if (::OpenClipboard(nullptr)) {
+                ::EmptyClipboard();
+                const size_t bytes = (info.size() + 1) * sizeof(wchar_t);
+                if (HGLOBAL hMem = ::GlobalAlloc(GMEM_MOVEABLE, bytes)) {
+                    if (void* ptr = ::GlobalLock(hMem)) {
+                        std::memcpy(ptr, info.c_str(), bytes);
+                        ::GlobalUnlock(hMem);
+                        ::SetClipboardData(CF_UNICODETEXT, hMem);
+                    }
+                }
+                ::CloseClipboard();
+            }
+            break;
+        }
+        case 5: // Dọn rác & TRIM SSD / Chống phân mảnh HDD
+            if (!busy_ && seg.driveLetter != 0 && !seg.isPendingPreview && cbs_.onCleanAndTrim) {
+                cbs_.onCleanAndTrim(seg.driveLetter, isSsd);
+            }
+            break;
+        case 6: ExecuteAdvAction(2); break; // Kiểm tra lỗi (/scan)
+        case 7: ExecuteAdvAction(3); break; // Sửa lỗi ổ (/f)
+        case 9:
+            if (seg.role == PartitionRole::Unallocated) OpenCreateModal();
+            else OpenSplitModal();
+            break;
+        case 10: OpenMergeModal(); break;
+        case 11: OpenRenameModal(); break;
+        case 12: ExecuteAdvAction(1); break; // Đổi ký tự ổ (D–Z)
+        case 13: ExecuteAdvAction(0); break; // Định dạng an toàn
+        default:
+            break;
+    }
 }
 
 bool PartitionView::IsRenameLabelValid() const noexcept {
@@ -1308,6 +1613,32 @@ void PartitionView::SubmitActiveModal() {
             }
             break;
         }
+        case ModalKind::Format: {
+            const int diskIdx = static_cast<int>(previewDisk_.diskIndex);
+            const int partNum = static_cast<int>(modalTargetPartNum_);
+            const wchar_t drv = modalTargetDrive_;
+            const std::wstring fs = modalFormatFs_;
+            const std::wstring lbl = PartitionSafetyGuard::SanitizeVolumeLabel(modalLabel_, fs);
+            CloseModal();
+            if (cbs_.onFormatPartition) {
+                cbs_.onFormatPartition(diskIdx, partNum, drv, fs, lbl);
+            }
+            break;
+        }
+        case ModalKind::ChangeLetter: {
+            const int diskIdx = static_cast<int>(previewDisk_.diskIndex);
+            const int partNum = static_cast<int>(modalTargetPartNum_);
+            const wchar_t oldL = modalTargetDrive_;
+            const wchar_t newL = modalDriveLetter_;
+            CloseModal();
+            if (newL != 0 && cbs_.onChangeDriveLetter) {
+                cbs_.onChangeDriveLetter(diskIdx, partNum, oldL, newL);
+            }
+            break;
+        }
+        case ModalKind::Properties:
+            CloseModal();
+            break;
         case ModalKind::None:
             break;
     }
@@ -1387,6 +1718,14 @@ bool PartitionView::OnMouseDown(float x, float y, const D2D1_RECT_F& bounds) {
         return true; // Modal absorbs all clicks
     }
 
+    if (ctxMenuOpen_) {
+        if (hit.kind != HitKind::CtxMenuItem) {
+            CloseContextMenu();
+            return true;
+        }
+        return true;
+    }
+
     if (hit.kind == HitKind::MapSegment || hit.kind == HitKind::TableRow) {
         if (hit.index >= 0 && static_cast<size_t>(hit.index) < previewDisk_.segments.size()) {
             selectedSegIdx_ = static_cast<size_t>(hit.index);
@@ -1395,6 +1734,46 @@ bool PartitionView::OnMouseDown(float x, float y, const D2D1_RECT_F& bounds) {
     }
 
     return hit.kind != HitKind::None;
+}
+
+bool PartitionView::OnRightClick(float x, float y, const D2D1_RECT_F& bounds) {
+    if (busy_ || modalKind_ != ModalKind::None || !hasDisk_ || previewDisk_.segments.empty()) {
+        CloseContextMenu();
+        return false;
+    }
+    const LayoutMetrics m = ComputeLayout(bounds);
+
+    for (size_t i = 0; i < m.mapSegRects.size() && i < previewDisk_.segments.size(); ++i) {
+        if (draw::PointInRect(x, y, m.mapSegRects[i])) {
+            selectedSegIdx_ = i;
+            ctxMenuOpen_ = true;
+            ctxMenuX_ = x;
+            ctxMenuY_ = y;
+            hover_ = {};
+            return true;
+        }
+    }
+
+    if (draw::PointInRect(x, y, m.tableBodyRect)) {
+        const float relY = (y - m.tableBodyRect.top) + tableScrollY_;
+        if (relY >= 0.0f) {
+            const size_t row = static_cast<size_t>(relY / m.tableRowHeight);
+            if (row < previewDisk_.segments.size()) {
+                selectedSegIdx_ = row;
+                ctxMenuOpen_ = true;
+                ctxMenuX_ = x;
+                ctxMenuY_ = y;
+                hover_ = {};
+                return true;
+            }
+        }
+    }
+
+    if (ctxMenuOpen_) {
+        CloseContextMenu();
+        return true;
+    }
+    return false;
 }
 
 bool PartitionView::OnMouseUp(float x, float y, const D2D1_RECT_F& bounds) {
@@ -1438,9 +1817,24 @@ bool PartitionView::OnMouseUp(float x, float y, const D2D1_RECT_F& bounds) {
                     modalLabel_ = std::wstring(kQuickLabelChips[static_cast<size_t>(hit.index)]);
                 }
                 return true;
+            case HitKind::ModalFsChip:
+                if (hit.index >= 0 && hit.index < kQuickChipCount) {
+                    modalFormatFs_ = std::wstring(kFormatFsChips[static_cast<size_t>(hit.index)]);
+                    modalTargetFs_ = modalFormatFs_;
+                }
+                return true;
             default:
                 return true;
         }
+    }
+
+    if (ctxMenuOpen_) {
+        if (hit.kind == HitKind::CtxMenuItem && hit.kind == down.kind && hit.index == down.index) {
+            ExecuteContextMenuItem(hit.index);
+            return true;
+        }
+        CloseContextMenu();
+        return true;
     }
 
     if (hit.kind == HitKind::None || hit.kind != down.kind || hit.index != down.index) {
@@ -1562,7 +1956,8 @@ bool PartitionView::OnMouseWheel(float delta, const D2D1_RECT_F& bounds) {
 bool PartitionView::OnChar(wchar_t ch) {
     if (modalKind_ != ModalKind::Split &&
         modalKind_ != ModalKind::Create &&
-        modalKind_ != ModalKind::Rename) {
+        modalKind_ != ModalKind::Rename &&
+        modalKind_ != ModalKind::Format) {
         return false;
     }
 
@@ -1586,6 +1981,10 @@ bool PartitionView::OnChar(wchar_t ch) {
 
 bool PartitionView::OnKeyDown(WPARAM vk) {
     if (modalKind_ == ModalKind::None) {
+        if (ctxMenuOpen_ && vk == VK_ESCAPE) {
+            CloseContextMenu();
+            return true;
+        }
         return false;
     }
 
@@ -1607,7 +2006,8 @@ bool PartitionView::OnKeyDown(WPARAM vk) {
     if (vk == VK_BACK) {
         if (modalKind_ == ModalKind::Split ||
             modalKind_ == ModalKind::Create ||
-            modalKind_ == ModalKind::Rename) {
+            modalKind_ == ModalKind::Rename ||
+            modalKind_ == ModalKind::Format) {
             if (!modalLabel_.empty()) {
                 modalLabel_.pop_back();
             }
@@ -1640,7 +2040,8 @@ UiCursor PartitionView::GetDesiredCursor() const noexcept {
     if (!busy_ &&
         (modalKind_ == ModalKind::Split ||
          modalKind_ == ModalKind::Create ||
-         modalKind_ == ModalKind::Rename) &&
+         modalKind_ == ModalKind::Rename ||
+         modalKind_ == ModalKind::Format) &&
         hover_.kind == HitKind::ModalInputBox) {
         return UiCursor::IBeam;
     }
@@ -1666,6 +2067,10 @@ void PartitionView::Render(const UiResources& ui, const D2D1_RECT_F& bounds) {
     RenderToolbar(ui, m, en);
     RenderDiskMap(ui, m);
     RenderDetailsTable(ui, m);
+
+    if (ctxMenuOpen_) {
+        RenderContextMenu(ui, m);
+    }
 
     if (modalKind_ != ModalKind::None) {
         RenderModal(ui, m, bounds);
@@ -1829,34 +2234,15 @@ void PartitionView::RenderToolbar(const UiResources& ui,
     draw::DrawLine(ui, m.toolbarDividerX, m.toolbarCard.top + 11.0f,
                    m.toolbarDividerX, m.toolbarCard.bottom - 11.0f, Theme::DIVIDER_SOFT, 1.0f);
 
-    // Right Operation Group
-    drawToolBtn(m.btnSplitOrCreate,
-                en.isCreateMode ? L"Tạo mới" : L"Chia ổ đĩa",
-                HitKind::BtnSplitOrCreate,
-                en.canSplitOrCreate,
-                false,
-                [&](const D2D1_RECT_F& r, const D2D1_COLOR_F& c) {
-                    if (en.isCreateMode) {
-                        DrawPlusIcon(ui, r, c, roundStrokeStyle_);
-                    } else {
-                        DrawSplitIcon(ui, r, c, roundStrokeStyle_);
-                    }
-                });
-
-    drawToolBtn(m.btnMerge, L"Gộp ổ đĩa", HitKind::BtnMerge, en.canMerge, false,
-                [&](const D2D1_RECT_F& r, const D2D1_COLOR_F& c) {
-                    DrawMergeIcon(ui, r, c, roundStrokeStyle_);
-                });
-
-    drawToolBtn(m.btnRename, L"Đổi nhãn", HitKind::BtnRename, en.canRename, false,
-                [&](const D2D1_RECT_F& r, const D2D1_COLOR_F& c) {
-                    DrawTagIcon(ui, r, c, roundStrokeStyle_);
-                });
-
-    drawToolBtn(m.btnCleanTrim, L"Dọn & TRIM", HitKind::BtnCleanTrim, en.canCleanTrim, false,
-                [&](const D2D1_RECT_F& r, const D2D1_COLOR_F& c) {
-                    icons::DrawSparkleMini(ui, r, c);
-                });
+    // Right: subtle hint text + single clean "Làm mới" button
+    draw::DrawTextEllipsis(
+        ui,
+        L"Nhấp chuột phải vào ổ đĩa / phân vùng để mở đầy đủ chức năng",
+        ui.fontSmall,
+        D2D1::RectF(m.btnApply.right + 16.0f, m.toolbarCard.top, m.toolbarDividerX - 10.0f, m.toolbarCard.bottom),
+        Theme::TEXT_MUTED,
+        DWRITE_TEXT_ALIGNMENT_TRAILING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
     drawToolBtn(m.btnRescan, L"Làm mới", HitKind::BtnRescan, en.canRescan, false,
                 [&](const D2D1_RECT_F& r, const D2D1_COLOR_F& c) {
@@ -1925,6 +2311,15 @@ void PartitionView::RenderDiskMap(const UiResources& ui, const LayoutMetrics& m)
                       Theme::BADGE_SYS_BG, Theme::BORDER_DEFAULT, Theme::BADGE_SYS_TEXT);
         drawRightPill(previewDisk_.busType,
                       Theme::ACCENT_SOFT_BG, Theme::BORDER_DEFAULT, Theme::ACCENT_TEXT);
+        {
+            const std::wstring healthTxt = previewDisk_.healthStatus.empty() ? L"Tốt" : previewDisk_.healthStatus;
+            const bool healthOk = (healthTxt.find(L"Tốt") != std::wstring::npos);
+            const std::wstring smartLabel = L"S.M.A.R.T.: " + healthTxt;
+            drawRightPill(smartLabel,
+                          healthOk ? Theme::STATUS_OK_BG : Theme::STATUS_WARN_BG,
+                          healthOk ? Theme::BTN_OK_BORDER : Theme::VSS_BADGE_BORDER,
+                          healthOk ? Theme::STATUS_OK : Theme::STATUS_WARN);
+        }
         titleMaxRight = (std::max)(iconBox.right + 120.0f, rx - 8.0f);
     }
 
@@ -2266,10 +2661,15 @@ void PartitionView::RenderDetailsTable(const UiResources& ui, const LayoutMetric
             stFg = Theme::TEXT_SECONDARY;
         }
 
+        const bool show4kBadge = (seg.role != PartitionRole::Unallocated && !seg.isPendingPreview);
+        const std::wstring alignTxt = seg.is4kAligned ? L"4K" : L"Lệch 4K";
+        const float alignW = show4kBadge ? (seg.is4kAligned ? 32.0f : 58.0f) : 0.0f;
+        const float availRoleW = (std::max)(60.0f, (cEnd - c4) - (show4kBadge ? (alignW + 6.0f) : 0.0f));
+
         const bool hasIcon =
             seg.isLocked || PartitionSafetyGuard::IsProtectedRole(seg.role) || seg.role == PartitionRole::OS;
         const float textW = draw::MeasureTextWidth(ui, statusTxt, ui.fontBadge, 240.0f);
-        const float pillW = (std::min)(cEnd - c4, textW + (hasIcon ? 32.0f : 18.0f));
+        const float pillW = (std::min)(availRoleW, textW + (hasIcon ? 32.0f : 18.0f));
         const D2D1_RECT_F pillR = D2D1::RectF(c4, rowTop + 11.0f, c4 + pillW, rowTop + 35.0f);
         draw::FillRoundRect(ui, pillR, 12.0f, stBg);
         draw::DrawRoundRect(ui, pillR, 12.0f, stBd, 1.0f);
@@ -2293,6 +2693,19 @@ void PartitionView::RenderDetailsTable(const UiResources& ui, const LayoutMetric
             stFg,
             DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+        if (show4kBadge && pillR.right + 6.0f + alignW <= cEnd + 1.0f) {
+            const D2D1_RECT_F aRect = D2D1::RectF(
+                pillR.right + 6.0f, rowTop + 12.0f, pillR.right + 6.0f + alignW, rowTop + 34.0f);
+            draw::DrawPastelBadge(
+                ui,
+                aRect,
+                alignTxt,
+                seg.is4kAligned ? Theme::STATUS_OK_BG : Theme::STATUS_WARN_BG,
+                seg.is4kAligned ? Theme::BTN_OK_BORDER : Theme::VSS_BADGE_BORDER,
+                seg.is4kAligned ? Theme::STATUS_OK : Theme::STATUS_WARN,
+                10.0f);
+        }
     }
 
     // Thin scrollbar thumb if scrollable
@@ -2312,6 +2725,72 @@ void PartitionView::RenderDetailsTable(const UiResources& ui, const LayoutMetric
     }
 
     ui.rt->PopAxisAlignedClip();
+}
+
+void PartitionView::RenderContextMenu(const UiResources& ui, const LayoutMetrics& m) const {
+    if (!ctxMenuOpen_ || !hasDisk_ || selectedSegIdx_ >= previewDisk_.segments.size()) {
+        return;
+    }
+
+    DrawCardShadowAndSurface(ui, brCardBg_, m.ctxMenuRect, 11.0f);
+    draw::DrawRoundRect(ui, m.ctxMenuRect, 11.0f, Theme::BORDER_ACTIVE, 1.0f);
+
+    const PartitionSegment& seg = previewDisk_.segments[selectedSegIdx_];
+    const auto caps = PartitionEngine::QueryPartitionAdvancedCaps(previewDisk_, seg);
+    const auto items = BuildCtxMenuEntries(previewDisk_, seg, caps);
+
+    for (int i = 0; i < kContextMenuItemCount; ++i) {
+        const auto idx = static_cast<size_t>(i);
+        const CtxMenuEntry& it = items[idx];
+        const D2D1_RECT_F& r = m.ctxItemRects[idx];
+
+        if (it.sepBefore) {
+            draw::DrawLine(ui, m.ctxMenuRect.left + 10.0f, r.top - 0.5f,
+                           m.ctxMenuRect.right - 10.0f, r.top - 0.5f, Theme::DIVIDER_SOFT, 1.0f);
+        }
+
+        if (it.isHeader) {
+            draw::DrawTextEllipsis(
+                ui,
+                it.label,
+                fontMicro105_ ? fontMicro105_ : ui.fontBadge,
+                D2D1::RectF(r.left + 10.0f, r.top + 2.0f, r.right - 10.0f, r.bottom),
+                Theme::TEXT_MUTED,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            continue;
+        }
+
+        const bool hov = it.enabled && (hover_.kind == HitKind::CtxMenuItem && hover_.index == i);
+        if (hov) {
+            draw::FillRoundRect(ui, r, 7.0f, it.danger ? Theme::RISK_DANGER_BG : Theme::ACCENT_SOFT_BG);
+        }
+
+        const D2D1_COLOR_F fg = !it.enabled
+                                    ? Theme::TEXT_MUTED
+                                    : (it.danger ? Theme::RISK_DANGER_TEXT
+                                                 : (hov ? Theme::ACCENT_TEXT : Theme::TEXT_PRIMARY));
+        const bool showDisabledNote = (!it.enabled && !it.reason.empty());
+        const float labelRight = showDisabledNote ? (r.right - 118.0f) : (r.right - 10.0f);
+        draw::DrawTextEllipsis(
+            ui,
+            it.label,
+            fontRow125Med_ ? fontRow125Med_ : ui.fontSmall,
+            D2D1::RectF(r.left + 10.0f, r.top, labelRight, r.bottom),
+            fg,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        if (showDisabledNote) {
+            draw::DrawTextEllipsis(
+                ui,
+                it.reason,
+                fontMicro105_ ? fontMicro105_ : ui.fontBadge,
+                D2D1::RectF(labelRight + 4.0f, r.top, r.right - 8.0f, r.bottom),
+                Theme::TEXT_MUTED,
+                DWRITE_TEXT_ALIGNMENT_TRAILING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        }
+    }
 }
 
 void PartitionView::RenderModal(const UiResources& ui,
@@ -2350,6 +2829,20 @@ void PartitionView::RenderModal(const UiResources& ui,
             title = L"Xác nhận áp dụng (" + std::to_wstring(queue_.Size()) + L" thao tác)";
             confirmText = L"Áp dụng ngay (" + std::to_wstring(queue_.Size()) + L")";
             break;
+        case ModalKind::Format:
+            title = L"Định dạng an toàn ổ " +
+                    (modalTargetDrive_ ? (std::wstring(1, modalTargetDrive_) + L":") : (L"#" + std::to_wstring(modalTargetPartNum_)));
+            confirmText = L"Xác nhận định dạng";
+            break;
+        case ModalKind::ChangeLetter:
+            title = L"Đổi ký tự ổ đĩa " +
+                    (modalTargetDrive_ ? (std::wstring(1, modalTargetDrive_) + L":") : L"");
+            confirmText = L"Đổi ký tự ngay";
+            break;
+        case ModalKind::Properties:
+            title = L"Thuộc tính & 4K Alignment";
+            confirmText = L"Đóng";
+            break;
         case ModalKind::None:
             return;
     }
@@ -2366,6 +2859,10 @@ void PartitionView::RenderModal(const UiResources& ui,
         DrawMergeIcon(ui, hIcon, Theme::ICON_STROKE, roundStrokeStyle_);
     } else if (modalKind_ == ModalKind::Rename) {
         DrawTagIcon(ui, hIcon, Theme::ICON_STROKE, roundStrokeStyle_);
+    } else if (modalKind_ == ModalKind::Format) {
+        icons::DrawWarnTriangleMini(ui, hIcon, Theme::RISK_DANGER_TEXT);
+    } else if (modalKind_ == ModalKind::ChangeLetter || modalKind_ == ModalKind::Properties) {
+        DrawDiskDriveIcon(ui, hIcon, Theme::ICON_STROKE, roundStrokeStyle_);
     } else {
         icons::DrawWarnTriangleMini(ui, hIcon, Theme::STATUS_WARN);
     }
@@ -2694,18 +3191,121 @@ void PartitionView::RenderModal(const UiResources& ui,
             DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
             true);
+    } else if (modalKind_ == ModalKind::Format) {
+        // Explicit bold data-loss warning banner
+        const D2D1_RECT_F warnBox = D2D1::RectF(
+            m.modalCard.left + 22.0f, m.modalCard.top + 64.0f,
+            m.modalCard.right - 22.0f, m.modalCard.top + 118.0f);
+        draw::FillRoundRect(ui, warnBox, 10.0f, Theme::RISK_DANGER_BG);
+        draw::DrawRoundRect(ui, warnBox, 10.0f, Theme::RISK_DANGER_BORDER, 1.3f);
+        draw::DrawTextClipped(
+            ui,
+            L"CẢNH BÁO MẤT DỮ LIỆU: Toàn bộ tệp trên phân vùng này sẽ bị XÓA SẠCH khi định dạng nhanh. Sora Utility đã khóa cứng ổ OS/EFI/Recovery.",
+            fontBtn12Semi_ ? fontBtn12Semi_ : ui.fontSmall,
+            D2D1::RectF(warnBox.left + 14.0f, warnBox.top + 6.0f, warnBox.right - 14.0f, warnBox.bottom - 6.0f),
+            Theme::RISK_DANGER_TEXT,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            true);
+
+        draw::DrawTextClipped(
+            ui, L"Chọn hệ thống tệp:", ui.fontBadge,
+            D2D1::RectF(m.modalCard.left + 22.0f, m.modalFsChipRects[0].top - 20.0f, m.modalCard.right - 22.0f, m.modalFsChipRects[0].top - 2.0f),
+            Theme::TEXT_SECONDARY, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        for (int i = 0; i < kQuickChipCount; ++i) {
+            const D2D1_RECT_F& fr = m.modalFsChipRects[static_cast<size_t>(i)];
+            const bool active = (modalFormatFs_ == kFormatFsChips[static_cast<size_t>(i)]);
+            const bool hov = (hover_.kind == HitKind::ModalFsChip && hover_.index == i);
+            draw::FillRoundRect(ui, fr, 8.0f,
+                                active ? Theme::ACCENT_SOFT_BG : (hov ? Theme::BG_SURFACE_HOVER : Theme::BG_SURFACE_SUBTLE));
+            draw::DrawRoundRect(ui, fr, 8.0f, active ? Theme::ACCENT_PRIMARY : Theme::BORDER_DEFAULT, active ? 1.5f : 1.0f);
+            draw::DrawTextClipped(
+                ui, kFormatFsChips[static_cast<size_t>(i)], fontBtn12Semi_ ? fontBtn12Semi_ : ui.fontBadge,
+                fr, active ? Theme::ACCENT_TEXT : Theme::TEXT_PRIMARY,
+                DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        }
+
+        renderLabelInputAndChips(L"Nhãn phân vùng sau khi định dạng:");
+    } else if (modalKind_ == ModalKind::ChangeLetter) {
+        const std::wstring curStr = modalTargetDrive_
+                                        ? (L"Ký tự hiện tại: " + std::wstring(1, modalTargetDrive_) + L":   →   Mới: " +
+                                           (modalDriveLetter_ ? (std::wstring(1, modalDriveLetter_) + L":") : L"—"))
+                                        : L"Không có ký tự hiện tại";
+        draw::DrawTextEllipsis(
+            ui, curStr, fontCardHead14Bold_ ? fontCardHead14Bold_ : ui.fontBody,
+            D2D1::RectF(m.modalCard.left + 22.0f, m.modalCard.top + 64.0f, m.modalCard.right - 22.0f, m.modalCard.top + 92.0f),
+            Theme::TEXT_PRIMARY, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+        draw::DrawTextClipped(
+            ui, L"Chọn ký tự ổ đĩa trống (D–Z):", ui.fontBadge,
+            D2D1::RectF(m.modalCard.left + 22.0f, m.modalCard.top + 102.0f, m.modalCard.right - 22.0f, m.modalCard.top + 120.0f),
+            Theme::TEXT_SECONDARY, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+        for (int i = 0; i < m.modalLetterCount; ++i) {
+            const auto idx = static_cast<size_t>(i);
+            const D2D1_RECT_F& lr = m.modalLetterRects[idx];
+            const wchar_t ch = modalAvailLetters_[idx];
+            const bool active = (ch == modalDriveLetter_);
+            const bool hov = (hover_.kind == HitKind::ModalLetterPill && hover_.index == i);
+            draw::FillRoundRect(ui, lr, 7.0f,
+                                active ? Theme::ACCENT_SOFT_BG : (hov ? Theme::BG_SURFACE_HOVER : Theme::BG_SURFACE_SUBTLE));
+            draw::DrawRoundRect(ui, lr, 7.0f, active ? Theme::ACCENT_PRIMARY : Theme::BORDER_DEFAULT, active ? 1.4f : 1.0f);
+            draw::DrawTextClipped(ui, std::wstring(1, ch) + L":", fontBtn12Semi_ ? fontBtn12Semi_ : ui.fontBadge,
+                                  lr, active ? Theme::ACCENT_TEXT : Theme::TEXT_PRIMARY,
+                                  DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        }
+
+        const D2D1_RECT_F noteR = D2D1::RectF(
+            m.modalCard.left + 22.0f, m.modalCard.top + 168.0f, m.modalCard.right - 22.0f, m.modalCard.top + 200.0f);
+        draw::FillRoundRect(ui, noteR, 8.0f, Theme::STATUS_WARN_BG);
+        draw::DrawTextEllipsis(
+            ui, L"Lưu ý: Các lối tắt/ứng dụng trỏ cứng tới ký tự cũ có thể cần cập nhật lại đường dẫn.",
+            ui.fontSmall, D2D1::RectF(noteR.left + 10.0f, noteR.top, noteR.right - 10.0f, noteR.bottom),
+            Theme::STATUS_WARN, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    } else if (modalKind_ == ModalKind::Properties) {
+        const PartitionSegment& ps = modalPropsSeg_;
+        const std::array<std::pair<std::wstring, std::wstring>, 7> rows = {{
+            {L"Ổ đĩa vật lý", L"Disk " + std::to_wstring(previewDisk_.diskIndex) + L" • " + previewDisk_.model},
+            {L"Giao tiếp / Kiểu", previewDisk_.busType + L" • " + previewDisk_.mediaType + L" • " + previewDisk_.partitionStyle},
+            {L"S.M.A.R.T.", previewDisk_.healthStatus.empty() ? L"Tốt" : previewDisk_.healthStatus},
+            {L"Phân vùng / Nhãn", SegmentDisplayName(ps) + L" (#" + std::to_wstring(ps.partitionNumber) + L")"},
+            {L"Hệ thống tệp / Cỡ", (ps.fileSystem.empty() ? L"RAW" : ps.fileSystem) + L" • " + PartitionEngine::FormatBytesHuman(ps.sizeBytes)},
+            {L"Offset / 4K Alignment", std::to_wstring(ps.offsetBytes) + L" B — " +
+                                       (ps.is4kAligned ? L"Đã căn chỉnh chuẩn 4K" : L"Lệch 4K (offset % 4096 != 0)")},
+            {L"Hỗ trợ TRIM", ps.supportsTrim ? L"Có (SSD TRIM được báo bởi thiết bị)" : L"Không / Chưa xác định"},
+        }};
+
+        float ry = m.modalCard.top + 66.0f;
+        for (const auto& [k, v] : rows) {
+            const D2D1_RECT_F rowR = D2D1::RectF(m.modalCard.left + 22.0f, ry, m.modalCard.right - 22.0f, ry + 26.0f);
+            draw::FillRoundRect(ui, rowR, 6.0f, Theme::BG_CARD_TINT);
+            draw::DrawTextClipped(ui, k, ui.fontBadge,
+                                  D2D1::RectF(rowR.left + 10.0f, rowR.top, rowR.left + 148.0f, rowR.bottom),
+                                  Theme::TEXT_SECONDARY, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            const bool isAlignWarn = (k == L"Offset / 4K Alignment" && !ps.is4kAligned);
+            draw::DrawTextEllipsis(ui, v, fontBtn12Semi_ ? fontBtn12Semi_ : ui.fontSmall,
+                                   D2D1::RectF(rowR.left + 150.0f, rowR.top, rowR.right - 10.0f, rowR.bottom),
+                                   isAlignWarn ? Theme::STATUS_WARN : Theme::TEXT_PRIMARY,
+                                   DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            ry += 29.0f;
+        }
     }
 
     // Footer Buttons: Cancel + Primary Confirm
-    draw::DrawSecondaryButton(
-        ui,
-        m.modalCancelBtn,
-        L"Hủy",
-        hover_.kind == HitKind::ModalCancel,
-        pressed_.kind == HitKind::ModalCancel,
-        9.0f);
+    if (modalKind_ != ModalKind::Properties) {
+        draw::DrawSecondaryButton(
+            ui,
+            m.modalCancelBtn,
+            L"Hủy",
+            hover_.kind == HitKind::ModalCancel,
+            pressed_.kind == HitKind::ModalCancel,
+            9.0f);
+    }
 
-    const bool confirmEnabled = !busy_ && (modalKind_ != ModalKind::Rename || IsRenameLabelValid());
+    const bool confirmEnabled =
+        !busy_ &&
+        (modalKind_ != ModalKind::Rename || IsRenameLabelValid()) &&
+        (modalKind_ != ModalKind::ChangeLetter || modalDriveLetter_ != 0);
     const bool confHov = confirmEnabled && (hover_.kind == HitKind::ModalConfirm);
     const bool confPrs = confirmEnabled && (pressed_.kind == HitKind::ModalConfirm);
     if (confirmEnabled) {

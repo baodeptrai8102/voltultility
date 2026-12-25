@@ -113,18 +113,18 @@ void PopulateLayerStatuses(HyperCoreState& st) {
 
     const int lvl = static_cast<int>(st.tier);
     st.layers[0].applied = true;
-    st.layers[0].detail = (lvl >= 2) ? L"BCD TSC Enhanced • Timer 0.5ms" : L"MMCSS & NTFS chuẩn";
+    st.layers[0].detail = (lvl >= 2) ? L"BCD TSC Enhanced • Timer 0.5ms • Input Queue 64" : L"MMCSS Games • NTFS 8.3 & Prefetch tối ưu";
     st.layers[1].applied = (lvl >= 1);
-    st.layers[1].detail = (lvl >= 2) ? L"Hiệu năng cao • Bảo vệ pin DC • IDLEDISABLE=0"
+    st.layers[1].detail = (lvl >= 2) ? L"Hiệu năng cao • SystemResp 10% • IDLEDISABLE=0"
                                      : ((lvl >= 1) ? L"Win32Priority 0x26 • PowerThrottling OFF" : L"Mặc định");
     st.layers[2].applied = (lvl >= 1);
-    st.layers[2].detail = (lvl >= 1) ? L"SvcHost theo RAM thật • IoPageLock thích ứng" : L"Mặc định";
+    st.layers[2].detail = (lvl >= 1) ? L"SvcHost theo RAM thật • IoPageLock & NTFS Cache" : L"Mặc định";
     st.layers[3].applied = true;
-    st.layers[3].detail = (lvl >= 2) ? L"MPO OFF • DirectX Low-Latency • GPU Priority 8" : L"MMCSS GPU Priority 8 • GameDVR OFF";
+    st.layers[3].detail = (lvl >= 2) ? L"MPO OFF • TdrDelay 8s • Shader Cache & FSO" : L"MMCSS GPU Priority 8 • DWM Peek OFF";
     st.layers[4].applied = (lvl >= 1);
     st.layers[4].detail = (lvl >= 2) ? L"PCI MSI Mode • Không giới hạn mạng" : L"NetworkThrottling OFF";
     st.layers[5].applied = true;
-    st.layers[5].detail = (lvl >= 2) ? L"Cắt sâu dịch vụ nền thừa (bảo vệ lõi)" : L"Tắt dịch vụ đo đạc & báo lỗi nền";
+    st.layers[5].detail = (lvl >= 2) ? L"Cắt sâu dịch vụ nền & bảo trì tự động (an toàn lõi)" : L"Tắt Copilot, Edge chạy ngầm & báo lỗi nền";
 }
 
 } // namespace

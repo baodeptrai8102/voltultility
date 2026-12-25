@@ -2856,22 +2856,89 @@ void EnsureVssServicesReady() {
     }
 }
 
-bool TryCreateWindowsVssLayer2(const std::wstring& customName, uint32_t& outSeqNum) {
-    outSeqNum = 0;
-    if (gHybridCancel.load(std::memory_order_acquire)) {
-        return false;
+std::string EnsureRestorePrerequisitesHealed() {
+    std::string steps;
+    auto appendStep = [&](const char* s) {
+        if (!steps.empty()) {
+            steps += "; ";
+        }
+        steps += s;
+    };
+
+    auto ensureServiceReady = [&](SC_HANDLE scm, const wchar_t* svcName, bool startIfStopped, bool allowEnable) {
+        if (!scm) {
+            return;
+        }
+        ScopedServiceHandle svc(::OpenServiceW(
+            scm,
+            svcName,
+            SERVICE_QUERY_CONFIG | (allowEnable ? SERVICE_CHANGE_CONFIG : 0u) |
+                SERVICE_QUERY_STATUS | (startIfStopped ? SERVICE_START : 0u)));
+        if (!svc) {
+            return;
+        }
+
+        if (allowEnable) {
+            DWORD need = 0;
+            ::QueryServiceConfigW(svc.Get(), nullptr, 0, &need);
+            if (need > 0 && need <= 16384) {
+                std::vector<BYTE> cb(need, 0);
+                auto* cfg = reinterpret_cast<LPQUERY_SERVICE_CONFIGW>(cb.data());
+                if (::QueryServiceConfigW(svc.Get(), cfg, need, &need) && cfg->dwStartType == SERVICE_DISABLED) {
+                    const DWORD targetStart = EqualsIgnoreCaseW(svcName, L"RpcSs")
+                                                  ? SERVICE_AUTO_START
+                                                  : SERVICE_DEMAND_START;
+                    if (::ChangeServiceConfigW(
+                            svc.Get(), SERVICE_NO_CHANGE, targetStart, SERVICE_NO_CHANGE,
+                            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr)) {
+                        appendStep(("enabled:" + WideToUtf8(svcName)).c_str());
+                    }
+                }
+            }
+        }
+
+        if (startIfStopped) {
+            SERVICE_STATUS ss{};
+            if (::QueryServiceStatus(svc.Get(), &ss) && ss.dwCurrentState == SERVICE_STOPPED) {
+                if (::StartServiceW(svc.Get(), 0, nullptr)) {
+                    appendStep(("started:" + WideToUtf8(svcName)).c_str());
+                }
+            }
+        }
+    };
+
+    // 1. Safely ensure RpcSs is running (NEVER disable), VSS/swprv/SDRSVC/volsnap enabled & started,
+    //    and BITS/wuauserv enabled if disabled.
+    ScopedServiceHandle scm(::OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT));
+    if (scm) {
+        ensureServiceReady(scm.Get(), L"RpcSs", true, true);
+        ensureServiceReady(scm.Get(), L"VSS", true, true);
+        ensureServiceReady(scm.Get(), L"swprv", true, true);
+        ensureServiceReady(scm.Get(), L"SDRSVC", true, true);
+        ensureServiceReady(scm.Get(), L"volsnap", true, true);
+        ensureServiceReady(scm.Get(), L"BITS", false, true);
+        ensureServiceReady(scm.Get(), L"wuauserv", false, true);
     }
 
-    EnsureVssServicesReady();
+    // 2. Verify WMI repository; salvage ONLY if inconsistent (exitCode != 0).
+    const std::wstring winmgmt = GetSystem32Tool(L"wbem\\winmgmt.exe");
+    DWORD wmiExit = 0;
+    if (ToolRunner::RunSilent(winmgmt, L"/verifyrepository", 8000, nullptr, &wmiExit, &gHybridCancel)) {
+        if (wmiExit != 0 && !gHybridCancel.load(std::memory_order_acquire)) {
+            DWORD salvageExit = 1;
+            ToolRunner::RunSilent(winmgmt, L"/salvagerepository", 15000, nullptr, &salvageExit, &gHybridCancel);
+            appendStep(salvageExit == 0 ? "wmi:salvaged_ok" : "wmi:salvage_attempted");
+        } else {
+            appendStep("wmi:consistent");
+        }
+    }
 
-    // Remove 24h restore point creation cooldown
+    // 3. Ensure SystemRestore policy / Shadow Storage is ready on C:.
     WriteRegDword64(
         HKEY_LOCAL_MACHINE,
         L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\SystemRestore",
         L"SystemRestorePointCreationFrequency",
         0U);
-
-    // Clear DisableSR policy if set
     DWORD disableSr = 0;
     if (ReadRegDword64(
             HKEY_LOCAL_MACHINE,
@@ -2884,24 +2951,14 @@ bool TryCreateWindowsVssLayer2(const std::wstring& customName, uint32_t& outSeqN
             L"SOFTWARE\\Policies\\Microsoft\\Windows NT\\SystemRestore",
             L"DisableSR",
             0U);
+        appendStep("sr:policy_cleared");
     }
 
-    // Verify WMI repository silently; salvage ONLY if exitCode != 0
-    DWORD wmiExit = 0;
-    const std::wstring winmgmt = GetSystem32Tool(L"wbem\\winmgmt.exe");
-    ToolRunner::RunSilent(winmgmt, L"/verifyrepository", 8000, nullptr, &wmiExit, &gHybridCancel);
-    if (wmiExit != 0 && !gHybridCancel.load(std::memory_order_acquire)) {
-        ToolRunner::RunSilent(winmgmt, L"/salvagerepository", 15000, nullptr, nullptr, &gHybridCancel);
-    }
-
-    // Ensure System Protection is enabled on C: (at least 5% if not yet configured)
-    DWORD srEnabled = 0;
-    const bool hasRps = ReadRegDword64(
-        HKEY_LOCAL_MACHINE,
-        L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\SystemRestore",
-        L"RPSessionInterval",
-        srEnabled);
-    if (!hasRps || srEnabled == 0) {
+    const std::wstring vssadmin = GetSystem32Tool(L"vssadmin.exe");
+    std::string shadowOut;
+    DWORD shadowExit = 1;
+    ToolRunner::RunSilent(vssadmin, L"list shadowstorage /for=C:", 8000, &shadowOut, &shadowExit, &gHybridCancel);
+    if (shadowExit != 0 || shadowOut.empty()) {
         ToolRunner::RunSilent(
             GetSystem32Tool(L"WindowsPowerShell\\v1.0\\powershell.exe"),
             L"-NoProfile -NonInteractive -WindowStyle Hidden -Command \"Enable-ComputerRestore -Drive 'C:\\' -ErrorAction SilentlyContinue\"",
@@ -2910,12 +2967,25 @@ bool TryCreateWindowsVssLayer2(const std::wstring& customName, uint32_t& outSeqN
             nullptr,
             &gHybridCancel);
         ToolRunner::RunSilent(
-            GetSystem32Tool(L"vssadmin.exe"),
+            vssadmin,
             L"resize shadowstorage /for=C: /on=C: /maxsize=5%",
             8000,
             nullptr,
             nullptr,
             &gHybridCancel);
+        appendStep("shadowstorage:initialized_5pct");
+    } else {
+        appendStep("shadowstorage:ready");
+    }
+
+    BackupManager::Instance().RecordChange("hybrid_vss_self_heal", "restore", steps, true);
+    return steps;
+}
+
+bool TryCreateWindowsVssLayer2Once(const std::wstring& customName, uint32_t& outSeqNum) {
+    outSeqNum = 0;
+    if (gHybridCancel.load(std::memory_order_acquire)) {
+        return false;
     }
 
     ScopedLibrary srLib(L"srclient.dll");
@@ -2957,6 +3027,67 @@ bool TryCreateWindowsVssLayer2(const std::wstring& customName, uint32_t& outSeqN
 
     outSeqNum = static_cast<uint32_t>(seq);
     return outSeqNum > 0;
+}
+
+bool TryCreateWindowsVssLayer2(const std::wstring& customName, uint32_t& outSeqNum) {
+    outSeqNum = 0;
+    if (gHybridCancel.load(std::memory_order_acquire)) {
+        return false;
+    }
+
+    EnsureVssServicesReady();
+
+    // Remove 24h restore point creation cooldown
+    WriteRegDword64(
+        HKEY_LOCAL_MACHINE,
+        L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\SystemRestore",
+        L"SystemRestorePointCreationFrequency",
+        0U);
+
+    // Clear DisableSR policy if set
+    DWORD disableSr = 0;
+    if (ReadRegDword64(
+            HKEY_LOCAL_MACHINE,
+            L"SOFTWARE\\Policies\\Microsoft\\Windows NT\\SystemRestore",
+            L"DisableSR",
+            disableSr) &&
+        disableSr != 0U) {
+        WriteRegDword64(
+            HKEY_LOCAL_MACHINE,
+            L"SOFTWARE\\Policies\\Microsoft\\Windows NT\\SystemRestore",
+            L"DisableSR",
+            0U);
+    }
+
+    // Attempt 1
+    if (TryCreateWindowsVssLayer2Once(customName, outSeqNum)) {
+        return true;
+    }
+    if (gHybridCancel.load(std::memory_order_acquire)) {
+        return false;
+    }
+
+    // Initial VSS operation failed -> Auto Self-Heal & Retry ONCE cleanly
+    const std::string healSteps = EnsureRestorePrerequisitesHealed();
+    BackupManager::Instance().LogError(
+        "VoltHybridVss",
+        "TryCreateWindowsVssLayer2",
+        ERROR_RETRY,
+        "Initial VSS create failed; self-heal ran (" + healSteps + ") — retrying once");
+
+    if (TryCreateWindowsVssLayer2Once(customName, outSeqNum)) {
+        BackupManager::Instance().RecordChange(
+            "hybrid_vss_create_retry_ok", "restore", "seq=" + std::to_string(outSeqNum), true);
+        return true;
+    }
+
+    // Native Windows VSS is stripped or unavailable; caller falls back cleanly to VOLT App Vault (SHA-256 verified)
+    BackupManager::Instance().LogError(
+        "VoltHybridVss",
+        "TryCreateWindowsVssLayer2",
+        ERROR_SERVICE_NOT_ACTIVE,
+        "Native Windows VSS unavailable after self-heal retry; falling back cleanly to VOLT App Vault");
+    return false;
 }
 
 bool TryRemoveWindowsVssPoint(uint32_t seqNum) noexcept {
@@ -3791,7 +3922,7 @@ HybridOpResult VoltHybridVssEngine::CreateBackupSync(const std::wstring& customN
                       ? L"Cảnh báo: xác minh sau khi tạo bản sao lưu chưa đạt toàn vẹn."
                       : (vssOk
                              ? L"Đã tạo điểm khôi phục kép Sora + VSS thành công (SHA-256 hợp lệ)!"
-                             : L"Đã tạo bản sao lưu Sora App đầy đủ 8 phân hệ (SHA-256 hợp lệ)!");
+                             : L"Windows VSS không khả dụng/bị lược bỏ — đã tự động lưu an toàn vào kho Sora App Vault đủ 8 phân hệ (SHA-256 hợp lệ)!");
 
     BackupManager::Instance().RecordChange(
         "hybrid_vss_create",
@@ -4039,11 +4170,38 @@ HybridOpResult VoltHybridVssEngine::RestoreBackupSync(const HybridRestorePoint& 
             bcdBinaryValid);
     }
 
-    // Step 8: Post-Restore Self-Verification + Write config/last_restore_verify.log
+    // Step 8: Post-Restore Self-Verification + Auto Self-Heal & Retry ONCE if any check fails
     EmitProgress(onProgress, 94, 8, 8, L"8/8 Đang xác minh 100% trạng thái sau khôi phục...");
     int verified = 0;
     int failed = 0;
     RunPostRestoreVerification(target.id, mode, appliedSamples, verified, failed);
+
+    if (failed > 0 && !gHybridCancel.load(std::memory_order_acquire)) {
+        EmitProgress(onProgress, 96, 8, 8, L"Đang tự phục hồi dịch vụ VSS/WMI và thử lại khôi phục...");
+        const std::string healSteps = EnsureRestorePrerequisitesHealed();
+        BackupManager::Instance().LogError(
+            "VoltHybridVss",
+            "RestoreBackupSync",
+            ERROR_RETRY,
+            "Initial restore verification had " + std::to_string(failed) +
+                " failed check(s); self-heal ran (" + healSteps + ") — retrying once");
+
+        appliedSamples.clear();
+        RestoreRegistryFromSnapshot(snapDir + L"\\01_registry.json", appliedSamples);
+        RestoreHostsFromSnapshot(snapDir + L"\\03_hosts.bak");
+        RestorePowerFromSnapshot(snapDir + L"\\04_power_scheme.pow", snapDir + L"\\04_power_meta.json");
+        RestoreTasksFromSnapshot(snapDir + L"\\06_tasks.json");
+        RestoreNetworkDnsFromSnapshot(snapDir + L"\\07_network_dns.json", hw);
+        RestoreServicesFromSnapshot(snapDir + L"\\02_services.json", isFull);
+        if (isFull) {
+            RestoreKernelMiscFromSnapshot(
+                snapDir + L"\\05_bcd_store.bcd",
+                snapDir + L"\\05_bcd_enum.txt",
+                snapDir + L"\\08_kernel_misc.json",
+                bcdBinaryValid);
+        }
+        RunPostRestoreVerification(target.id, mode, appliedSamples, verified, failed);
+    }
 
     res.snapshotId = target.id;
     res.winVssSeqNum = target.winVssSeqNum;

@@ -1294,6 +1294,161 @@ std::vector<TweakDef> BuildOverviewTweaks() {
         });
     list.back().addedInVersion = "3.1";
 
+    // 76. ov_core_shake_minimize_off (Disable Aero Shake minimize gesture)
+    AddTweak(list,
+        "ov_core_shake_minimize_off",
+        L"Tắt cử chỉ lắc cửa sổ để thu nhỏ ứng dụng",
+        L"Ngăn thao tác kéo nhanh cửa sổ vô tình thu nhỏ toàn bộ các ứng dụng khác đang mở.",
+        TweakSubGroup::Core, TweakRisk::Safe, false, false, IconType::Layout,
+        {
+            MakeRegDword(HKEY_CURRENT_USER, kExplorerAdvKey, L"DisallowShaking", 1, 0, true),
+        });
+
+    // 77. ov_core_shortcut_resolve_off (Disable slow shortcut tracking & network resolve)
+    AddTweak(list,
+        "ov_core_shortcut_resolve_off",
+        L"Tắt dò tìm lối tắt cũ và đường dẫn mạng chậm",
+        L"Giúp File Explorer mở thư mục chứa lối tắt nhanh hơn bằng cách bỏ kiểm tra đích mạng mất kết nối.",
+        TweakSubGroup::Core, TweakRisk::Safe, false, false, IconType::Search,
+        {
+            MakeRegDword(HKEY_CURRENT_USER, kExplorerPolicyKey, L"NoResolveTrack", 1, 0, false),
+            MakeRegDword(HKEY_CURRENT_USER, kExplorerPolicyKey, L"NoResolveSearch", 1, 0, false),
+            MakeRegDword(HKEY_CURRENT_USER, kExplorerPolicyKey, L"LinkResolveIgnoreLinkInfo", 1, 0, false),
+        });
+
+    // 78. ov_priv_settings_suggestions_off (Disable soft landing tips & extra Windows suggestions)
+    AddTweak(list,
+        "ov_priv_settings_suggestions_off",
+        L"Tắt gợi ý tính năng mới và nhắc nhở cài đặt",
+        L"Ẩn các thông báo gợi ý ứng dụng, mẹo làm quen và thẻ đề xuất định kỳ trong Cài đặt Windows.",
+        TweakSubGroup::Privacy, TweakRisk::Safe, false, false, IconType::EyeOff,
+        {
+            MakeRegDword(HKEY_CURRENT_USER, kCdmKey, L"SubscribedContent-338387Enabled", 0, 1, true),
+            MakeRegDword(HKEY_CURRENT_USER, kCdmKey, L"SubscribedContent-338388Enabled", 0, 1, true),
+            MakeRegDword(HKEY_CURRENT_USER, kCdmKey, L"SoftLandingEnabled", 0, 1, true),
+        });
+
+    // 79. ov_priv_recent_docs_off (Disable recent documents history tracking)
+    AddTweak(list,
+        "ov_priv_recent_docs_off",
+        L"Tắt ghi lịch sử tệp tin đã mở gần đây",
+        L"Giảm ghi nhật ký tệp cá nhân trên Explorer và menu Bắt đầu để giữ giao diện gọn và riêng tư.",
+        TweakSubGroup::Privacy, TweakRisk::Safe, false, false, IconType::BellOff,
+        {
+            MakeRegDword(HKEY_CURRENT_USER, kExplorerPolicyKey, L"NoRecentDocsHistory", 1, 0, false),
+            MakeRegDword(HKEY_CURRENT_USER, kExplorerAdvKey, L"Start_TrackDocs", 0, 1, true),
+        });
+
+    // 80. ov_core_taskbar_animations_off (Reduce taskbar button/peek redraw overhead)
+    AddTweak(list,
+        "ov_core_taskbar_animations_off",
+        L"Tắt hoạt ảnh nút và xem trước trên thanh tác vụ",
+        L"Loại bỏ độ trễ chuyển động nhỏ khi rê chuột hoặc thu phóng ứng dụng trên thanh tác vụ Windows.",
+        TweakSubGroup::Core, TweakRisk::Safe, false, false, IconType::Layout,
+        {
+            MakeRegDword(HKEY_CURRENT_USER, kExplorerAdvKey, L"TaskbarAnimations", 0, 1, true),
+            MakeRegDword(HKEY_CURRENT_USER, kExplorerAdvKey, L"ExtendedUIHoverTime", 10000, 400, true),
+        });
+
+    // 81. ov_core_web_search_bing_off (Disable Bing web search box queries in Start/Explorer)
+    AddTweak(list,
+        "ov_core_web_search_bing_off",
+        L"Tắt tìm kiếm web từ thanh tìm kiếm Start",
+        L"Chỉ tìm kiếm tệp và ứng dụng trên máy để tăng tốc mở menu Start và ngừng gửi truy vấn nền.",
+        TweakSubGroup::Core, TweakRisk::Safe, false, false, IconType::Search,
+        {
+            MakeRegDword(HKEY_CURRENT_USER, L"Software\\Policies\\Microsoft\\Windows\\Explorer", L"DisableSearchBoxSuggestions", 1, 0, false),
+            MakeRegDword(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Search", L"BingSearchEnabled", 0, 1, false),
+            MakeRegDword(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Search", L"CortanaConsent", 0, 1, false),
+        });
+
+    // 82. ov_priv_tailored_exp_off (Disable Tailored Experiences diagnostic data ads)
+    AddTweak(list,
+        "ov_priv_tailored_exp_off",
+        L"Tắt gợi ý cá nhân hóa dựa trên dữ liệu chẩn đoán",
+        L"Ngăn Windows sử dụng lịch sử sử dụng để hiển thị quảng cáo, mẹo và khuyến nghị trong hệ thống.",
+        TweakSubGroup::Privacy, TweakRisk::Safe, false, false, IconType::EyeOff,
+        {
+            MakeRegDword(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Privacy", L"TailoredExperiencesWithDiagnosticDataEnabled", 0, 1, true),
+            MakeRegDword(HKEY_CURRENT_USER, L"Software\\Policies\\Microsoft\\Windows\\CloudContent", L"DisableTailoredExperiencesWithDiagnosticData", 1, 0, false),
+        });
+
+    // 83. ov_priv_activity_upload_off (Stop Windows Activity History cloud sync)
+    AddTweak(list,
+        "ov_priv_activity_upload_off",
+        L"Tắt đồng bộ lịch sử hoạt động lên đám mây",
+        L"Giảm lưu lượng nền và bảo vệ quyền riêng tư bằng cách ngừng tải lên hoạt động ứng dụng.",
+        TweakSubGroup::Privacy, TweakRisk::Safe, false, false, IconType::Shield,
+        {
+            MakeRegDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Windows\\System", L"PublishUserActivities", 0, 1, false),
+            MakeRegDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Windows\\System", L"UploadUserActivities", 0, 1, false),
+        });
+
+    // 84. ov_priv_feedback_notif_off (Disable Windows Feedback Hub nag prompts)
+    AddTweak(list,
+        "ov_priv_feedback_notif_off",
+        L"Tắt nhắc nhở gửi phản hồi định kỳ của Windows",
+        L"Loại bỏ thông báo khảo sát đánh giá hệ thống không cần thiết trong lúc làm việc hoặc chơi game.",
+        TweakSubGroup::Privacy, TweakRisk::Safe, false, false, IconType::BellOff,
+        {
+            MakeRegDword(HKEY_CURRENT_USER, L"Software\\Microsoft\\Siuf\\Rules", L"NumberOfSIUFInPeriod", 0, 1, false),
+            MakeRegDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Windows\\DataCollection", L"DoNotShowFeedbackNotifications", 1, 0, false),
+        });
+
+    // 85. ov_apps_copilot_policy_off (Disable Windows Copilot taskbar & background host)
+    AddTweak(list,
+        "ov_apps_copilot_policy_off",
+        L"Tắt trợ lý Copilot chạy ngầm trên Windows",
+        L"Giải phóng RAM nền và tránh tải tiến trình web ẩn trên thanh tác vụ khi không sử dụng.",
+        TweakSubGroup::Apps, TweakRisk::Safe, false, false, IconType::Apps,
+        {
+            MakeRegDword(HKEY_CURRENT_USER, L"Software\\Policies\\Microsoft\\Windows\\WindowsCopilot", L"TurnOffWindowsCopilot", 1, 0, false),
+            MakeRegDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsCopilot", L"TurnOffWindowsCopilot", 1, 0, false),
+            MakeRegDword(HKEY_CURRENT_USER, kExplorerAdvKey, L"ShowCopilotButton", 0, 1, false),
+        });
+
+    // 86. ov_apps_edge_bg_boost_off (Disable Edge Startup Boost & background apps)
+    AddTweak(list,
+        "ov_apps_edge_bg_boost_off",
+        L"Tắt chế độ khởi động trước và chạy ngầm của Edge",
+        L"Ngăn trình duyệt Edge giữ tiến trình chạy ẩn sau khi đóng cửa sổ để dành RAM cho game.",
+        TweakSubGroup::Apps, TweakRisk::Safe, false, false, IconType::Globe,
+        {
+            MakeRegDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Edge", L"StartupBoostEnabled", 0, 1, false),
+            MakeRegDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Edge", L"BackgroundModeEnabled", 0, 1, false),
+        });
+
+    // 87. ov_lat_mouse_queue_64 (Optimize mouse input queue size for low-latency responsiveness)
+    AddTweak(list,
+        "ov_lat_mouse_queue_64",
+        L"Thu gọn hàng đợi dữ liệu chuột để phản hồi nhanh",
+        L"Giảm số gói dữ liệu chuột xếp hàng chờ xử lý giúp thao tác kéo tâm tức thì hơn trong game.",
+        TweakSubGroup::Latency, TweakRisk::Caution, true, true, IconType::Mouse,
+        {
+            MakeRegDword(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\mouclass\\Parameters", L"MouseDataQueueSize", 64, 100, false),
+        });
+
+    // 88. ov_lat_kbd_queue_64 (Optimize keyboard input queue size)
+    AddTweak(list,
+        "ov_lat_kbd_queue_64",
+        L"Thu gọn hàng đợi dữ liệu bàn phím giảm độ trễ",
+        L"Giảm độ trễ đệm phím khi nhấn tổ hợp phím nhanh; có hiệu lực sau khi khởi động lại máy.",
+        TweakSubGroup::Latency, TweakRisk::Caution, true, true, IconType::Sliders,
+        {
+            MakeRegDword(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\kbdclass\\Parameters", L"KeyboardDataQueueSize", 64, 100, false),
+        });
+
+    // 89. ov_svc_connected_devices_manual (Set CDPSvc / CDPUserSvc unnecessary discovery to manual)
+    AddTweak(list,
+        "ov_svc_connected_devices_manual",
+        L"Chuyển dịch vụ quảng bá thiết bị sang chạy khi cần",
+        L"Giảm tiến trình dò thiết bị phụ trong mạng nội bộ khi không dùng chia sẻ gần; giữ nguyên Wi-Fi lõi.",
+        TweakSubGroup::Services, TweakRisk::Caution, true, false, IconType::Globe,
+        {
+            MakeRegDword(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\CDPSvc", L"Start", 3, 2, false),
+            MakeRegDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Windows\\System", L"EnableCdp", 0, 1, false),
+        });
+
     ApplyWave53ClassificationToList(list);
     return list;
 }

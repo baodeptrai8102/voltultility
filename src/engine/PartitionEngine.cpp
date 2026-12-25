@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -35,6 +36,7 @@ constexpr uint32_t kMaxPhysicalDrives = 16;
 constexpr DWORD kDiskpartTimeoutMs = 120000;
 constexpr DWORD kTrimTimeoutMs = 120000;
 constexpr DWORD kHddOptimizeTimeoutMs = 180000;
+constexpr DWORD kChkdskTimeoutMs = 180000;
 constexpr int kMaxTempCleanDepth = 8;
 
 std::atomic<bool> sPartitionCancelRequested{false};
@@ -797,6 +799,55 @@ std::wstring QueryMediaType(HANDLE hDisk, STORAGE_BUS_TYPE busType, bool removab
         return L"USB";
     }
     return L"HDD";
+}
+
+bool QuerySupportsTrim(HANDLE hDisk, bool& outIoctlAnswered) noexcept {
+    outIoctlAnswered = false;
+    STORAGE_PROPERTY_QUERY query{};
+    query.PropertyId = StorageDeviceTrimProperty;
+    query.QueryType = PropertyStandardQuery;
+
+    DEVICE_TRIM_DESCRIPTOR trimDesc{};
+    DWORD bytesReturned = 0;
+    if (::DeviceIoControl(
+            hDisk,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            &query,
+            sizeof(query),
+            &trimDesc,
+            sizeof(trimDesc),
+            &bytesReturned,
+            nullptr) &&
+        bytesReturned >= sizeof(DEVICE_TRIM_DESCRIPTOR)) {
+        outIoctlAnswered = true;
+        return (trimDesc.TrimEnabled != FALSE);
+    }
+    return false;
+}
+
+bool IsSsdDiskInfo(const PhysicalDiskInfo& disk) noexcept {
+    return ::_wcsicmp(disk.mediaType.c_str(), L"SSD") == 0 ||
+           ::_wcsicmp(disk.busType.c_str(), L"NVMe") == 0;
+}
+
+std::wstring NormalizeAllowedFormatFs(const std::wstring& fsType) {
+    const std::wstring trimmed = TrimWide(fsType);
+    if (::_wcsicmp(trimmed.c_str(), L"NTFS") == 0) {
+        return L"NTFS";
+    }
+    if (::_wcsicmp(trimmed.c_str(), L"exFAT") == 0) {
+        return L"exFAT";
+    }
+    if (::_wcsicmp(trimmed.c_str(), L"FAT32") == 0) {
+        return L"FAT32";
+    }
+    return {};
+}
+
+bool IsSupportedCheckFs(const std::wstring& fsType) noexcept {
+    return ::_wcsicmp(fsType.c_str(), L"NTFS") == 0 ||
+           ::_wcsicmp(fsType.c_str(), L"exFAT") == 0 ||
+           ::_wcsicmp(fsType.c_str(), L"FAT32") == 0;
 }
 
 std::wstring QueryHealthStatus(HANDLE hDisk) {
@@ -1587,6 +1638,9 @@ std::vector<PhysicalDiskInfo> PartitionEngine::ScanDisksSync() {
         DiskDeviceProps devProps{};
         QueryStorageDeviceProperties(hDisk.Get(), diskIdx, devProps);
 
+        bool trimIoctlAnswered = false;
+        const bool diskSupportsTrim = QuerySupportsTrim(hDisk.Get(), trimIoctlAnswered);
+
         PhysicalDiskInfo disk{};
         disk.diskIndex = diskIdx;
         disk.model = devProps.model;
@@ -1595,6 +1649,8 @@ std::vector<PhysicalDiskInfo> PartitionEngine::ScanDisksSync() {
         disk.healthStatus = QueryHealthStatus(hDisk.Get());
         disk.totalBytes = totalBytes;
         disk.partitionStyle = L"RAW";
+        const bool effectiveTrimSupport =
+            trimIoctlAnswered ? diskSupportsTrim : false;
 
         std::vector<uint8_t> layoutBuf;
         uint64_t usableStart = 1024ULL * 1024ULL; // 1 MiB default alignment start
@@ -1656,6 +1712,8 @@ std::vector<PhysicalDiskInfo> PartitionEngine::ScanDisksSync() {
                 seg.roleText = L"Dữ liệu (Data)";
                 seg.isLocked = false;
                 seg.isPendingPreview = false;
+                seg.is4kAligned = (seg.offsetBytes % 4096ULL == 0ULL);
+                seg.supportsTrim = effectiveTrimSupport;
 
                 // Classify by GPT PartitionType GUID or MBR PartitionType byte
                 if (pe.PartitionStyle == PARTITION_STYLE_GPT) {
@@ -2499,6 +2557,548 @@ PartitionOpExecResult PartitionEngine::RunCleanAndTrimSync(wchar_t driveLetter, 
     out.success = true;
     out.message = msg.str();
     out.detail = Utf8ToWide(outSnippet);
+    return out;
+}
+
+PartitionAdvancedCaps PartitionEngine::QueryPartitionAdvancedCaps(
+    const PhysicalDiskInfo& disk,
+    const PartitionSegment& seg) {
+    PartitionAdvancedCaps caps{};
+    const bool isUnalloc = (seg.role == PartitionRole::Unallocated);
+    const bool isProtected = PartitionSafetyGuard::IsProtectedRole(seg.role);
+    const bool isOs = (seg.role == PartitionRole::OS);
+    const bool isData = (seg.role == PartitionRole::Data);
+    const bool isMounted = (NormalizeDriveLetter(seg.driveLetter) != 0);
+    const bool isSsd = IsSsdDiskInfo(disk);
+    const bool isUsb = (::_wcsicmp(disk.mediaType.c_str(), L"USB") == 0);
+    const bool isNtfs = IsNtfsFileSystem(seg.fileSystem);
+
+    // 1. Format (Data partitions ONLY)
+    if (seg.isPendingPreview) {
+        caps.canFormat = {false, L"Hãy áp dụng thay đổi đang chờ trước khi định dạng."};
+    } else if (isOs) {
+        caps.canFormat = {false, L"Khóa bảo vệ: Không thể định dạng ổ hệ điều hành."};
+    } else if (isProtected) {
+        caps.canFormat = {false, L"Khóa bảo vệ: Không thể định dạng phân vùng EFI/MSR/Recovery."};
+    } else if (isUnalloc) {
+        caps.canFormat = {false, L"Vùng trống — hãy dùng chức năng Tạo phân vùng mới."};
+    } else if (seg.isLocked) {
+        caps.canFormat = {false, L"Phân vùng đang được khóa bảo vệ an toàn."};
+    } else if (seg.partitionNumber == 0 && !isMounted) {
+        caps.canFormat = {false, L"Không xác định được số hiệu phân vùng."};
+    } else {
+        caps.canFormat = {true, L"Định dạng nhanh NTFS / exFAT / FAT32 (sẽ xóa sạch dữ liệu)."};
+    }
+
+    // 2. Change Drive Letter (Data partitions ONLY)
+    if (seg.isPendingPreview) {
+        caps.canChangeLetter = {false, L"Hãy áp dụng thay đổi đang chờ trước."};
+    } else if (isOs) {
+        caps.canChangeLetter = {false, L"Khóa bảo vệ: Không được đổi ký tự ổ hệ điều hành."};
+    } else if (isProtected) {
+        caps.canChangeLetter = {false, L"Không hỗ trợ đổi ký tự cho phân vùng EFI/MSR/Recovery."};
+    } else if (isUnalloc) {
+        caps.canChangeLetter = {false, L"Vùng trống chưa có phân vùng để gắn ký tự."};
+    } else if (seg.isLocked) {
+        caps.canChangeLetter = {false, L"Phân vùng đang được khóa bảo vệ an toàn."};
+    } else if (!isMounted) {
+        caps.canChangeLetter = {false, L"Phân vùng chưa có ký tự ổ đĩa để đổi."};
+    } else if (PartitionSafetyGuard::GetAvailableDriveLetters().empty()) {
+        caps.canChangeLetter = {false, L"Không còn ký tự ổ trống (D–Z) trên hệ thống."};
+    } else {
+        caps.canChangeLetter = {true, L"Đổi ký tự ổ đĩa trực tiếp sang ký tự trống (D–Z)."};
+    }
+
+    // 3. chkdsk /scan (read-only online NTFS scan)
+    if (seg.isPendingPreview) {
+        caps.canChkdskScan = {false, L"Phân vùng đang chờ áp dụng thay đổi."};
+    } else if (!isMounted || (!isOs && !isData)) {
+        caps.canChkdskScan = {false, L"Cần phân vùng OS/Data đã gắn ký tự ổ đĩa."};
+    } else if (!isNtfs) {
+        caps.canChkdskScan = {false, L"chkdsk /scan trực tuyến chỉ hỗ trợ định dạng NTFS."};
+    } else {
+        caps.canChkdskScan = {true, L"Quét kiểm tra lỗi trực tuyến (chỉ đọc, an toàn)."};
+    }
+
+    // 4. chkdsk /f (Data partitions ONLY)
+    if (seg.isPendingPreview) {
+        caps.canChkdskFix = {false, L"Phân vùng đang chờ áp dụng thay đổi."};
+    } else if (isOs) {
+        caps.canChkdskFix = {false, L"Ổ hệ điều hành cần sửa lỗi khi khởi động lại máy."};
+    } else if (!isData || isProtected || isUnalloc) {
+        caps.canChkdskFix = {false, L"Chỉ hỗ trợ sửa lỗi trực tiếp cho phân vùng dữ liệu."};
+    } else if (seg.isLocked) {
+        caps.canChkdskFix = {false, L"Phân vùng đang được khóa bảo vệ an toàn."};
+    } else if (!isMounted) {
+        caps.canChkdskFix = {false, L"Phân vùng chưa có ký tự ổ đĩa."};
+    } else if (!IsSupportedCheckFs(seg.fileSystem)) {
+        caps.canChkdskFix = {false, L"Chỉ hỗ trợ NTFS / exFAT / FAT32."};
+    } else {
+        caps.canChkdskFix = {true, L"Tự động sửa lỗi hệ thống tệp trên ổ dữ liệu."};
+    }
+
+    // 5. TRIM SSD (/L)
+    if (seg.isPendingPreview) {
+        caps.canTrimSsd = {false, L"Phân vùng đang chờ áp dụng thay đổi."};
+    } else if (!isMounted || (!isOs && !isData)) {
+        caps.canTrimSsd = {false, L"Cần phân vùng OS/Data đã gắn ký tự ổ đĩa."};
+    } else if (!isSsd) {
+        caps.canTrimSsd = {false, L"Không phải ổ SSD/NVMe — hãy dùng tối ưu HDD."};
+    } else if (!seg.supportsTrim) {
+        caps.canTrimSsd = {false, L"Ổ đĩa chưa báo hỗ trợ TRIM hoặc cần quyền quản trị."};
+    } else {
+        caps.canTrimSsd = {true, L"Gửi lệnh TRIM (Retrim /L) giúp SSD duy trì tốc độ ghi."};
+    }
+
+    // 6. Defrag HDD (/O)
+    if (seg.isPendingPreview) {
+        caps.canDefragHdd = {false, L"Phân vùng đang chờ áp dụng thay đổi."};
+    } else if (!isMounted || (!isOs && !isData)) {
+        caps.canDefragHdd = {false, L"Cần phân vùng OS/Data đã gắn ký tự ổ đĩa."};
+    } else if (isSsd) {
+        caps.canDefragHdd = {false, L"Tuyệt đối không chống phân mảnh SSD — chỉ dùng TRIM."};
+    } else if (isUsb) {
+        caps.canDefragHdd = {false, L"Không khuyến nghị chống phân mảnh thiết bị USB/SD."};
+    } else {
+        caps.canDefragHdd = {true, L"Chống phân mảnh & tối ưu hóa ổ cứng cơ (HDD)."};
+    }
+
+    // 7. Split / Create
+    if (isUnalloc) {
+        caps.canSplit.supported = PartitionSafetyGuard::CanCreateFromUnallocated(seg, caps.canSplit.reason);
+    } else {
+        uint64_t maxShrinkMB = 0;
+        caps.canSplit.supported = PartitionSafetyGuard::CanSplit(seg, maxShrinkMB, caps.canSplit.reason);
+    }
+
+    // 8. Merge / Extend
+    size_t segIdx = disk.segments.size();
+    for (size_t i = 0; i < disk.segments.size(); ++i) {
+        if (disk.segments[i].offsetBytes == seg.offsetBytes &&
+            disk.segments[i].partitionNumber == seg.partitionNumber &&
+            disk.segments[i].driveLetter == seg.driveLetter) {
+            segIdx = i;
+            break;
+        }
+    }
+    if (segIdx < disk.segments.size()) {
+        uint64_t availMB = 0;
+        caps.canMerge.supported = PartitionSafetyGuard::CanExtendMerge(disk, segIdx, availMB, caps.canMerge.reason);
+    } else {
+        caps.canMerge = {false, L"Không xác định được vị trí phân vùng liền kề."};
+    }
+
+    // 9. 4K Alignment check
+    if (isUnalloc) {
+        caps.canCheck4k = {false, L"Vùng trống chưa có phân vùng để kiểm tra 4K."};
+    } else if (seg.isPendingPreview) {
+        caps.canCheck4k = {false, L"Chưa áp dụng lên ổ đĩa thật để đo offset 4K."};
+    } else if (seg.is4kAligned) {
+        caps.canCheck4k = {true, L"Đã căn chỉnh chuẩn 4K (offset chia hết 4096 byte)."};
+    } else {
+        caps.canCheck4k = {true, L"Cảnh báo: Phân vùng lệch 4K — hiệu năng ghi có thể giảm."};
+    }
+
+    return caps;
+}
+
+PartitionOpExecResult PartitionEngine::FormatPartitionSync(
+    int diskIndex,
+    int partitionNumber,
+    wchar_t driveLetter,
+    const std::wstring& fsType,
+    const std::wstring& label) {
+    PartitionOpExecResult out{};
+    auto& bm = BackupManager::Instance();
+
+    if (IsPartitionCancelRequested()) {
+        out.message = L"Đã hủy thao tác định dạng.";
+        out.detail = out.message;
+        return out;
+    }
+
+    const std::wstring normFs = NormalizeAllowedFormatFs(fsType);
+    if (normFs.empty()) {
+        out.message = L"Hệ thống tệp không hợp lệ.";
+        out.detail = L"Chỉ hỗ trợ định dạng nhanh NTFS, exFAT hoặc FAT32.";
+        return out;
+    }
+
+    const wchar_t reqLetter = NormalizeDriveLetter(driveLetter);
+    const wchar_t osDrive = DetectOsDriveLetter();
+    if (reqLetter != 0 && (reqLetter == osDrive || reqLetter == L'C')) {
+        bm.AppendPartitionAuditLog("BLOCKED | Format | Attempted OS drive " + std::string(1, static_cast<char>(reqLetter)) + ":");
+        out.message = L"Từ chối thao tác vì an toàn.";
+        out.detail = L"Tuyệt đối không được định dạng ổ hệ điều hành (" + std::wstring(1, osDrive) + L":).";
+        return out;
+    }
+
+    if (diskIndex < 0) {
+        out.message = L"Chỉ số ổ đĩa không hợp lệ.";
+        out.detail = L"Không thể xác định ổ đĩa mục tiêu.";
+        return out;
+    }
+
+    const std::vector<PhysicalDiskInfo> liveDisks = ScanDisksSync();
+    const PhysicalDiskInfo* targetDisk = nullptr;
+    for (const auto& d : liveDisks) {
+        if (static_cast<int>(d.diskIndex) == diskIndex) {
+            targetDisk = &d;
+            break;
+        }
+    }
+    if (!targetDisk) {
+        out.message = L"Không tìm thấy ổ đĩa vật lý mục tiêu.";
+        out.detail = L"Disk " + std::to_wstring(diskIndex) + L" không còn kết nối.";
+        return out;
+    }
+
+    const PartitionSegment* targetSeg = nullptr;
+    for (const auto& s : targetDisk->segments) {
+        if (s.role == PartitionRole::Unallocated) {
+            continue;
+        }
+        if (reqLetter != 0 && NormalizeDriveLetter(s.driveLetter) == reqLetter) {
+            targetSeg = &s;
+            break;
+        }
+        if (partitionNumber > 0 && static_cast<int>(s.partitionNumber) == partitionNumber) {
+            targetSeg = &s;
+            break;
+        }
+    }
+    if (!targetSeg) {
+        out.message = L"Không tìm thấy phân vùng mục tiêu.";
+        out.detail = L"Phân vùng có thể đã thay đổi trạng thái — hãy làm mới danh sách ổ đĩa.";
+        return out;
+    }
+
+    const wchar_t liveLetter = NormalizeDriveLetter(targetSeg->driveLetter);
+    if (targetSeg->role == PartitionRole::OS || liveLetter == osDrive || liveLetter == L'C') {
+        bm.AppendPartitionAuditLog("BLOCKED | Format | OS partition on Disk " + std::to_string(diskIndex));
+        out.message = L"Từ chối định dạng ổ hệ điều hành.";
+        out.detail = L"Sora Utility khóa cứng không cho phép định dạng phân vùng Windows.";
+        return out;
+    }
+    if (PartitionSafetyGuard::IsProtectedRole(targetSeg->role) || targetSeg->isLocked) {
+        bm.AppendPartitionAuditLog("BLOCKED | Format | Protected/Locked partition Disk " +
+                                   std::to_string(diskIndex) + " #" + std::to_string(targetSeg->partitionNumber));
+        out.message = L"Từ chối định dạng phân vùng được bảo vệ.";
+        out.detail = L"Không được định dạng phân vùng EFI, MSR, Recovery hoặc ổ Dynamic đang khóa.";
+        return out;
+    }
+
+    const std::wstring cleanLabel = PartitionSafetyGuard::SanitizeVolumeLabel(label, normFs);
+    std::wstring postUnicodeLabel;
+    std::string fsLower = WideToUtf8(normFs);
+    std::transform(fsLower.begin(), fsLower.end(), fsLower.begin(),
+                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+
+    std::ostringstream script;
+    script << "select disk " << targetDisk->diskIndex << "\r\n";
+    if (liveLetter != 0) {
+        script << "select volume " << static_cast<char>(liveLetter) << "\r\n";
+    } else {
+        script << "select partition " << targetSeg->partitionNumber << "\r\n";
+    }
+    script << "format fs=" << fsLower << " quick";
+    if (IsSafeDiskpartAsciiLabel(cleanLabel)) {
+        script << " label=\"" << WideToUtf8(cleanLabel) << "\"";
+    } else if (!cleanLabel.empty()) {
+        postUnicodeLabel = cleanLabel;
+    }
+    script << "\r\nexit\r\n";
+
+    ScopedTempFile tempScript(CreateTempScriptPath());
+    DWORD writeErr = 0;
+    if (!WriteAsciiFileStrict(tempScript.Path(), script.str(), writeErr)) {
+        const std::wstring errText = FormatWin32Error(writeErr);
+        bm.LogError("partition_format", "WriteAsciiFileStrict", writeErr, WideToUtf8(errText));
+        out.message = L"Không thể tạo tệp lệnh tạm cho diskpart.";
+        out.detail = errText;
+        return out;
+    }
+
+    const std::wstring dpExe = GetSystem32Tool(L"diskpart.exe");
+    const CommandResult dpRes = RunHidden(dpExe, L"/s \"" + tempScript.Path() + L"\"", kDiskpartTimeoutMs);
+    const std::string snippet = CompactSnippetUtf8(
+        !dpRes.stderrText.empty() ? (dpRes.stdoutText + " | STDERR: " + dpRes.stderrText) : dpRes.stdoutText);
+
+    const std::string summary = "Format | Disk=" + std::to_string(targetDisk->diskIndex) +
+                                " Part=" + std::to_string(targetSeg->partitionNumber) +
+                                " Drive=" + (liveLetter ? std::string(1, static_cast<char>(liveLetter)) + ":" : "none") +
+                                " FS=" + WideToUtf8(normFs) +
+                                " Label=\"" + WideToUtf8(cleanLabel) + "\"";
+    bm.AppendPartitionAuditLog((dpRes.launched && !dpRes.timedOut && dpRes.exitCode == 0 ? "OK | " : "FAIL | ") +
+                               summary + " | Exit=" + std::to_string(dpRes.exitCode) + " | " + snippet);
+
+    if (!dpRes.launched || dpRes.timedOut || dpRes.exitCode != 0) {
+        bm.LogError("partition_format", "diskpart.exe",
+                    dpRes.win32Error != 0 ? dpRes.win32Error : dpRes.exitCode, snippet);
+        bm.RecordChange("partition_format", "Partition", summary + " (FAILED)", false);
+        out.message = L"Định dạng phân vùng thất bại.";
+        out.detail = dpRes.timedOut
+                         ? L"diskpart.exe hết thời gian chờ (120 giây)."
+                         : (dpRes.launched
+                                ? (L"diskpart.exe mã lỗi " + std::to_wstring(dpRes.exitCode) + L". " + Utf8ToWide(snippet))
+                                : FormatWin32Error(dpRes.win32Error));
+        return out;
+    }
+
+    if (!postUnicodeLabel.empty() && liveLetter != 0) {
+        const std::wstring rootPath = std::wstring(1, liveLetter) + L":\\";
+        ::SetVolumeLabelW(rootPath.c_str(), postUnicodeLabel.c_str());
+    }
+
+    bm.RecordChange("partition_format", "Partition", summary, true);
+    out.success = true;
+    out.message = L"Đã định dạng nhanh phân vùng " +
+                  (liveLetter ? (std::wstring(1, liveLetter) + L":") : (L"#" + std::to_wstring(targetSeg->partitionNumber))) +
+                  L" sang " + normFs + L".";
+    out.detail = Utf8ToWide(snippet);
+    return out;
+}
+
+PartitionOpExecResult PartitionEngine::ChangeDriveLetterSync(
+    int diskIndex,
+    int partitionNumber,
+    wchar_t oldLetter,
+    wchar_t newLetter) {
+    PartitionOpExecResult out{};
+    auto& bm = BackupManager::Instance();
+
+    const wchar_t oldNorm = NormalizeDriveLetter(oldLetter);
+    const wchar_t newNorm = NormalizeDriveLetter(newLetter);
+    const wchar_t osDrive = DetectOsDriveLetter();
+
+    if (newNorm < L'D' || newNorm > L'Z') {
+        out.message = L"Ký tự ổ đĩa mới không hợp lệ.";
+        out.detail = L"Chỉ cho phép gán ký tự từ D: đến Z:.";
+        return out;
+    }
+    if (oldNorm != 0 && (oldNorm == osDrive || oldNorm == L'C')) {
+        bm.AppendPartitionAuditLog("BLOCKED | ChangeLetter | Attempted OS drive " + std::string(1, static_cast<char>(oldNorm)) + ":");
+        out.message = L"Từ chối đổi ký tự ổ hệ điều hành.";
+        out.detail = L"Không được đổi ký tự của ổ chứa Windows (" + std::wstring(1, osDrive) + L":).";
+        return out;
+    }
+    if (oldNorm == newNorm) {
+        out.message = L"Ký tự mới trùng với ký tự hiện tại.";
+        out.detail = L"Vui lòng chọn một ký tự ổ đĩa khác.";
+        return out;
+    }
+    if (!IsDriveLetterAvailableNow(newNorm)) {
+        out.message = L"Ký tự ổ đĩa đã được sử dụng.";
+        out.detail = L"Ổ " + std::wstring(1, newNorm) + L": đang gắn với thiết bị khác.";
+        return out;
+    }
+    if (diskIndex < 0) {
+        out.message = L"Chỉ số ổ đĩa không hợp lệ.";
+        out.detail = L"Không thể xác định ổ đĩa mục tiêu.";
+        return out;
+    }
+
+    const std::vector<PhysicalDiskInfo> liveDisks = ScanDisksSync();
+    const PhysicalDiskInfo* targetDisk = nullptr;
+    for (const auto& d : liveDisks) {
+        if (static_cast<int>(d.diskIndex) == diskIndex) {
+            targetDisk = &d;
+            break;
+        }
+    }
+    if (!targetDisk) {
+        out.message = L"Không tìm thấy ổ đĩa vật lý mục tiêu.";
+        out.detail = L"Disk " + std::to_wstring(diskIndex) + L" không còn kết nối.";
+        return out;
+    }
+
+    const PartitionSegment* targetSeg = nullptr;
+    for (const auto& s : targetDisk->segments) {
+        if (s.role == PartitionRole::Unallocated) {
+            continue;
+        }
+        if (oldNorm != 0 && NormalizeDriveLetter(s.driveLetter) == oldNorm) {
+            targetSeg = &s;
+            break;
+        }
+        if (partitionNumber > 0 && static_cast<int>(s.partitionNumber) == partitionNumber) {
+            targetSeg = &s;
+            break;
+        }
+    }
+    if (!targetSeg) {
+        out.message = L"Không tìm thấy phân vùng mục tiêu.";
+        out.detail = L"Hãy làm mới danh sách ổ đĩa trước khi thử lại.";
+        return out;
+    }
+
+    const wchar_t liveOld = NormalizeDriveLetter(targetSeg->driveLetter);
+    if (targetSeg->role != PartitionRole::Data || targetSeg->isLocked ||
+        liveOld == osDrive || liveOld == L'C') {
+        bm.AppendPartitionAuditLog("BLOCKED | ChangeLetter | Protected/OS/Locked Disk " +
+                                   std::to_string(diskIndex) + " #" + std::to_string(targetSeg->partitionNumber));
+        out.message = L"Từ chối đổi ký tự phân vùng được bảo vệ.";
+        out.detail = L"Chỉ hỗ trợ đổi ký tự ổ đĩa cho phân vùng dữ liệu (Data).";
+        return out;
+    }
+
+    std::ostringstream script;
+    script << "select disk " << targetDisk->diskIndex << "\r\n";
+    if (liveOld != 0) {
+        script << "select volume " << static_cast<char>(liveOld) << "\r\n";
+    } else {
+        script << "select partition " << targetSeg->partitionNumber << "\r\n";
+    }
+    script << "assign letter=" << static_cast<char>(newNorm) << "\r\n";
+    script << "exit\r\n";
+
+    ScopedTempFile tempScript(CreateTempScriptPath());
+    DWORD writeErr = 0;
+    if (!WriteAsciiFileStrict(tempScript.Path(), script.str(), writeErr)) {
+        const std::wstring errText = FormatWin32Error(writeErr);
+        bm.LogError("partition_letter", "WriteAsciiFileStrict", writeErr, WideToUtf8(errText));
+        out.message = L"Không thể tạo tệp lệnh tạm cho diskpart.";
+        out.detail = errText;
+        return out;
+    }
+
+    const std::wstring dpExe = GetSystem32Tool(L"diskpart.exe");
+    const CommandResult dpRes = RunHidden(dpExe, L"/s \"" + tempScript.Path() + L"\"", kDiskpartTimeoutMs);
+    const std::string snippet = CompactSnippetUtf8(
+        !dpRes.stderrText.empty() ? (dpRes.stdoutText + " | STDERR: " + dpRes.stderrText) : dpRes.stdoutText);
+
+    const std::string summary = "ChangeLetter | Disk=" + std::to_string(targetDisk->diskIndex) +
+                                " Part=" + std::to_string(targetSeg->partitionNumber) +
+                                " " + (liveOld ? std::string(1, static_cast<char>(liveOld)) + ":" : "none") +
+                                " -> " + std::string(1, static_cast<char>(newNorm)) + ":";
+    bm.AppendPartitionAuditLog((dpRes.launched && !dpRes.timedOut && dpRes.exitCode == 0 ? "OK | " : "FAIL | ") +
+                               summary + " | Exit=" + std::to_string(dpRes.exitCode) + " | " + snippet);
+
+    if (!dpRes.launched || dpRes.timedOut || dpRes.exitCode != 0) {
+        bm.LogError("partition_letter", "diskpart.exe",
+                    dpRes.win32Error != 0 ? dpRes.win32Error : dpRes.exitCode, snippet);
+        bm.RecordChange("partition_letter", "Partition", summary + " (FAILED)", false);
+        out.message = L"Đổi ký tự ổ đĩa thất bại.";
+        out.detail = dpRes.timedOut
+                         ? L"diskpart.exe hết thời gian chờ (120 giây)."
+                         : (dpRes.launched
+                                ? (L"diskpart.exe mã lỗi " + std::to_wstring(dpRes.exitCode) + L". " + Utf8ToWide(snippet))
+                                : FormatWin32Error(dpRes.win32Error));
+        return out;
+    }
+
+    bm.RecordChange("partition_letter", "Partition", summary, true);
+    out.success = true;
+    out.message = L"Đã đổi ký tự ổ " +
+                  (liveOld ? (std::wstring(1, liveOld) + L":") : L"mới") +
+                  L" sang " + std::wstring(1, newNorm) + L":.";
+    out.detail = Utf8ToWide(snippet);
+    return out;
+}
+
+PartitionOpExecResult PartitionEngine::RunChkdskSync(wchar_t driveLetter, bool fixErrors) {
+    PartitionOpExecResult out{};
+    auto& bm = BackupManager::Instance();
+
+    const wchar_t drive = NormalizeDriveLetter(driveLetter);
+    if (drive == 0) {
+        out.message = L"Ký tự ổ đĩa không hợp lệ.";
+        out.detail = L"Vui lòng chọn phân vùng đã gắn ký tự ổ đĩa (C: .. Z:).";
+        return out;
+    }
+
+    const std::wstring rootPath = std::wstring(1, drive) + L":\\";
+    if (::GetDriveTypeW(rootPath.c_str()) != DRIVE_FIXED) {
+        out.message = L"Chỉ hỗ trợ kiểm tra lỗi trên ổ cứng cố định.";
+        out.detail = L"Ổ " + rootPath + L" không phải DRIVE_FIXED.";
+        return out;
+    }
+
+    const wchar_t osDrive = DetectOsDriveLetter();
+    if (fixErrors && (drive == osDrive || drive == L'C')) {
+        bm.AppendPartitionAuditLog("BLOCKED | chkdsk /f | OS drive " + std::string(1, static_cast<char>(drive)) + ":");
+        out.message = L"Không chạy chkdsk /f trực tiếp trên ổ hệ điều hành.";
+        out.detail = L"Hãy dùng chế độ Kiểm tra lỗi (/scan chỉ đọc) cho ổ chứa Windows.";
+        return out;
+    }
+
+    wchar_t fsBuf[MAX_PATH + 1] = {};
+    if (!::GetVolumeInformationW(rootPath.c_str(), nullptr, 0, nullptr, nullptr, nullptr, fsBuf, ARRAYSIZE(fsBuf))) {
+        const DWORD err = ::GetLastError();
+        out.message = L"Không đọc được thông tin hệ thống tệp.";
+        out.detail = FormatWin32Error(err);
+        return out;
+    }
+    const std::wstring fsName(fsBuf);
+
+    if (!fixErrors && !IsNtfsFileSystem(fsName)) {
+        out.message = L"chkdsk /scan chỉ hỗ trợ NTFS.";
+        out.detail = L"Phân vùng " + std::wstring(1, drive) + L": đang là " + fsName + L".";
+        return out;
+    }
+    if (fixErrors && !IsSupportedCheckFs(fsName)) {
+        out.message = L"Hệ thống tệp chưa được hỗ trợ sửa lỗi.";
+        out.detail = L"Phân vùng " + std::wstring(1, drive) + L": đang là " + fsName + L".";
+        return out;
+    }
+
+    // Double-check live role for destructive /f fix mode
+    if (fixErrors) {
+        const auto liveDisks = ScanDisksSync();
+        for (const auto& d : liveDisks) {
+            for (const auto& s : d.segments) {
+                if (NormalizeDriveLetter(s.driveLetter) == drive) {
+                    if (s.role != PartitionRole::Data || s.isLocked) {
+                        bm.AppendPartitionAuditLog("BLOCKED | chkdsk /f | Protected/Locked " + std::string(1, static_cast<char>(drive)) + ":");
+                        out.message = L"Từ chối sửa lỗi trên phân vùng được bảo vệ.";
+                        out.detail = L"Chỉ cho phép chạy chkdsk /f trên phân vùng dữ liệu (Data).";
+                        return out;
+                    }
+                }
+            }
+        }
+    }
+
+    const std::wstring chkdskExe = GetSystem32Tool(L"chkdsk.exe");
+    const std::wstring args = std::wstring(1, drive) + (fixErrors ? L": /f" : L": /scan");
+    const CommandResult res = RunHidden(chkdskExe, args, kChkdskTimeoutMs);
+    const std::string snippet = CompactSnippetUtf8(
+        !res.stderrText.empty() ? (res.stdoutText + " | STDERR: " + res.stderrText) : res.stdoutText);
+
+    const std::string modeTag = fixErrors ? "/f" : "/scan";
+    const std::string summary = "chkdsk " + std::string(1, static_cast<char>(drive)) + ": " + modeTag;
+
+    // chkdsk exit codes: 0 = no errors, 1 = errors found & fixed (/f), 2 = cleanup performed, 3 = could not check
+    const bool ok = res.launched && !res.timedOut && (res.exitCode == 0 || (fixErrors && (res.exitCode == 1 || res.exitCode == 2)));
+    bm.AppendPartitionAuditLog((ok ? "OK | " : "FAIL | ") + summary +
+                               " | Exit=" + std::to_string(res.exitCode) + " | " + snippet);
+
+    if (!ok) {
+        bm.LogError("partition_chkdsk", "chkdsk.exe",
+                    res.win32Error != 0 ? res.win32Error : res.exitCode, snippet);
+        bm.RecordChange("partition_chkdsk", "Partition", summary + " (FAILED)", false);
+        if (res.timedOut) {
+            out.message = L"Kiểm tra ổ đĩa hết thời gian chờ.";
+            out.detail = L"chkdsk.exe quá 180 giây (ổ đĩa có thể đang bị ứng dụng khác khóa).";
+        } else if (!res.launched) {
+            out.message = L"Không thể khởi chạy chkdsk.exe.";
+            out.detail = FormatWin32Error(res.win32Error);
+        } else if (res.exitCode == 3) {
+            out.message = L"Ổ đĩa đang bận hoặc không thể khóa để sửa lỗi.";
+            out.detail = L"Hãy đóng các ứng dụng đang mở tệp trên ổ " + std::wstring(1, drive) + L": rồi thử lại.";
+        } else {
+            out.message = fixErrors ? L"Sửa lỗi ổ đĩa chưa hoàn tất." : L"Phát hiện lỗi trên hệ thống tệp.";
+            out.detail = L"chkdsk mã " + std::to_wstring(res.exitCode) + L". " + Utf8ToWide(snippet);
+        }
+        return out;
+    }
+
+    bm.RecordChange("partition_chkdsk", "Partition", summary, true);
+    out.success = true;
+    out.message = fixErrors
+                      ? (L"Hoàn tất kiểm tra & sửa lỗi ổ " + std::wstring(1, drive) + L":.")
+                      : (L"Ổ " + std::wstring(1, drive) + L": không phát hiện lỗi (chkdsk /scan).");
+    out.detail = Utf8ToWide(snippet);
     return out;
 }
 

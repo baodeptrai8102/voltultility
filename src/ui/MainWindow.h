@@ -66,6 +66,8 @@
 #include "engine/ToolBootstrapEngine.h"
 #include "engine/TweakEngine.h"
 #include "engine/VoltHybridVssEngine.h"
+#include "ui/AccountWidget.h"
+#include "ui/LegacyRiskyModal.h"
 #include "ui/BottomDock.h"
 #include "ui/BrandAssets.h"
 #include "ui/ConfirmRevertModal.h"
@@ -78,6 +80,7 @@
 #include "views/HomeView.h"
 #include "views/PartitionView.h"
 #include "views/RepairView.h"
+#include "views/DownloadSubView.h"
 #include "views/SettingsView.h"
 #include "views/SplashView.h"
 #include "views/TurboView.h"
@@ -119,7 +122,7 @@ private:
 class MainWindow {
 public:
     static constexpr const wchar_t* kWindowClassName = kMainWindowClass;
-    static constexpr int kTabCount                   = 8;
+    static constexpr int kTabCount                   = 9;
 
     // One-shot & strictly-gated timers ONLY (ZERO 16ms polling timers; 0.0000% CPU Idle when hidden/off Tab 0!)
     static constexpr UINT_PTR kToastHoldTimerId        = 2;
@@ -140,6 +143,8 @@ public:
     static constexpr UINT_PTR kShutdownTickTimerId       = 17;
     static constexpr UINT_PTR kV33CaptureTimerId         = 18;
     static constexpr UINT_PTR kIdleCpuBenchTimerId       = 19;
+    static constexpr UINT_PTR kSparkleTimerId            = 20;
+    static constexpr UINT_PTR kDownloadTickTimerId       = 21;
 
     static constexpr UINT kWmProbeDone               = WM_APP + 1;
     static constexpr UINT kWmShellRestored           = WM_APP + 4;
@@ -162,6 +167,10 @@ public:
     static constexpr UINT kWmHyperCoreProgress       = WM_APP + 28;
     static constexpr UINT kWmDiagProgress            = WM_APP + 29;
     static constexpr UINT kWmShutdownUpdate          = WM_APP + 30;
+    static constexpr UINT kWmDownloadState           = WM_APP + 31;
+    static constexpr UINT kWmDownloadDone            = WM_APP + 32;
+    static constexpr UINT kWmDriverBackupState       = WM_APP + 33;
+    static constexpr UINT kWmDuplicateFinderState    = WM_APP + 34;
 
     enum class AppStage : int {
         Splash  = 0,
@@ -181,8 +190,8 @@ public:
 
     static constexpr int kHotkeyRestoreShell         = 1001;
 
-    static constexpr float kTabTransSec              = 0.38f; // 380ms cached offscreen bitmap transition
-    static constexpr float kTabSlidePx               = 10.0f;
+    static constexpr float kTabTransSec              = 0.44f; // 440ms staggered reveal + fade (EaseOutCubic)
+    static constexpr float kTabSlidePx               = 20.0f;
     static constexpr float kCloseHoverSec            = 0.15f; // 150ms smooth close button hover transition
 
     enum class ToastTone : int {
@@ -463,7 +472,14 @@ private:
         ShutdownSnooze10            = 95,
         ShutdownExecMissed          = 96,
         ShutdownDismissMissed       = 97,
-        PerfAuditRun                = 98
+        PerfAuditRun                = 98,
+        PartitionFormat             = 99,
+        PartitionChangeLetter       = 100,
+        PartitionChkdsk             = 101,
+        GameConfigHighPerfGpu       = 102,
+        GameConfigNvidiaDrs         = 103,
+        AuthUpdateProfile           = 104,
+        AuthChangePassword          = 105
     };
 
     struct UtilityRequest {
@@ -537,6 +553,16 @@ private:
         HealthCheckReport               diagCachedHealth{};
         // Sora Utility v3.3 ShutdownScheduler payloads
         ShutdownScheduleConfig          shutdownCfg{};
+        // Upgrade items: Partition format/letter/chkdsk, GameConfig GPU/DRS, Account profile/password
+        int                             partDiskIndex    = -1;
+        int                             partNum          = -1;
+        std::wstring                    partFsType;
+        std::wstring                    partLabel;
+        wchar_t                         partNewLetter    = L'\0';
+        bool                            partFixErrors    = false;
+        std::wstring                    authNewAvatarPath;
+        bool                            authClearAvatar  = false;
+        std::wstring                    authCurPassword;
     };
 
     struct UtilityDoneEvent {
@@ -714,6 +740,9 @@ private:
         std::wstring                    shutdownOpError;
         PerfDiagnosisReport             perfReport{};
         bool                            hasPerfReport          = false;
+        // Upgrade items payloads
+        NvidiaDrsStatus                 nvidiaDrsStatus{};
+        bool                            hasNvidiaDrsStatus     = false;
     };
 
     static LRESULT CALLBACK StaticWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -912,6 +941,16 @@ private:
     void EnqueueUtilityPartitionScan(bool showToast = false);
     void EnqueueUtilityPartitionExecute(std::vector<PendingPartitionOp> queue);
     void EnqueueUtilityPartitionCleanAndTrim(wchar_t driveLetter, bool isSsd);
+    void EnqueueUtilityPartitionFormat(int diskIndex,
+                                       int partitionNumber,
+                                       wchar_t driveLetter,
+                                       const std::wstring& fsType,
+                                       const std::wstring& label);
+    void EnqueueUtilityPartitionChangeLetter(int diskIndex,
+                                             int partitionNumber,
+                                             wchar_t oldLetter,
+                                             wchar_t newLetter);
+    void EnqueueUtilityPartitionChkdsk(wchar_t driveLetter, bool fixErrors);
     void EnqueueUtilityDnsAddCustom(const std::wstring& name,
                                     const std::wstring& primaryIp,
                                     const std::wstring& secondaryIp,
@@ -941,6 +980,11 @@ private:
                                     const std::wstring& password,
                                     bool rememberMe);
     void EnqueueUtilityAuthResetPassword(const std::wstring& userOrEmail, const std::wstring& newPassword);
+    void EnqueueUtilityAuthUpdateProfile(const std::wstring& newDisplayName,
+                                         const std::wstring& newAvatarPath,
+                                         bool clearAvatar);
+    void EnqueueUtilityAuthChangePassword(const std::wstring& curPassword,
+                                          const std::wstring& newPassword);
     void EnqueueHybridVssList(bool showToast = false);
     void EnqueueHybridVssCreate(const std::wstring& customName);
     void EnqueueHybridVssDelete(std::vector<HybridRestorePoint> targets);
@@ -983,6 +1027,8 @@ private:
     void EnqueueGameConfigApply(GameId id, GamePreset preset);
     void EnqueueGameConfigRestore(GameId id);
     void EnqueueGameConfigIfeo(const std::wstring& exeName, bool enable, bool isUpdaterLower);
+    void EnqueueGameConfigHighPerfGpu(GameId id, bool enable);
+    void EnqueueGameConfigNvidiaDrs(bool enable);
     bool IsHybridPCoreTweakEnabled() const noexcept;
     void SyncHybridPCoreWatcherState() noexcept;
 
@@ -1038,6 +1084,10 @@ private:
     // Sora Utility v3.3 ShutdownScheduler, PerfAuditEngine, Hardware Summary & Capture/Bench orchestration
     bool ShouldRunShutdownTickTimer() const noexcept;
     void SyncShutdownTickTimer() noexcept;
+    void SyncDownloadTickTimer() noexcept;
+    void UpdateThemeFromSettings(bool invalidateResources = true) noexcept;
+    void SyncSparkleTimerState() noexcept;
+    void RenderSparkles(const UiResources& ui) const noexcept;
     void SyncShutdownUiState(const ShutdownScheduleState& st);
     void OnShutdownAsyncUpdate();
     void EnqueueShutdownStartupLoad();
@@ -1193,6 +1243,7 @@ private:
     std::unique_ptr<PartitionView> partitionView_;
     std::unique_ptr<RepairView>    repairView_;
     std::unique_ptr<SettingsView>  settingsView_;
+    std::unique_ptr<DownloadSubView> downloadView_;
 
     // App settings & System Tray
     AppSettingsRecord                          appSettings_{};
@@ -1345,6 +1396,10 @@ private:
     std::mutex                      authMutex_;
     std::deque<AuthOpResult>        pendingOAuthResults_;
     bool                            authBusy_               = false;
+    AccountWidget                   accountWidget_;
+    LegacyRiskyModal                legacyRiskyModal_;
+    bool                            sparkleTimerRunning_    = false;
+    float                           sparklePhase_           = 0.0f;
 
     // Phase 45 VOLT + VSS Hybrid Restore UI state
     std::vector<HybridRestorePoint> cachedHybridPoints_;
@@ -1492,6 +1547,7 @@ private:
     ShutdownScheduleState           lastShutdownState_{};
     bool                            shutdownBusy_             = false;
     bool                            shutdownTickTimerRunning_ = false;
+    bool                            downloadTickTimerRunning_ = false;
     std::mutex                      shutdownUpdateMutex_;
     ShutdownScheduleState           pendingShutdownUpdate_{};
     bool                            hasPendingShutdownUpdate_ = false;

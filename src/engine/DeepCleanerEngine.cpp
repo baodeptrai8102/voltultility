@@ -981,6 +981,7 @@ std::vector<CleanItemSpec> DeepCleanerEngine::GetDefaultItems() {
 
 std::vector<CleanItemSpec> DeepCleanerEngine::ScanAllSync(
     const std::vector<CleanItemSpec>& currentSelection) {
+    ResetCancel();
     ScopedComInit com;
 
     std::vector<CleanItemSpec> result = GetDefaultItems();

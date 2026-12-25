@@ -11,6 +11,7 @@
 #include <winhttp.h>
 #include <bcrypt.h>
 #include <shellapi.h>
+#include <wincodec.h>
 
 #include "engine/AuthManager.h"
 
@@ -30,6 +31,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cwctype>
+#include <filesystem>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -47,6 +49,8 @@ constexpr size_t   kMinPasswordLength        = 6u;
 constexpr size_t   kMinUsernameLength        = 3u;
 constexpr size_t   kMaxUsernameLength        = 64u;
 constexpr size_t   kMaxDisplayNameLength     = 64u;
+constexpr size_t   kMaxAvatarBytes           = 10u * 1024u * 1024u; // 10 MB cap (auto-resized to 256x256 PNG)
+constexpr DWORD    kAvatarHttpTimeoutMs      = 5000u;
 
 // Built-in production Desktop OAuth defaults (overridable via config/auth_config.json).
 // Discord uses Public Client + PKCE S256 (no client_secret required).
@@ -216,6 +220,204 @@ std::wstring TrimWide(std::wstring_view sv) {
         --end;
     }
     return std::wstring(sv.substr(start, end - start));
+}
+
+std::wstring StripEmailDomain(std::wstring_view raw) {
+    std::wstring trimmed = TrimWide(raw);
+    const size_t atPos = trimmed.find(L'@');
+    if (atPos != std::wstring::npos) {
+        trimmed = TrimWide(std::wstring_view(trimmed).substr(0, atPos));
+    }
+    return trimmed;
+}
+
+std::wstring SanitizeDisplayName(const std::wstring& raw, const std::wstring& fallback) {
+    std::wstring clean = StripEmailDomain(raw);
+    if (clean.empty()) {
+        clean = StripEmailDomain(fallback);
+    }
+    if (clean.empty()) {
+        clean = L"Người dùng";
+    }
+    if (clean.size() > kMaxDisplayNameLength) {
+        clean.resize(kMaxDisplayNameLength);
+    }
+    return clean;
+}
+
+bool FileExistsRegular(const std::wstring& path) noexcept {
+    if (path.empty()) {
+        return false;
+    }
+    const DWORD attrs = ::GetFileAttributesW(path.c_str());
+    return (attrs != INVALID_FILE_ATTRIBUTES) && ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0);
+}
+
+std::wstring DetectImageExtensionFromBytes(const uint8_t* data, size_t size) noexcept {
+    if (!data || size < 12u) {
+        return {};
+    }
+    // PNG: 89 50 4E 47 0D 0A 1A 0A
+    if (data[0] == 0x89u && data[1] == 0x50u && data[2] == 0x4Eu && data[3] == 0x47u &&
+        data[4] == 0x0Du && data[5] == 0x0Au && data[6] == 0x1Au && data[7] == 0x0Au) {
+        return L".png";
+    }
+    // JPEG: FF D8 FF
+    if (data[0] == 0xFFu && data[1] == 0xD8u && data[2] == 0xFFu) {
+        return L".jpg";
+    }
+    // GIF: GIF87a / GIF89a
+    if (data[0] == 'G' && data[1] == 'I' && data[2] == 'F' && data[3] == '8' &&
+        (data[4] == '7' || data[4] == '9') && data[5] == 'a') {
+        return L".gif";
+    }
+    // WEBP: RIFF....WEBP
+    if (data[0] == 'R' && data[1] == 'I' && data[2] == 'F' && data[3] == 'F' &&
+        data[8] == 'W' && data[9] == 'E' && data[10] == 'B' && data[11] == 'P') {
+        return L".webp";
+    }
+    return {};
+}
+
+bool AtomicWriteBinaryFile(const std::wstring& targetPath,
+                           const std::vector<uint8_t>& bytes,
+                           std::wstring* errOut = nullptr) noexcept {
+    try {
+        if (targetPath.empty() || bytes.empty()) {
+            if (errOut) *errOut = L"Empty target path or payload";
+            return false;
+        }
+        const std::filesystem::path p(targetPath);
+        const std::filesystem::path parent = p.parent_path();
+        if (!parent.empty()) {
+            std::error_code ec;
+            std::filesystem::create_directories(parent, ec);
+        }
+
+        const std::wstring tmpPath = targetPath + L".tmp";
+        ScopedHandle hFile(::CreateFileW(
+            tmpPath.c_str(),
+            GENERIC_WRITE,
+            0,
+            nullptr,
+            CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            nullptr));
+        if (!hFile) {
+            if (errOut) *errOut = L"CreateFileW failed (err=" + std::to_wstring(::GetLastError()) + L")";
+            return false;
+        }
+
+        size_t totalWritten = 0;
+        while (totalWritten < bytes.size()) {
+            const size_t remaining = bytes.size() - totalWritten;
+            const DWORD chunk = (remaining > 65536UL) ? 65536UL : static_cast<DWORD>(remaining);
+            DWORD written = 0;
+            if (!::WriteFile(hFile.Get(), bytes.data() + totalWritten, chunk, &written, nullptr) || written == 0) {
+                const DWORD err = ::GetLastError();
+                hFile.Reset();
+                ::DeleteFileW(tmpPath.c_str());
+                if (errOut) *errOut = L"WriteFile failed (err=" + std::to_wstring(err) + L")";
+                return false;
+            }
+            totalWritten += written;
+        }
+
+        if (!::FlushFileBuffers(hFile.Get())) {
+            const DWORD err = ::GetLastError();
+            hFile.Reset();
+            ::DeleteFileW(tmpPath.c_str());
+            if (errOut) *errOut = L"FlushFileBuffers failed (err=" + std::to_wstring(err) + L")";
+            return false;
+        }
+        hFile.Reset();
+
+        if (!::MoveFileExW(tmpPath.c_str(), targetPath.c_str(),
+                           MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            const DWORD err = ::GetLastError();
+            ::DeleteFileW(tmpPath.c_str());
+            if (errOut) *errOut = L"MoveFileExW failed (err=" + std::to_wstring(err) + L")";
+            return false;
+        }
+        return true;
+    } catch (...) {
+        try {
+            if (!targetPath.empty()) ::DeleteFileW((targetPath + L".tmp").c_str());
+        } catch (...) {
+        }
+        if (errOut) *errOut = L"Unexpected exception during atomic binary write";
+        return false;
+    }
+}
+
+bool ReadBinaryFileWithLimit(const std::wstring& path,
+                             size_t maxBytes,
+                             std::vector<uint8_t>& outBytes) noexcept {
+    outBytes.clear();
+    if (!FileExistsRegular(path)) {
+        return false;
+    }
+    ScopedHandle hFile(::CreateFileW(
+        path.c_str(),
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr));
+    if (!hFile) {
+        return false;
+    }
+    LARGE_INTEGER fileSize{};
+    if (!::GetFileSizeEx(hFile.Get(), &fileSize) ||
+        fileSize.QuadPart <= 0 ||
+        static_cast<uint64_t>(fileSize.QuadPart) > maxBytes) {
+        return false;
+    }
+    const size_t total = static_cast<size_t>(fileSize.QuadPart);
+    outBytes.resize(total);
+    size_t offset = 0;
+    while (offset < total) {
+        const size_t rem = total - offset;
+        const DWORD chunk = (rem > 65536UL) ? 65536UL : static_cast<DWORD>(rem);
+        DWORD readNow = 0;
+        if (!::ReadFile(hFile.Get(), outBytes.data() + offset, chunk, &readNow, nullptr) || readNow == 0) {
+            outBytes.clear();
+            return false;
+        }
+        offset += readNow;
+    }
+    outBytes.resize(offset);
+    return !outBytes.empty();
+}
+
+void RemoveAvatarVariantsExcept(const std::wstring& dir,
+                                const std::wstring& stem,
+                                const std::wstring& keepExt) noexcept {
+    static constexpr const wchar_t* kExts[] = {L".png", L".jpg", L".gif", L".webp"};
+    for (const wchar_t* ext : kExts) {
+        if (keepExt == ext) continue;
+        const std::wstring candidate = dir + L"\\" + stem + ext;
+        if (FileExistsRegular(candidate)) {
+            ::DeleteFileW(candidate.c_str());
+        }
+    }
+}
+
+bool IsSafeAsciiToken(std::string_view sv, bool allowUnderscore) noexcept {
+    if (sv.empty() || sv.size() > 128u) {
+        return false;
+    }
+    for (char c : sv) {
+        const bool ok = (c >= '0' && c <= '9') ||
+                        (c >= 'a' && c <= 'z') ||
+                        (c >= 'A' && c <= 'Z') ||
+                        (allowUnderscore && c == '_');
+        if (!ok) {
+            return false;
+        }
+    }
+    return true;
 }
 
 std::wstring NormalizeUsernameKey(std::wstring_view username) {
@@ -806,6 +1008,7 @@ struct AuthConfigData {
 struct LocalAccountRecord {
     std::wstring username;
     std::wstring displayName;
+    std::wstring avatarPath;
     std::string saltHex;
     std::string passwordHashHex;
     std::string createdAtIso;
@@ -977,6 +1180,10 @@ bool LoadLocalAccounts(std::vector<LocalAccountRecord>& outAccounts) {
                                     std::string s;
                                     if (!cur.ParseString(s)) return false;
                                     rec.displayName = Utf8ToWide(s);
+                                } else if (k == "avatarPath") {
+                                    std::string s;
+                                    if (!cur.ParseString(s)) return false;
+                                    rec.avatarPath = Utf8ToWide(s);
                                 } else if (k == "saltHex") {
                                     if (!cur.ParseString(rec.saltHex)) return false;
                                 } else if (k == "passwordHashHex") {
@@ -1038,6 +1245,7 @@ bool SaveLocalAccountsAtomic(const std::vector<LocalAccountRecord>& accounts) {
         oss << "    {\n"
             << "      \"username\": \"" << JsonEscape(WideToUtf8(rec.username)) << "\",\n"
             << "      \"displayName\": \"" << JsonEscape(WideToUtf8(rec.displayName)) << "\",\n"
+            << "      \"avatarPath\": \"" << JsonEscape(WideToUtf8(rec.avatarPath)) << "\",\n"
             << "      \"saltHex\": \"" << JsonEscape(rec.saltHex) << "\",\n"
             << "      \"passwordHashHex\": \"" << JsonEscape(rec.passwordHashHex) << "\",\n"
             << "      \"createdAtIso\": \"" << JsonEscape(rec.createdAtIso) << "\"\n"
@@ -1155,6 +1363,8 @@ bool SaveSessionAtomic(const AuthSession& sess) {
         << "  \"provider\": \"" << provStr << "\",\n"
         << "  \"username\": \"" << JsonEscape(WideToUtf8(sess.username)) << "\",\n"
         << "  \"displayName\": \"" << JsonEscape(WideToUtf8(sess.displayName)) << "\",\n"
+        << "  \"avatarUrl\": \"" << JsonEscape(sess.avatarUrl) << "\",\n"
+        << "  \"avatarPath\": \"" << JsonEscape(WideToUtf8(sess.avatarPath)) << "\",\n"
         << "  \"rememberMe\": true,\n"
         << "  \"sessionTokenHash\": \"" << JsonEscape(sess.sessionTokenHash) << "\",\n"
         << "  \"loginAtIso\": \"" << JsonEscape(sess.loginAtIso) << "\"\n"
@@ -1406,6 +1616,190 @@ bool WinHttpOAuthRequest(const std::wstring& method,
     return outStatusCode != 0;
 }
 
+bool WinHttpDownloadHttpsBytes(const std::wstring& httpsUrl,
+                               size_t maxBytes,
+                               std::vector<uint8_t>& outBytes,
+                               const std::atomic<bool>& cancelFlag) {
+    outBytes.clear();
+    if (httpsUrl.size() < 10u || httpsUrl.size() > 1024u) {
+        return false;
+    }
+
+    URL_COMPONENTS uc{};
+    uc.dwStructSize = sizeof(uc);
+    wchar_t hostBuf[256] = {};
+    wchar_t pathBuf[1024] = {};
+    wchar_t extraBuf[1024] = {};
+    uc.lpszHostName = hostBuf;
+    uc.dwHostNameLength = static_cast<DWORD>(_countof(hostBuf));
+    uc.lpszUrlPath = pathBuf;
+    uc.dwUrlPathLength = static_cast<DWORD>(_countof(pathBuf));
+    uc.lpszExtraInfo = extraBuf;
+    uc.dwExtraInfoLength = static_cast<DWORD>(_countof(extraBuf));
+
+    if (!::WinHttpCrackUrl(httpsUrl.c_str(), static_cast<DWORD>(httpsUrl.size()), 0, &uc)) {
+        return false;
+    }
+    if (uc.nScheme != INTERNET_SCHEME_HTTPS || uc.dwHostNameLength == 0u) {
+        return false;
+    }
+
+    const std::wstring host(uc.lpszHostName, uc.dwHostNameLength);
+    std::wstring path(uc.lpszUrlPath, uc.dwUrlPathLength);
+    if (uc.dwExtraInfoLength > 0u) {
+        path.append(uc.lpszExtraInfo, uc.dwExtraInfoLength);
+    }
+    if (path.empty()) {
+        path = L"/";
+    }
+
+    ScopedWinHttp hSession(::WinHttpOpen(
+        L"VOLT-Engine/3.0",
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+        WINHTTP_NO_PROXY_NAME,
+        WINHTTP_NO_PROXY_BYPASS,
+        0));
+    if (!hSession) {
+        hSession.Reset(::WinHttpOpen(
+            L"VOLT-Engine/3.0",
+            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+            WINHTTP_NO_PROXY_NAME,
+            WINHTTP_NO_PROXY_BYPASS,
+            0));
+    }
+    if (!hSession) {
+        return false;
+    }
+
+    (void)::WinHttpSetTimeouts(
+        hSession.Get(),
+        kAvatarHttpTimeoutMs,
+        kAvatarHttpTimeoutMs,
+        kAvatarHttpTimeoutMs,
+        kAvatarHttpTimeoutMs);
+
+    DWORD secFlags = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | 0x00002000u; // TLS 1.2 + TLS 1.3
+    if (!::WinHttpSetOption(hSession.Get(), WINHTTP_OPTION_SECURE_PROTOCOLS, &secFlags, sizeof(secFlags))) {
+        secFlags = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+        (void)::WinHttpSetOption(hSession.Get(), WINHTTP_OPTION_SECURE_PROTOCOLS, &secFlags, sizeof(secFlags));
+    }
+
+    ScopedWinHttp hConnect(::WinHttpConnect(hSession.Get(), host.c_str(), uc.nPort, 0));
+    if (!hConnect) {
+        return false;
+    }
+
+    ScopedWinHttp hRequest(::WinHttpOpenRequest(
+        hConnect.Get(),
+        L"GET",
+        path.c_str(),
+        nullptr,
+        WINHTTP_NO_REFERER,
+        WINHTTP_DEFAULT_ACCEPT_TYPES,
+        WINHTTP_FLAG_SECURE));
+    if (!hRequest) {
+        return false;
+    }
+
+    DWORD redirPolicy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
+    (void)::WinHttpSetOption(hRequest.Get(), WINHTTP_OPTION_REDIRECT_POLICY, &redirPolicy, sizeof(redirPolicy));
+
+    const wchar_t* hdrs = L"Accept: image/*\r\n";
+    if (!::WinHttpSendRequest(hRequest.Get(), hdrs, static_cast<DWORD>(wcslen(hdrs)), WINHTTP_NO_REQUEST_DATA, 0, 0, 0)) {
+        return false;
+    }
+    if (!::WinHttpReceiveResponse(hRequest.Get(), nullptr)) {
+        return false;
+    }
+
+    DWORD statusCode = 0;
+    DWORD statusSize = sizeof(statusCode);
+    if (!::WinHttpQueryHeaders(
+            hRequest.Get(),
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            WINHTTP_HEADER_NAME_BY_INDEX,
+            &statusCode,
+            &statusSize,
+            WINHTTP_NO_HEADER_INDEX) ||
+        statusCode < 200u || statusCode >= 300u) {
+        return false;
+    }
+
+    for (;;) {
+        if (cancelFlag.load(std::memory_order_acquire)) {
+            outBytes.clear();
+            return false;
+        }
+        DWORD avail = 0;
+        if (!::WinHttpQueryDataAvailable(hRequest.Get(), &avail)) {
+            outBytes.clear();
+            return false;
+        }
+        if (avail == 0u) {
+            break;
+        }
+        if (outBytes.size() + static_cast<size_t>(avail) > maxBytes) {
+            outBytes.clear();
+            return false;
+        }
+        const size_t prev = outBytes.size();
+        outBytes.resize(prev + static_cast<size_t>(avail));
+        DWORD readNow = 0;
+        if (!::WinHttpReadData(hRequest.Get(), outBytes.data() + prev, avail, &readNow)) {
+            outBytes.clear();
+            return false;
+        }
+        outBytes.resize(prev + static_cast<size_t>(readNow));
+        if (readNow == 0u) {
+            break;
+        }
+    }
+    return !outBytes.empty();
+}
+
+std::wstring ComputeAvatarStemHash16(AuthProvider provider, const std::wstring& username) {
+    const char* provStr = ProviderToSchemaV2String(provider);
+    const std::string key = std::string(provStr ? provStr : "local") + ":" +
+                            WideToUtf8(NormalizeUsernameKey(username));
+    std::string digestHex;
+    if (!ComputeSha256Hex(key, digestHex) || digestHex.size() < 16u) {
+        return L"default";
+    }
+    return Utf8ToWide(digestHex.substr(0, 16u));
+}
+
+std::wstring DownloadAndCacheOAuthAvatar(AuthProvider provider,
+                                         const std::wstring& username,
+                                         const std::string& avatarUrlUtf8,
+                                         const std::atomic<bool>& cancelFlag) {
+    if (avatarUrlUtf8.size() < 10u) {
+        return {};
+    }
+    const std::wstring avatarUrlW = TrimWide(Utf8ToWide(avatarUrlUtf8));
+    if (avatarUrlW.size() < 10u || avatarUrlW.rfind(L"https://", 0) != 0) {
+        return {};
+    }
+
+    std::vector<uint8_t> bytes;
+    if (!WinHttpDownloadHttpsBytes(avatarUrlW, kMaxAvatarBytes, bytes, cancelFlag)) {
+        return {};
+    }
+
+    const std::wstring ext = DetectImageExtensionFromBytes(bytes.data(), bytes.size());
+    if (ext.empty()) {
+        return {};
+    }
+
+    const std::wstring dir = AuthManager::GetAvatarsDir();
+    const std::wstring stem = L"oauth_" + ComputeAvatarStemHash16(provider, username);
+    const std::wstring destPath = dir + L"\\" + stem + ext;
+    if (!AtomicWriteBinaryFile(destPath, bytes, nullptr)) {
+        return {};
+    }
+    RemoveAvatarVariantsExcept(dir, stem, ext);
+    return destPath;
+}
+
 bool ExtractTopLevelJsonStrings(std::string_view json,
                                 std::vector<std::pair<std::string, std::string>>& outPairs) {
     outPairs.clear();
@@ -1468,6 +1862,10 @@ AuthManager::~AuthManager() {
 
 std::wstring AuthManager::GetAuthConfigPath() {
     return BackupManager::Instance().GetConfigDir() + L"\\auth_config.json";
+}
+
+std::wstring AuthManager::GetAvatarsDir() {
+    return BackupManager::Instance().GetConfigDir() + L"\\avatars";
 }
 
 std::wstring AuthManager::EnsureAuthConfigFile() {
@@ -1614,6 +2012,12 @@ bool AuthManager::TryRestoreRememberedSession(AuthSession& outSession) {
                 std::string s;
                 if (!cur.ParseString(s)) return false;
                 parsed.sess.displayName = Utf8ToWide(s);
+            } else if (key == "avatarUrl") {
+                if (!cur.ParseString(parsed.sess.avatarUrl)) return false;
+            } else if (key == "avatarPath") {
+                std::string s;
+                if (!cur.ParseString(s)) return false;
+                parsed.sess.avatarPath = Utf8ToWide(s);
             } else if (key == "provider") {
                 if (cur.Peek() == '"') {
                     if (!cur.ParseString(parsed.providerRaw)) return false;
@@ -1693,13 +2097,21 @@ bool AuthManager::TryRestoreRememberedSession(AuthSession& outSession) {
             return false;
         }
         parsed.sess.username = matchedAccount->username;
-        if (parsed.sess.displayName.empty()) {
-            parsed.sess.displayName = matchedAccount->displayName.empty()
-                                          ? matchedAccount->username
-                                          : matchedAccount->displayName;
+        const std::wstring rawDisp = parsed.sess.displayName.empty()
+                                         ? matchedAccount->displayName
+                                         : parsed.sess.displayName;
+        parsed.sess.displayName = SanitizeDisplayName(rawDisp, matchedAccount->username);
+        if (parsed.sess.avatarPath.empty() && !matchedAccount->avatarPath.empty()) {
+            parsed.sess.avatarPath = matchedAccount->avatarPath;
         }
-    } else if (parsed.sess.displayName.empty()) {
-        parsed.sess.displayName = parsed.sess.username;
+    } else {
+        parsed.sess.displayName = SanitizeDisplayName(parsed.sess.displayName, parsed.sess.username);
+    }
+
+    if (!parsed.sess.avatarPath.empty() &&
+        parsed.sess.avatarPath.rfind(L"preset:", 0) != 0 &&
+        !FileExistsRegular(parsed.sess.avatarPath)) {
+        parsed.sess.avatarPath.clear();
     }
 
     {
@@ -1720,12 +2132,7 @@ AuthOpResult AuthManager::RegisterLocalSync(const std::wstring& displayName,
         return res;
     }
 
-    std::wstring trimmedDisplay = TrimWide(displayName);
-    if (trimmedDisplay.empty()) {
-        trimmedDisplay = trimmedUser;
-    } else if (trimmedDisplay.size() > kMaxDisplayNameLength) {
-        trimmedDisplay.resize(kMaxDisplayNameLength);
-    }
+    std::wstring trimmedDisplay = SanitizeDisplayName(displayName, trimmedUser);
 
     if (password.size() < kMinPasswordLength) {
         res.errorMessage = L"Mật khẩu phải có ít nhất 6 ký tự.";
@@ -1852,7 +2259,10 @@ AuthOpResult AuthManager::LoginLocalSync(const std::wstring& usernameOrEmail,
     AuthSession sess{};
     sess.loggedIn = true;
     sess.username = found->username;
-    sess.displayName = found->displayName.empty() ? found->username : found->displayName;
+    sess.displayName = SanitizeDisplayName(found->displayName, found->username);
+    if (!found->avatarPath.empty() && FileExistsRegular(found->avatarPath)) {
+        sess.avatarPath = found->avatarPath;
+    }
     sess.provider = AuthProvider::Local;
     sess.rememberMe = rememberMe;
     sess.loginAtIso = FormatUtcIso8601();
@@ -1934,6 +2344,251 @@ AuthOpResult AuthManager::ResetLocalPasswordSync(const std::wstring& usernameOrE
     }
 
     res.ok = true;
+    return res;
+}
+
+bool ResizeImageToPng256(const std::wstring& srcPath, const std::wstring& destPngPath) noexcept {
+    HRESULT coHr = ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const bool didInit = SUCCEEDED(coHr);
+    bool ok = false;
+
+    IWICImagingFactory* factory = nullptr;
+    IWICBitmapDecoder* decoder = nullptr;
+    IWICBitmapFrameDecode* frame = nullptr;
+    IWICBitmapScaler* scaler = nullptr;
+    IWICFormatConverter* conv = nullptr;
+    IWICStream* stream = nullptr;
+    IWICBitmapEncoder* encoder = nullptr;
+    IWICBitmapFrameEncode* encFrame = nullptr;
+
+    do {
+        if (FAILED(::CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                      IID_PPV_ARGS(&factory))) || !factory) break;
+        if (FAILED(factory->CreateDecoderFromFilename(srcPath.c_str(), nullptr, GENERIC_READ,
+                                                      WICDecodeMetadataCacheOnLoad, &decoder)) || !decoder) break;
+        if (FAILED(decoder->GetFrame(0, &frame)) || !frame) break;
+
+        UINT origW = 0, origH = 0;
+        if (FAILED(frame->GetSize(&origW, &origH)) || origW == 0 || origH == 0) break;
+
+        constexpr UINT kMaxDim = 256u;
+        UINT dstW = origW, dstH = origH;
+        if (origW > kMaxDim || origH > kMaxDim) {
+            if (origW >= origH) {
+                dstW = kMaxDim;
+                dstH = (std::max)(1u, static_cast<UINT>(static_cast<double>(origH) * kMaxDim / origW));
+            } else {
+                dstH = kMaxDim;
+                dstW = (std::max)(1u, static_cast<UINT>(static_cast<double>(origW) * kMaxDim / origH));
+            }
+        }
+
+        if (FAILED(factory->CreateBitmapScaler(&scaler)) || !scaler) break;
+        if (FAILED(scaler->Initialize(frame, dstW, dstH, WICBitmapInterpolationModeHighQualityCubic))) break;
+        if (FAILED(factory->CreateFormatConverter(&conv)) || !conv) break;
+        if (FAILED(conv->Initialize(scaler, GUID_WICPixelFormat32bppBGRA,
+                                    WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) break;
+
+        const std::wstring tmpPath = destPngPath + L".tmp";
+        if (FAILED(factory->CreateStream(&stream)) || !stream) break;
+        if (FAILED(stream->InitializeFromFilename(tmpPath.c_str(), GENERIC_WRITE))) break;
+        if (FAILED(factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder)) || !encoder) break;
+        if (FAILED(encoder->Initialize(stream, WICBitmapEncoderNoCache))) break;
+        if (FAILED(encoder->CreateNewFrame(&encFrame, nullptr)) || !encFrame) break;
+        if (FAILED(encFrame->Initialize(nullptr))) break;
+        if (FAILED(encFrame->SetSize(dstW, dstH))) break;
+        WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppBGRA;
+        (void)encFrame->SetPixelFormat(&fmt);
+        if (FAILED(encFrame->WriteSource(conv, nullptr))) break;
+        if (FAILED(encFrame->Commit())) break;
+        if (FAILED(encoder->Commit())) break;
+
+        encFrame->Release(); encFrame = nullptr;
+        encoder->Release(); encoder = nullptr;
+        stream->Release(); stream = nullptr;
+
+        if (::MoveFileExW(tmpPath.c_str(), destPngPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            ok = true;
+        } else {
+            ::DeleteFileW(tmpPath.c_str());
+        }
+    } while (false);
+
+    if (encFrame) encFrame->Release();
+    if (encoder) encoder->Release();
+    if (stream) stream->Release();
+    if (conv) conv->Release();
+    if (scaler) scaler->Release();
+    if (frame) frame->Release();
+    if (decoder) decoder->Release();
+    if (factory) factory->Release();
+    if (didInit) ::CoUninitialize();
+    return ok;
+}
+
+AuthOpResult AuthManager::UpdateLocalProfileSync(const std::wstring& newDisplayName,
+                                                 const std::wstring& newAvatarSrcPathOrEmpty,
+                                                 bool clearAvatar) {
+    AuthOpResult res{};
+    AuthSession sess = GetCurrentSession();
+    if (!sess.loggedIn) {
+        res.errorMessage = L"Bạn cần đăng nhập trước khi cập nhật hồ sơ.";
+        return res;
+    }
+
+    const std::wstring trimmedName = TrimWide(newDisplayName);
+    if (!trimmedName.empty()) {
+        sess.displayName = SanitizeDisplayName(trimmedName, sess.username);
+    } else {
+        sess.displayName = SanitizeDisplayName(sess.displayName, sess.username);
+    }
+
+    const std::wstring avatarsDir = GetAvatarsDir();
+    const std::wstring stem = L"local_" + ComputeAvatarStemHash16(sess.provider, sess.username);
+
+    if (clearAvatar) {
+        sess.avatarPath.clear();
+        RemoveAvatarVariantsExcept(avatarsDir, stem, {});
+    } else if (!newAvatarSrcPathOrEmpty.empty()) {
+        if (newAvatarSrcPathOrEmpty.rfind(L"preset:", 0) == 0) {
+            sess.avatarPath = newAvatarSrcPathOrEmpty;
+            RemoveAvatarVariantsExcept(avatarsDir, stem, {});
+        } else {
+            std::vector<uint8_t> imgBytes;
+            if (!ReadBinaryFileWithLimit(newAvatarSrcPathOrEmpty, kMaxAvatarBytes, imgBytes)) {
+                res.errorMessage = L"Không thể đọc ảnh đại diện (tối đa 10 MB).";
+                return res;
+            }
+            const std::wstring ext = DetectImageExtensionFromBytes(imgBytes.data(), imgBytes.size());
+            if (ext.empty()) {
+                res.errorMessage = L"Định dạng ảnh không được hỗ trợ (chỉ PNG, JPEG, GIF, WEBP).";
+                return res;
+            }
+            const std::wstring destPng = avatarsDir + L"\\" + stem + L".png";
+            if (ResizeImageToPng256(newAvatarSrcPathOrEmpty, destPng)) {
+                RemoveAvatarVariantsExcept(avatarsDir, stem, L".png");
+                sess.avatarPath = destPng;
+            } else {
+                const std::wstring destPath = avatarsDir + L"\\" + stem + ext;
+                std::wstring writeErr;
+                if (!AtomicWriteBinaryFile(destPath, imgBytes, &writeErr)) {
+                    BackupManager::Instance().LogError(
+                        "AuthManager", "AtomicWriteBinaryFile(avatar)", 0, WideToUtf8(writeErr));
+                    res.errorMessage = L"Không thể lưu ảnh đại diện vào thư mục config\\avatars.";
+                    return res;
+                }
+                RemoveAvatarVariantsExcept(avatarsDir, stem, ext);
+                sess.avatarPath = destPath;
+            }
+        }
+    }
+
+    if (sess.provider == AuthProvider::Local) {
+        std::lock_guard<std::mutex> ioLock(gAccountsIoMutex);
+        std::vector<LocalAccountRecord> accounts;
+        (void)LoadLocalAccounts(accounts);
+        const std::wstring normKey = NormalizeUsernameKey(sess.username);
+        bool found = false;
+        for (LocalAccountRecord& acc : accounts) {
+            if (NormalizeUsernameKey(acc.username) == normKey) {
+                acc.displayName = sess.displayName;
+                acc.avatarPath = sess.avatarPath;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            res.errorMessage = L"Không tìm thấy tài khoản cục bộ để cập nhật.";
+            return res;
+        }
+        if (!SaveLocalAccountsAtomic(accounts)) {
+            res.errorMessage = L"Không thể lưu hồ sơ vào tệp tài khoản cục bộ.";
+            return res;
+        }
+    }
+
+    if (sess.rememberMe && sess.provider != AuthProvider::Guest &&
+        IsValidSha256Hex64(sess.sessionTokenHash)) {
+        (void)SaveSessionAtomic(sess);
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(sessionMutex_);
+        currentSession_ = sess;
+    }
+
+    res.ok = true;
+    res.session = std::move(sess);
+    return res;
+}
+
+AuthOpResult AuthManager::ChangeLocalPasswordSync(const std::wstring& currentPassword,
+                                                  const std::wstring& newPassword) {
+    AuthOpResult res{};
+    AuthSession sess = GetCurrentSession();
+    if (!sess.loggedIn || sess.provider != AuthProvider::Local) {
+        res.errorMessage = L"Tính năng đổi mật khẩu chỉ áp dụng cho tài khoản Sora cục bộ.";
+        return res;
+    }
+    if (currentPassword.empty()) {
+        res.errorMessage = L"Vui lòng nhập mật khẩu hiện tại.";
+        return res;
+    }
+    if (newPassword.size() < kMinPasswordLength) {
+        res.errorMessage = L"Mật khẩu mới phải có ít nhất 6 ký tự.";
+        return res;
+    }
+
+    std::lock_guard<std::mutex> ioLock(gAccountsIoMutex);
+    std::vector<LocalAccountRecord> accounts;
+    (void)LoadLocalAccounts(accounts);
+
+    const std::wstring normKey = NormalizeUsernameKey(sess.username);
+    LocalAccountRecord* target = nullptr;
+    for (LocalAccountRecord& acc : accounts) {
+        if (NormalizeUsernameKey(acc.username) == normKey) {
+            target = &acc;
+            break;
+        }
+    }
+    if (target == nullptr) {
+        res.errorMessage = L"Không tìm thấy tài khoản cục bộ hiện tại.";
+        return res;
+    }
+
+    std::string checkHash;
+    if (!HashPasswordWithSalt(target->saltHex, currentPassword, checkHash)) {
+        res.errorMessage = L"Lỗi xác thực mật khẩu hiện tại (CNG).";
+        return res;
+    }
+    const bool matched = ConstantTimeEqual(checkHash, target->passwordHashHex);
+    SecureZeroString(checkHash);
+    if (!matched) {
+        res.errorMessage = L"Mật khẩu hiện tại không chính xác.";
+        return res;
+    }
+
+    std::string newSaltHex;
+    if (!GenerateSaltHex(newSaltHex)) {
+        res.errorMessage = L"Không thể tạo salt bảo mật mới (CNG).";
+        return res;
+    }
+    std::string newHashHex;
+    if (!HashPasswordWithSalt(newSaltHex, newPassword, newHashHex)) {
+        res.errorMessage = L"Không thể mã hóa mật khẩu mới bằng SHA-256 (CNG).";
+        return res;
+    }
+
+    target->saltHex = std::move(newSaltHex);
+    target->passwordHashHex = std::move(newHashHex);
+
+    if (!SaveLocalAccountsAtomic(accounts)) {
+        res.errorMessage = L"Không thể lưu mật khẩu mới vào tệp tài khoản cục bộ.";
+        return res;
+    }
+
+    res.ok = true;
+    res.session = std::move(sess);
     return res;
 }
 
@@ -2266,6 +2921,7 @@ void AuthManager::StartOAuthAsync(AuthProvider provider,
 
                 std::wstring username;
                 std::wstring displayName;
+                std::string avatarUrl;
 
                 if (useDirectOAuth) {
                     // 1. CSRF state verification (constant-time)
@@ -2385,15 +3041,25 @@ void AuthManager::StartOAuthAsync(AuthProvider provider,
                         const std::string sub = FindJsonString(userFields, "sub");
                         const std::string name = FindJsonString(userFields, "name");
                         const std::string givenName = FindJsonString(userFields, "given_name");
+                        const std::string picture = FindJsonString(userFields, "picture");
                         username = TrimWide(Utf8ToWide(!email.empty() ? email : sub));
-                        displayName = TrimWide(Utf8ToWide(!name.empty() ? name : givenName));
+                        const std::string rawDisp = !name.empty() ? name : (!givenName.empty() ? givenName : email);
+                        displayName = SanitizeDisplayName(Utf8ToWide(rawDisp), Utf8ToWide(!email.empty() ? email : sub));
+                        if (picture.rfind("https://", 0) == 0) {
+                            avatarUrl = picture;
+                        }
                     } else {
                         const std::string handle = FindJsonString(userFields, "username");
                         const std::string email = FindJsonString(userFields, "email");
                         const std::string id = FindJsonString(userFields, "id");
                         const std::string globalName = FindJsonString(userFields, "global_name");
+                        const std::string avatarHash = FindJsonString(userFields, "avatar");
                         username = TrimWide(Utf8ToWide(!handle.empty() ? handle : (!email.empty() ? email : id)));
-                        displayName = TrimWide(Utf8ToWide(!globalName.empty() ? globalName : handle));
+                        const std::string rawDisp = !globalName.empty() ? globalName : (!handle.empty() ? handle : id);
+                        displayName = SanitizeDisplayName(Utf8ToWide(rawDisp), Utf8ToWide(!handle.empty() ? handle : id));
+                        if (IsSafeAsciiToken(id, false) && IsSafeAsciiToken(avatarHash, true)) {
+                            avatarUrl = "https://cdn.discordapp.com/avatars/" + id + "/" + avatarHash + ".png?size=128";
+                        }
                     }
 
                     SendHttpResponse(clientSock.Get(), 200, "OK", BuildOAuthHtmlPage(true));
@@ -2415,16 +3081,19 @@ void AuthManager::StartOAuthAsync(AuthProvider provider,
                     username.resize(kMaxUsernameLength);
                 }
 
-                if (displayName.empty()) {
-                    displayName = username;
-                } else if (displayName.size() > kMaxDisplayNameLength) {
-                    displayName.resize(kMaxDisplayNameLength);
+                displayName = SanitizeDisplayName(displayName, username);
+
+                std::wstring avatarPath;
+                if (!avatarUrl.empty()) {
+                    avatarPath = DownloadAndCacheOAuthAvatar(provider, username, avatarUrl, cancelOAuth_);
                 }
 
                 AuthSession sess{};
                 sess.loggedIn = true;
                 sess.username = std::move(username);
                 sess.displayName = std::move(displayName);
+                sess.avatarUrl = std::move(avatarUrl);
+                sess.avatarPath = std::move(avatarPath);
                 sess.provider = provider;
                 sess.rememberMe = true;
                 sess.loginAtIso = FormatUtcIso8601();

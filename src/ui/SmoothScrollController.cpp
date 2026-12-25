@@ -20,14 +20,13 @@ float SmoothScrollController::SnapToDevicePixel(float dip, float dpiScale) noexc
 }
 
 float SmoothScrollController::SnappedY(float dpiScale) const noexcept {
-    return SnapToDevicePixel(currentY_, dpiScale);
+    // Sub-pixel scroll while animating eliminates 1px/0px stair-step jitter at slow wheel speeds.
+    // Snap cleanly to physical pixel only once settled.
+    return animating_ ? currentY_ : SnapToDevicePixel(currentY_, dpiScale);
 }
 
 bool SmoothScrollController::IsReducedMotionEnabled() noexcept {
-    BOOL animEnabled = TRUE;
-    if (::SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animEnabled, 0) != FALSE) {
-        return animEnabled == FALSE;
-    }
+    // Always keep in-app animations enabled regardless of Windows' SPI_GETCLIENTAREAANIMATION tweak.
     return false;
 }
 
@@ -67,6 +66,20 @@ void SmoothScrollController::OnWheelDelta(float rawDelta) noexcept {
     if (!std::isfinite(rawDelta) || rawDelta == 0.0f) {
         return;
     }
+
+    // Encoder bounce filter: ignore a single opposing tick within 55ms
+    // (real direction reversal passes after >55ms or 2 consecutive opposing ticks).
+    const unsigned long long nowMs = ::GetTickCount64();
+    const int dir = (rawDelta > 0.0f) ? 1 : -1;
+    if (lastWheelDir_ != 0 && dir != lastWheelDir_ && (nowMs - lastWheelTickMs_) <= 55ull) {
+        ++pendingOppCount_;
+        if (pendingOppCount_ < 2) {
+            return;
+        }
+    }
+    lastWheelDir_ = dir;
+    lastWheelTickMs_ = nowMs;
+    pendingOppCount_ = 0;
 
     // Clear fractional accumulator immediately on direction reversal so opposing motion has zero lag.
     if (wheelDeltaAccum_ * rawDelta < 0.0f) {

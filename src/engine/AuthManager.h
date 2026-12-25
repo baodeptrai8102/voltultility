@@ -20,6 +20,8 @@ struct AuthSession {
     bool loggedIn = false;
     std::wstring username;
     std::wstring displayName;
+    std::string avatarUrl;
+    std::wstring avatarPath;
     AuthProvider provider = AuthProvider::None;
     bool rememberMe = false;
     std::string sessionTokenHash; // 64-char lowercase SHA-256 hex (Schema v2)
@@ -44,6 +46,7 @@ public:
     // Ensures config/auth_config.json template exists (atomic write if missing)
     static std::wstring EnsureAuthConfigFile();
     static std::wstring GetAuthConfigPath();
+    static std::wstring GetAvatarsDir();
     static bool HasOAuthUrlConfigured(AuthProvider provider);
 
     // Password strength (0=empty, 1=weak, 2=medium, 3=strong)
@@ -68,6 +71,11 @@ public:
                                 bool rememberMe);
     AuthOpResult ResetLocalPasswordSync(const std::wstring& usernameOrEmail,
                                         const std::wstring& newPassword);
+    AuthOpResult UpdateLocalProfileSync(const std::wstring& newDisplayName,
+                                        const std::wstring& newAvatarSrcPathOrEmpty,
+                                        bool clearAvatar = false);
+    AuthOpResult ChangeLocalPasswordSync(const std::wstring& currentPassword,
+                                         const std::wstring& newPassword);
     AuthOpResult LoginGuestSync();
     bool DeleteLocalAccountSync(const std::wstring& usernameOrEmail);
     void SignOutSync(); // Deletes config/auth_session.json & clears current session

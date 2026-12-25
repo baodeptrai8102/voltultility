@@ -761,9 +761,22 @@ bool HttpGetTextSync(const std::string& url,
         ::WinHttpAddRequestHeaders(hRequest.Get(), hdr, static_cast<DWORD>(-1), WINHTTP_ADDREQ_FLAG_ADD);
     }
 
-    if (!::WinHttpSendRequest(hRequest.Get(), WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
-        !::WinHttpReceiveResponse(hRequest.Get(), nullptr)) {
+    bool sentOk = false;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (::WinHttpSendRequest(hRequest.Get(), WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+            ::WinHttpReceiveResponse(hRequest.Get(), nullptr)) {
+            sentOk = true;
+            break;
+        }
         outWinErr = ::GetLastError();
+        if (attempt == 0 && outWinErr == ERROR_WINHTTP_CONNECTION_ERROR &&
+            !cancelFlag.load(std::memory_order_acquire)) {
+            ::Sleep(250);
+            continue;
+        }
+        break;
+    }
+    if (!sentOk) {
         return false;
     }
 
@@ -855,9 +868,21 @@ bool HttpGetFinalRedirectUrlSync(const std::string& url,
     DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
     ::WinHttpSetOption(hRequest.Get(), WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
 
-    if (!::WinHttpSendRequest(hRequest.Get(), WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
-        !::WinHttpReceiveResponse(hRequest.Get(), nullptr)) {
+    bool headOk = false;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (::WinHttpSendRequest(hRequest.Get(), WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+            ::WinHttpReceiveResponse(hRequest.Get(), nullptr)) {
+            headOk = true;
+            break;
+        }
         outWinErr = ::GetLastError();
+        if (attempt == 0 && outWinErr == ERROR_WINHTTP_CONNECTION_ERROR) {
+            ::Sleep(250);
+            continue;
+        }
+        break;
+    }
+    if (!headOk) {
         return false;
     }
 

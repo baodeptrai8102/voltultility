@@ -212,15 +212,19 @@ private:
     mutable IDWriteFactory*    cachedDw_        = nullptr;
     mutable ID2D1Factory*      cachedFactory_   = nullptr;
     mutable ID2D1StrokeStyle*  roundStroke_     = nullptr;
+    mutable ID2D1StrokeStyle*  dashStroke_      = nullptr;
     mutable ID2D1LinearGradientBrush* cardBgBrush_ = nullptr;
     mutable std::array<ID2D1LinearGradientBrush*, 3> accentBrushes_{};
     struct SparklineCache {
-        ID2D1PathGeometry*    fillGeo = nullptr;
-        ID2D1PathGeometry*    lineGeo = nullptr;
-        D2D1_RECT_F           rect{};
-        float                 maxVal = 0.0f;
-        int                   count  = 0;
-        std::array<float, 60> values{};
+        ID2D1PathGeometry*        fillGeo   = nullptr;
+        ID2D1PathGeometry*        lineGeo   = nullptr;
+        ID2D1LinearGradientBrush* fillBrush = nullptr;
+        D2D1_RECT_F               rect{};
+        float                     maxVal    = 0.0f;
+        int                       count     = 0;
+        float                     lastX     = 0.0f;
+        float                     lastY     = 0.0f;
+        std::array<float, 60>     values{};
     };
     mutable std::array<SparklineCache, 4> sparkCaches_{};
     mutable ID2D1PathGeometry* geoFooterUpdate_ = nullptr;

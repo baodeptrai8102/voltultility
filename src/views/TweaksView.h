@@ -15,6 +15,9 @@
 #include "ui/SmoothScrollController.h"
 #include "views/AppManagerSubView.h"
 #include "views/CleanerSubView.h"
+#include "views/DriverBackupSubView.h"
+#include "views/DuplicateFinderSubView.h"
+#include "views/KeyRemapSubView.h"
 #include "views/GameConfigSubView.h"
 #include "views/HealthCheckSubView.h"
 #include "views/HyperCoreSubView.h"
@@ -30,23 +33,26 @@ namespace volt {
 
 class TweaksView final : public ViewBase {
 public:
-    static constexpr int kSidebarCount           = 16;
-    static constexpr int kSidebarHyperCoreIndex  = 0;
-    static constexpr int kSidebarOverviewIndex   = 1;
-    static constexpr int kSidebarHardwareIndex   = 2;
-    static constexpr int kSidebarNetworkIndex    = 3;
-    static constexpr int kSidebarDnsIndex        = 4;
-    static constexpr int kSidebarSpeedTestIndex  = 5;
-    static constexpr int kSidebarAdvancedIndex   = 6;
-    static constexpr int kSidebarCleanerIndex    = 7;
-    static constexpr int kSidebarAppsIndex       = 8;
-    static constexpr int kSidebarStartupIndex    = 9;
-    static constexpr int kSidebarPowerIndex      = 10;
-    static constexpr int kSidebarShutdownIndex   = 11;
-    static constexpr int kSidebarProToolsIndex   = 12;
-    static constexpr int kSidebarGameConfigIndex = 13;
-    static constexpr int kSidebarHealthIndex     = 14;
-    static constexpr int kSidebarInventoryIndex  = 15;
+    static constexpr int kSidebarCount                = 19;
+    static constexpr int kSidebarHyperCoreIndex       = 0;
+    static constexpr int kSidebarOverviewIndex        = 1;
+    static constexpr int kSidebarHardwareIndex        = 2;
+    static constexpr int kSidebarNetworkIndex         = 3;
+    static constexpr int kSidebarDnsIndex             = 4;
+    static constexpr int kSidebarSpeedTestIndex       = 5;
+    static constexpr int kSidebarAdvancedIndex        = 6;
+    static constexpr int kSidebarCleanerIndex         = 7;
+    static constexpr int kSidebarDuplicateFinderIndex = 8;
+    static constexpr int kSidebarAppsIndex            = 9;
+    static constexpr int kSidebarStartupIndex         = 10;
+    static constexpr int kSidebarPowerIndex           = 11;
+    static constexpr int kSidebarShutdownIndex        = 12;
+    static constexpr int kSidebarDriverBackupIndex    = 13;
+    static constexpr int kSidebarKeyRemapIndex        = 14;
+    static constexpr int kSidebarProToolsIndex        = 15;
+    static constexpr int kSidebarGameConfigIndex      = 16;
+    static constexpr int kSidebarHealthIndex          = 17;
+    static constexpr int kSidebarInventoryIndex       = 18;
 
     TweaksView();
     ~TweaksView() override;
@@ -130,6 +136,9 @@ public:
     HyperCoreSubView& HyperCoreView() noexcept { return hyperCoreSubView_; }
     SpeedTestSubView& SpeedTestView() noexcept { return speedTestSubView_; }
     CleanerSubView& CleanerView() noexcept { return cleanerSubView_; }
+    DuplicateFinderSubView& DuplicateFinderView() noexcept { return duplicateFinderSubView_; }
+    DriverBackupSubView& DriverBackupView() noexcept { return driverBackupSubView_; }
+    KeyRemapSubView& KeyRemapView() noexcept { return keyRemapSubView_; }
     AppManagerSubView& AppManagerView() noexcept { return appManagerSubView_; }
     StartupSubView& StartupView() noexcept { return startupSubView_; }
     PowerSubView& PowerView() noexcept { return powerSubView_; }
@@ -166,9 +175,11 @@ public:
 private:
     static constexpr int kGroupCount = 4;
     static constexpr int kMaxSubTabs = 5;
+    static constexpr int kSidebarGroupCount = 5;
 
     enum class HitKind : int {
         None = 0,
+        SidebarGroupHeader,
         SidebarGroup,
         SearchBox,
         SearchClear,
@@ -279,15 +290,16 @@ private:
     };
 
     struct LayoutMetrics {
-        // Full-height Left Sidebar (208px fixed, 3 groups, 15 navigation items + compact status progress)
+        // Full-height Left Sidebar (208px fixed, 5 collapsible accordion groups, 19 items + fixed footer)
         D2D1_RECT_F sidebarCard{};
+        D2D1_RECT_F sidebarScrollViewport{};
+        std::array<D2D1_RECT_F, kSidebarGroupCount> sidebarGroupHeaderRects{};
+        std::array<D2D1_RECT_F, kSidebarGroupCount> sidebarGroupClipRects{};
         std::array<D2D1_RECT_F, kSidebarCount> sidebarGroupRects{};
-        float sidebarItemH = 34.0f;
-        float sidebarItemGap = 3.0f;
-        float sidebarGroup2DividerY = 0.0f;
-        float sidebarGroup2LabelY = 0.0f;
-        float sidebarGroup3DividerY = 0.0f;
-        float sidebarGroup3LabelY = 0.0f;
+        float sidebarContentH = 0.0f;
+        float sidebarMaxScroll = 0.0f;
+        float sidebarItemH = 36.0f;
+        float sidebarItemGap = 2.0f;
         float sidebarDividerY = 0.0f;
         D2D1_RECT_F sidebarProgressTrack{};
 
@@ -465,14 +477,22 @@ private:
     std::string dnsApplyingId_;
     bool warnRestorePointBeforeRisky_ = true;
 
-    // Sliding left sidebar active pill animation (260ms EaseOutCubic, 0% idle CPU on settle)
-    static constexpr float kSidebarAnimSec = 0.26f;
+    // Sliding left sidebar active pill animation (180ms EaseOutCubic, 0% idle CPU on settle)
+    static constexpr float kSidebarAnimSec = 0.18f;
+    static constexpr float kSidebarGroupAnimSec = 0.22f;
     bool sidebarPillInitialized_ = false;
     bool sidebarAnimating_ = false;
     float sidebarAnimElapsed_ = 0.0f;
     float sidebarPillStartY_ = 0.0f;
     float sidebarPillCurrentY_ = 0.0f;
     float sidebarPillTargetY_ = 0.0f;
+    std::array<bool, kSidebarGroupCount> sidebarGroupExpanded_{true, false, false, false, false};
+    std::array<float, kSidebarGroupCount> sidebarGroupProgress_{1.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    std::array<float, kSidebarGroupCount> sidebarGroupAnimStart_{1.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    std::array<float, kSidebarGroupCount> sidebarGroupAnimElapsed_{kSidebarGroupAnimSec, kSidebarGroupAnimSec, kSidebarGroupAnimSec, kSidebarGroupAnimSec, kSidebarGroupAnimSec};
+    std::array<bool, kSidebarGroupCount> sidebarGroupAnimating_{false, false, false, false, false};
+    SmoothScrollController sidebarScroll_{};
+    mutable float sidebarMaxScroll_ = 0.0f;
 
     // Sliding sub-tab underline animation (280ms EaseOutCubic, 0% idle CPU on settle)
     static constexpr float kSubTabAnimSec = 0.28f;
@@ -537,12 +557,18 @@ private:
     mutable ID2D1PathGeometry* geoDnsCustomPlus_ = nullptr;
     mutable ID2D1PathGeometry* geoSidebarHyperCore_ = nullptr;
     mutable ID2D1PathGeometry* geoSidebarSpeedo_ = nullptr;
+    mutable IDWriteTextFormat* fontSidebarHeader_ = nullptr;
+    mutable IDWriteTextFormat* fontSidebarItem_ = nullptr;
+    mutable IDWriteTextFormat* fontSidebarItemActive_ = nullptr;
 
-    // Phase 27/32/49 Owned IconBitmapCache & 7 Hosted SubViews
+    // Phase 27/32/49 Owned IconBitmapCache & Hosted SubViews
     IconBitmapCache iconCache_;
     HyperCoreSubView hyperCoreSubView_;
     SpeedTestSubView speedTestSubView_;
     CleanerSubView cleanerSubView_;
+    DuplicateFinderSubView duplicateFinderSubView_;
+    DriverBackupSubView driverBackupSubView_;
+    KeyRemapSubView keyRemapSubView_;
     AppManagerSubView appManagerSubView_;
     StartupSubView startupSubView_;
     PowerSubView powerSubView_;

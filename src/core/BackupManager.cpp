@@ -1642,6 +1642,16 @@ AppSettingsRecord BackupManager::LoadAppSettings() const {
                     if (!cur.ParseBool(s.cleanReminderEnabled)) break;
                 } else if (field == "lastCleanedEpochSec") {
                     if (!cur.ParseUInt64(s.lastCleanedEpochSec)) break;
+                } else if (field == "themePresetId") {
+                    uint64_t tmp = 0;
+                    if (!cur.ParseUInt64(tmp)) break;
+                    s.themePresetId = (tmp <= 6u) ? static_cast<int>(tmp) : 0;
+                } else if (field == "customAccentRgb") {
+                    uint64_t tmp = 0x2563EBu;
+                    if (!cur.ParseUInt64(tmp)) break;
+                    s.customAccentRgb = static_cast<uint32_t>(tmp & 0xFFFFFFu);
+                } else if (field == "sparkleEnabled") {
+                    if (!cur.ParseBool(s.sparkleEnabled)) break;
                 } else {
                     if (!cur.SkipValue()) break;
                 }
@@ -1692,6 +1702,12 @@ bool BackupManager::SaveAppSettingsAtomic(const AppSettingsRecord& s) const {
     json.append(s.cleanReminderEnabled ? "true" : "false");
     json.append(",\n  \"lastCleanedEpochSec\": ");
     json.append(std::to_string(s.lastCleanedEpochSec));
+    json.append(",\n  \"themePresetId\": ");
+    json.append(std::to_string(s.themePresetId));
+    json.append(",\n  \"customAccentRgb\": ");
+    json.append(std::to_string(s.customAccentRgb & 0xFFFFFFu));
+    json.append(",\n  \"sparkleEnabled\": ");
+    json.append(s.sparkleEnabled ? "true" : "false");
     json.append("\n}\n");
 
     std::lock_guard<std::mutex> lock(mutex_);

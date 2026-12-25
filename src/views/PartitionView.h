@@ -16,6 +16,9 @@ struct PartitionViewCallbacks {
     std::function<void()> onRescanDisks;
     std::function<void(std::vector<PendingPartitionOp>)> onExecuteQueue;
     std::function<void(wchar_t driveLetter, bool isSsd)> onCleanAndTrim;
+    std::function<void(int diskIndex, int partitionNumber, wchar_t driveLetter, std::wstring fsType, std::wstring label)> onFormatPartition;
+    std::function<void(int diskIndex, int partitionNumber, wchar_t oldLetter, wchar_t newLetter)> onChangeDriveLetter;
+    std::function<void(wchar_t driveLetter, bool fixErrors)> onRunChkdsk;
 };
 
 class PartitionView final : public ViewBase {
@@ -36,6 +39,7 @@ public:
     bool OnMouseDown(float x, float y, const D2D1_RECT_F& bounds) override;
     bool OnMouseUp(float x, float y, const D2D1_RECT_F& bounds) override;
     bool OnMouseWheel(float delta, const D2D1_RECT_F& bounds) override;
+    bool OnRightClick(float x, float y, const D2D1_RECT_F& bounds);
     bool OnChar(wchar_t ch) override;
     bool OnKeyDown(WPARAM vk) override;
     void OnDeactivate() override;
@@ -49,6 +53,7 @@ private:
     static constexpr int kMaxDiskSwitchPills = 6;
     static constexpr int kMaxLetterPills = 12;
     static constexpr int kQuickChipCount = 3;
+    static constexpr int kContextMenuItemCount = 15;
 
     enum class ModalKind : int {
         None = 0,
@@ -56,7 +61,10 @@ private:
         Create = 2,
         Merge = 3,
         Rename = 4,
-        ConfirmApply = 5
+        ConfirmApply = 5,
+        Format = 6,
+        ChangeLetter = 7,
+        Properties = 8
     };
 
     enum class HitKind : int {
@@ -73,12 +81,14 @@ private:
         BtnRescan,
         MapSegment,
         TableRow,
+        CtxMenuItem,
         ModalClose,
         ModalCancel,
         ModalConfirm,
         ModalSlider,
         ModalLetterPill,
         ModalQuickChip,
+        ModalFsChip,
         ModalInputBox,
         ModalScrim
     };
@@ -129,6 +139,9 @@ private:
         float tableRowHeight = 46.0f;
         float tableMaxScroll = 0.0f;
 
+        D2D1_RECT_F ctxMenuRect{};
+        std::array<D2D1_RECT_F, kContextMenuItemCount> ctxItemRects{};
+
         // Active modal rects (valid when modalKind_ != ModalKind::None)
         D2D1_RECT_F modalCard{};
         D2D1_RECT_F modalCloseBtn{};
@@ -140,6 +153,7 @@ private:
         int modalLetterCount = 0;
         std::array<D2D1_RECT_F, kMaxLetterPills> modalLetterRects{};
         std::array<D2D1_RECT_F, kQuickChipCount> modalQuickChipRects{};
+        std::array<D2D1_RECT_F, kQuickChipCount> modalFsChipRects{};
         D2D1_RECT_F modalListRect{};
     };
 
@@ -153,8 +167,14 @@ private:
     void OpenCreateModal();
     void OpenMergeModal();
     void OpenRenameModal();
+    void OpenFormatModal();
+    void OpenChangeLetterModal();
+    void OpenPropertiesModal();
     void OpenConfirmApplyModal();
     void CloseModal();
+    void CloseContextMenu() noexcept;
+    void ExecuteContextMenuItem(int idx);
+    void ExecuteAdvAction(int idx);
     void SubmitActiveModal();
     bool IsRenameLabelValid() const noexcept;
     void UpdateSliderFromMouseX(float x, const D2D1_RECT_F& trackRect);
@@ -166,6 +186,7 @@ private:
     void RenderToolbar(const UiResources& ui, const LayoutMetrics& m, const ToolbarEnableState& en) const;
     void RenderDiskMap(const UiResources& ui, const LayoutMetrics& m) const;
     void RenderDetailsTable(const UiResources& ui, const LayoutMetrics& m) const;
+    void RenderContextMenu(const UiResources& ui, const LayoutMetrics& m) const;
     void RenderModal(const UiResources& ui, const LayoutMetrics& m, const D2D1_RECT_F& bounds) const;
 
     PartitionViewCallbacks cbs_{};
@@ -194,11 +215,18 @@ private:
     uint32_t modalTargetPartNum_ = 0;
     uint64_t modalTargetOffset_ = 0;
     std::wstring modalTargetFs_;
+    std::wstring modalFormatFs_ = L"NTFS";
     std::wstring modalOrigLabel_;
     std::wstring modalLabel_;
     wchar_t modalDriveLetter_ = 0;
     std::vector<wchar_t> modalAvailLetters_;
     std::wstring modalGuardHint_;
+    PartitionSegment modalPropsSeg_{};
+
+    // Right-click context menu state
+    bool ctxMenuOpen_ = false;
+    float ctxMenuX_ = 0.0f;
+    float ctxMenuY_ = 0.0f;
 
     HitResult hover_{};
     HitResult pressed_{};

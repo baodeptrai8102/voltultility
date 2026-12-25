@@ -3090,6 +3090,24 @@ std::vector<HyperCorePlanItem> HyperCoreOrchestrator::BuildLiveCatalogSync(
         L"Tránh trò chơi bị chuyển sang nhân tiết kiệm điện làm tụt khung hình.", L"",
         HyperCoreLevel::High, HyperCoreRisk::Safe, false, false, hybridCpu, !hybridCpu,
         hybridCpu ? L"" : L"CPU không dùng kiến trúc nhân lai P/E");
+    add("hc_cpu_mmcss_prio_deep", HyperCoreZoneId::Cpu, "hw_cpu_mmcss_net_games_prio",
+        L"Đẩy ưu tiên luồng đồ họa và CPU riêng cho trò chơi",
+        L"Tối ưu nhánh ưu tiên đa phương tiện riêng cho game, giữ nguyên hoàn toàn âm thanh.", L"",
+        HyperCoreLevel::Basic, HyperCoreRisk::Safe, false, false, true, false, L"");
+    add("hc_cpu_sysresp_10", HyperCoreZoneId::Cpu, "hw_cpu_bg_services_prio_balance",
+        L"Cân bằng tỷ lệ CPU dự trữ cho trò chơi (10%)",
+        L"Giảm phần CPU dành cho tác vụ phụ nền từ 20% xuống 10% hợp lệ của Windows.", L"",
+        HyperCoreLevel::Medium, HyperCoreRisk::Safe, false, false, true, false, L"");
+    add("hc_cpu_input_mouse_q", HyperCoreZoneId::Cpu, "ov_lat_mouse_queue_64",
+        L"Thu gọn hàng đợi ngắt chuột để phản hồi tức thì",
+        L"Giảm số gói chuột xếp hàng chờ xử lý giúp thao tác kéo tâm nhạy và đều hơn.",
+        L"Cần khởi động lại máy để áp dụng kích thước hàng đợi mới.",
+        HyperCoreLevel::High, HyperCoreRisk::Warn, true, true, true, false, L"");
+    add("hc_cpu_input_kbd_q", HyperCoreZoneId::Cpu, "ov_lat_kbd_queue_64",
+        L"Thu gọn hàng đợi ngắt bàn phím giảm trễ phím",
+        L"Giảm độ trễ đệm khi nhấn tổ hợp phím nhanh trong trò chơi cạnh tranh.",
+        L"Cần khởi động lại máy để áp dụng kích thước hàng đợi mới.",
+        HyperCoreLevel::High, HyperCoreRisk::Warn, true, true, true, false, L"");
 
     // ------------------------------------------------------------------------
     // Zone 1: Đồ họa (GPU) — 7 items (vendor-filtered dynamically!)
@@ -3127,6 +3145,23 @@ std::vector<HyperCorePlanItem> HyperCoreOrchestrator::BuildLiveCatalogSync(
         L"Giảm hiện tượng khựng nhẹ do hạ xung sâu trên card đồ họa AMD.", L"",
         HyperCoreLevel::High, HyperCoreRisk::Safe, false, false, hw.hasAmdGpu, !hw.hasAmdGpu,
         hw.hasAmdGpu ? L"" : L"Máy không có card đồ họa AMD");
+    add("hc_gpu_shader_d3d", HyperCoreZoneId::Gpu, "hw_gpu_shader_cache_unlimited_d3d",
+        L"Giữ ổn định bộ nhớ đệm đổ bóng DirectX",
+        L"Hạn chế khựng khung hình do biên dịch lại hiệu ứng mỗi khi mở lại game.", L"",
+        HyperCoreLevel::Basic, HyperCoreRisk::Safe, false, false, true, false, L"");
+    add("hc_gpu_fso_opt", HyperCoreZoneId::Gpu, "hw_gpu_fullscreen_fso_opt",
+        L"Tắt lớp tối ưu toàn màn hình cũ của GameDVR",
+        L"Giữ tốc độ quét trực tiếp ổn định hơn khi chuyển qua lại giữa các màn hình.", L"",
+        HyperCoreLevel::Medium, HyperCoreRisk::Warn, false, false, true, false, L"");
+    add("hc_gpu_tdr_delay", HyperCoreZoneId::Gpu, "hw_gpu_tdr_delay_safe",
+        L"Mở rộng ngưỡng chờ phản hồi trình điều khiển đồ họa",
+        L"Hạn chế văng game khi card đồ họa xử lý cảnh nặng vượt mốc 2 giây mặc định.",
+        L"Cần khởi động lại máy để trình điều khiển đồ họa nhận ngưỡng mới.",
+        HyperCoreLevel::High, HyperCoreRisk::Warn, true, true, true, false, L"");
+    add("hc_gpu_dwm_peek_off", HyperCoreZoneId::Gpu, "adv_dwm_peek_thumbnail_off",
+        L"Tắt lưu ảnh xem trước cửa sổ trực tiếp của DWM",
+        L"Giảm bộ nhớ đồ họa nền khi mở song song nhiều trình duyệt và trò chơi.", L"",
+        HyperCoreLevel::Medium, HyperCoreRisk::Safe, false, false, true, false, L"");
 
     // ------------------------------------------------------------------------
     // Zone 2: Bộ nhớ (RAM) — 6 items
@@ -3159,6 +3194,14 @@ std::vector<HyperCorePlanItem> HyperCoreOrchestrator::BuildLiveCatalogSync(
         L"Chỉ khuyến nghị trên máy có từ 16 GB RAM vật lý trở lên.",
         HyperCoreLevel::High, HyperCoreRisk::Warn, false, true, ramGe16, !ramGe16,
         ramGe16 ? L"" : L"Cần tối thiểu 16 GB RAM vật lý");
+    add("hc_ram_prefetch_boot", HyperCoreZoneId::Ram, "hw_ram_prefetch_superfetch_ssd_opt",
+        L"Tối ưu bộ nạp trước chỉ giữ lại tăng tốc khởi động",
+        L"Giảm đọc ghi ngầm không cần thiết của ứng dụng nền trên máy dùng ổ SSD.", L"",
+        HyperCoreLevel::Basic, HyperCoreRisk::Safe, false, false, true, false, L"");
+    add("hc_ram_clear_pf_off", HyperCoreZoneId::Ram, "hw_ram_clear_pagefile_shutdown_off",
+        L"Tắt xóa đè tệp bộ nhớ ảo khi tắt máy",
+        L"Giúp tắt và khởi động lại Windows nhanh hơn rõ rệt mỗi ngày.", L"",
+        HyperCoreLevel::Basic, HyperCoreRisk::Safe, false, false, true, false, L"");
 
     // ------------------------------------------------------------------------
     // Zone 3: Lưu trữ (SSD/NVMe) — 5 items
@@ -3188,6 +3231,25 @@ std::vector<HyperCorePlanItem> HyperCoreOrchestrator::BuildLiveCatalogSync(
         L"Nếu mất điện đột ngột có thể mất dữ liệu vừa ghi; chỉ bật khi máy có pin hoặc bộ lưu điện.",
         HyperCoreLevel::Custom, HyperCoreRisk::Risky, true, true, hw.isSystemSsd, !hw.isSystemSsd,
         hw.isSystemSsd ? L"" : L"Chỉ áp dụng cho ổ thể rắn SSD");
+    add("hc_storage_ntfs_8dot3", HyperCoreZoneId::Storage, "hw_disk_ntfs_8dot3_off",
+        L"Tắt tạo tên tệp ngắn 8.3 cũ trên ổ NTFS",
+        L"Tăng tốc quét và mở thư mục chứa nhiều tệp tài nguyên trò chơi nhỏ.", L"",
+        HyperCoreLevel::Basic, HyperCoreRisk::Safe, false, true, true, false, L"");
+    add("hc_storage_ntfs_mem", HyperCoreZoneId::Storage, "hw_disk_ntfs_memory_usage_2",
+        L"Mở rộng bộ nhớ đệm tra cứu thư mục ổ NTFS",
+        L"Giúp nạp bản đồ và duyệt thư mục lớn nhanh hơn mà vẫn an toàn cho RAM.",
+        L"Cần khởi động lại máy để áp dụng cấu hình bộ đệm NTFS.",
+        HyperCoreLevel::Medium, HyperCoreRisk::Warn, true, true, true, false, L"");
+    add("hc_storage_coalescing", HyperCoreZoneId::Storage, "hw_disk_nvme_coalescing_off",
+        L"Tắt gom ngắt kiểm tra tiết kiệm điện ổ đĩa",
+        L"Giảm độ trễ đánh thức tức thời của SSD khi tải dữ liệu đột ngột.",
+        L"Cần khởi động lại máy để áp dụng đầy đủ.",
+        HyperCoreLevel::High, HyperCoreRisk::Warn, true, true, hw.isSystemSsd, !hw.isSystemSsd,
+        hw.isSystemSsd ? L"" : L"Chỉ áp dụng cho ổ thể rắn SSD");
+    add("hc_storage_rel_ts_off", HyperCoreZoneId::Storage, "hw_disk_reliability_ts_off",
+        L"Tắt ghi dấu thời gian định kỳ lên ổ đĩa SSD",
+        L"Giảm hao mòn ghi nền không cần thiết trên ổ thể rắn.", L"",
+        HyperCoreLevel::Basic, HyperCoreRisk::Safe, false, false, true, false, L"");
 
     // ------------------------------------------------------------------------
     // Zone 4: Mạng — 7 items (strict Wi-Fi driver lock on Laptop / DesktopWifi!)
@@ -3322,6 +3384,31 @@ std::vector<HyperCorePlanItem> HyperCoreOrchestrator::BuildLiveCatalogSync(
         L"Giảm nhẹ tải khởi động nhân Windows mà không ảnh hưởng thiết bị chính.",
         L"Cần khởi động lại máy; tự giữ nguyên toàn bộ trình điều khiển thiết yếu.",
         HyperCoreLevel::High, HyperCoreRisk::Warn, false, true, true, false, L"");
+    add("hc_win_copilot_off", HyperCoreZoneId::WindowsCore, "ov_apps_copilot_policy_off",
+        L"Tắt trợ lý Copilot chạy ngầm trên thanh tác vụ",
+        L"Giải phóng RAM và ngăn tải tiến trình web ngầm khi khởi động máy.", L"",
+        HyperCoreLevel::Basic, HyperCoreRisk::Safe, false, false, true, false, L"");
+    add("hc_win_edge_bg_off", HyperCoreZoneId::WindowsCore, "ov_apps_edge_bg_boost_off",
+        L"Tắt khởi động trước và chạy ngầm của trình duyệt Edge",
+        L"Thu hồi bộ nhớ khi đóng trình duyệt mà không ảnh hưởng dữ liệu người dùng.", L"",
+        HyperCoreLevel::Basic, HyperCoreRisk::Safe, false, false, true, false, L"");
+    add("hc_win_maint_defer", HyperCoreZoneId::WindowsCore, "adv_auto_maintenance_defer",
+        L"Tạm hoãn bảo trì tự động chạy ngầm khi đang dùng máy",
+        L"Ngăn hệ thống tự quét đĩa và tối ưu ngầm lúc đang chơi game.",
+        L"Tùy chọn này hoãn lịch bảo trì nền; có thể bật lại bất cứ lúc nào.",
+        HyperCoreLevel::Medium, HyperCoreRisk::Warn, true, false, true, false, L"");
+    add("hc_win_wer_ui_off", HyperCoreZoneId::WindowsCore, "adv_wer_no_ui_dumps",
+        L"Tắt hộp thoại gửi báo cáo lỗi và hàng đợi dump nền",
+        L"Giảm chiếm ổ đĩa và băng thông khi ứng dụng cũ thoát lỗi.", L"",
+        HyperCoreLevel::Basic, HyperCoreRisk::Safe, false, false, true, false, L"");
+    add("hc_win_hung_fast", HyperCoreZoneId::WindowsCore, "adv_hung_app_timeout_fast",
+        L"Rút ngắn thời gian chờ đóng ứng dụng bị treo",
+        L"Giảm thời gian chờ khi thoát phần mềm treo hoặc tắt máy nhanh hơn.", L"",
+        HyperCoreLevel::Basic, HyperCoreRisk::Safe, false, false, true, false, L"");
+    add("hc_win_raw_mouse", HyperCoreZoneId::GameApps, "adv_mouse_accel_off_raw",
+        L"Tắt gia tốc chuột tự động Windows (1:1 thuần)",
+        L"Giữ khoảng cách di chuyển con trỏ khớp chính xác theo tay khi chơi game.", L"",
+        HyperCoreLevel::Basic, HyperCoreRisk::Safe, false, false, true, false, L"");
 
     // ------------------------------------------------------------------------
     // Zone 6: Game & Ứng dụng — 6 items

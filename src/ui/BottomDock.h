@@ -22,8 +22,8 @@ namespace volt {
 // - ZERO per-frame D2D brush/geometry/stroke allocations, ZERO PushLayer, 0.0% CPU Idle when settled
 class BottomDock {
 public:
-    static constexpr int   kTabCount        = 8;
-    static constexpr float kBarWidth        = 528.0f;  // (528 - 136) / 7 = exact 56.0px spacing
+    static constexpr int   kTabCount        = 9;
+    static constexpr float kBarWidth        = 584.0f;  // (584 - 136) / 8 = exact 56.0px spacing
     static constexpr float kBarHeight       = 58.0f;
     static constexpr float kBarRadius       = 22.0f;
     static constexpr float kBottomMargin    = 14.0f;

@@ -412,6 +412,10 @@ std::wstring_view DescribeGameProfile(GameId id) noexcept {
             return L"Cân chỉnh bóng đổ, khử răng cưa và tầm dựng hình giúp giảm sụt FPS trong Fortnite.";
         case GameId::CS2:
             return L"Tinh chỉnh bóng động, lọc bề mặt, tắt đồng bộ dọc và đặt trần FPS độ trễ thấp cho CS2.";
+        case GameId::GenshinImpact:
+            return L"Tối ưu chất lượng Unity (khi có) và gán ưu tiên GPU hiệu năng cao — không can thiệp tệp chống gian lận.";
+        case GameId::LeagueOfLegends:
+            return L"Tinh chỉnh Config\\game.cfg (tắt VSync, giảm bóng, viền nhân vật & FXAA) và sao lưu bản gốc đầy đủ.";
         default:
             return L"Tinh chỉnh tệp cấu hình chính chủ giúp tăng độ ổn định khung hình và giảm drop FPS.";
     }
@@ -443,6 +447,17 @@ void GameConfigSubView::SetGames(std::vector<GameProfileInfo> games,
     }
 }
 
+void GameConfigSubView::SetNvidiaDrsStatus(const NvidiaDrsStatus& status) {
+    nvidiaDrs_ = status;
+    const float target = status.profileApplied ? 1.0f : 0.0f;
+    if (std::fabs(target - nvidiaDrsToggleAnim_) > 0.01f) {
+        nvidiaDrsAnimActive_ = true;
+    } else {
+        nvidiaDrsToggleAnim_ = target;
+        nvidiaDrsAnimActive_ = false;
+    }
+}
+
 void GameConfigSubView::SetIfeoEntries(std::vector<IfeoGameEntry> entries) {
     const bool sameSize = (entries.size() == ifeoEntries_.size());
     ifeoEntries_ = std::move(entries);
@@ -452,7 +467,9 @@ void GameConfigSubView::SetIfeoEntries(std::vector<IfeoGameEntry> entries) {
         for (size_t i = 0; i < ifeoEntries_.size(); ++i) {
             ifeoToggleAnim_[i] = ifeoEntries_[i].active ? 1.0f : 0.0f;
         }
-        ifeoAnimActive_ = false;
+        nvidiaDrsAnimActive_ = false;
+    nvidiaDrsToggleAnim_ = nvidiaDrs_.profileApplied ? 1.0f : 0.0f;
+    ifeoAnimActive_ = false;
     } else {
         for (size_t i = 0; i < ifeoEntries_.size(); ++i) {
             const float target = ifeoEntries_[i].active ? 1.0f : 0.0f;
@@ -623,7 +640,18 @@ GameConfigSubView::LayoutMetrics GameConfigSubView::ComputeLayout(const D2D1_REC
 
         cursorY = m.gameToolbarCard.bottom + kCardGap;
 
-        // 5 Game Profile Cards (1-col generous layout — ZERO text clipping)
+        // NVIDIA DRS Global Profile Card
+        const float nvH = 74.0f;
+        m.nvidiaDrsCard = D2D1::RectF(cx0, cursorY, cx1, cursorY + nvH);
+        const float nvCy = (m.nvidiaDrsCard.top + m.nvidiaDrsCard.bottom) * 0.5f;
+        m.nvidiaDrsToggle = D2D1::RectF(
+            m.nvidiaDrsCard.right - 16.0f - 46.0f,
+            nvCy - 12.0f,
+            m.nvidiaDrsCard.right - 16.0f,
+            nvCy + 12.0f);
+        cursorY = m.nvidiaDrsCard.bottom + kCardGap;
+
+        // 7 Game Profile Cards (1-col generous layout — ZERO text clipping)
         m.gameCards.clear();
         m.gameCards.reserve(games_.size());
         const float cardH = 108.0f;
@@ -632,14 +660,16 @@ GameConfigSubView::LayoutMetrics GameConfigSubView::ComputeLayout(const D2D1_REC
             gc.card = D2D1::RectF(cx0, cursorY, cx1, cursorY + cardH);
             const float bBot = gc.card.bottom - 11.0f;
             const float bTop = bBot - 28.0f;
-            const float applyW = 126.0f;
-            const float restoreW = 116.0f;
-            const float jvmW = 152.0f;
+            const float applyW = 122.0f;
+            const float restoreW = 112.0f;
+            const float gpuW = 124.0f;
+            const float jvmW = 148.0f;
 
             gc.btnApply = D2D1::RectF(gc.card.right - 14.0f - applyW, bTop, gc.card.right - 14.0f, bBot);
             gc.btnRestore = D2D1::RectF(gc.btnApply.left - 8.0f - restoreW, bTop, gc.btnApply.left - 8.0f, bBot);
+            gc.btnGpuPref = D2D1::RectF(gc.btnRestore.left - 8.0f - gpuW, bTop, gc.btnRestore.left - 8.0f, bBot);
             if (games_[i].id == GameId::MinecraftJava) {
-                gc.btnCopyJvm = D2D1::RectF(gc.btnRestore.left - 8.0f - jvmW, bTop, gc.btnRestore.left - 8.0f, bBot);
+                gc.btnCopyJvm = D2D1::RectF(gc.btnGpuPref.left - 8.0f - jvmW, bTop, gc.btnGpuPref.left - 8.0f, bBot);
             }
             m.gameCards.push_back(gc);
             cursorY = gc.card.bottom + kCardGap;
@@ -729,6 +759,10 @@ GameConfigSubView::HitResult GameConfigSubView::HitTest(float x, float y, const 
         if (!busy_ && draw::PointInRect(x, y, m.btnRescanGames)) {
             return {HitKind::BtnRescanGames, 0};
         }
+        if (!busy_ && nvidiaDrs_.nvidiaGpuPresent && nvidiaDrs_.nvapiAvailable &&
+            draw::PointInRect(x, y, m.nvidiaDrsCard)) {
+            return {HitKind::NvidiaDrsToggle, 0};
+        }
         for (size_t i = 0; i < m.gameCards.size() && i < games_.size(); ++i) {
             const auto& gc = m.gameCards[i];
             const auto& g = games_[i];
@@ -740,6 +774,9 @@ GameConfigSubView::HitResult GameConfigSubView::HitTest(float x, float y, const 
             }
             if (!busy_ && g.hasBackup && draw::PointInRect(x, y, gc.btnRestore)) {
                 return {HitKind::GameRestoreBackup, static_cast<int>(i)};
+            }
+            if (!busy_ && g.installed && draw::PointInRect(x, y, gc.btnGpuPref)) {
+                return {HitKind::GameToggleHighPerfGpu, static_cast<int>(i)};
             }
             if (!busy_ && g.id == GameId::MinecraftJava && !g.jvmArgsHint.empty() &&
                 draw::PointInRect(x, y, gc.btnCopyJvm)) {
@@ -1015,17 +1052,77 @@ void GameConfigSubView::RenderSubTabGameFiles(const UiResources& ui, const Layou
         DrawTactileIceButton(ui, m.btnRescanGames, 8.0f, hovScan, prsScan, busy_, brIceBtn_, brIceBtnHover_, L"Quét lại Game", btnFmt);
     }
 
-    // 2. Game Cards List (5 Official Games)
+    // 1b. NVIDIA DRS Profile Card (Dynamic nvapi64.dll — zero static link)
+    {
+        const D2D1_RECT_F& nc = m.nvidiaDrsCard;
+        RenderElevatedCard(ui, nc, kCardRadius);
+
+        const bool canToggleNv = !busy_ && nvidiaDrs_.nvidiaGpuPresent && nvidiaDrs_.nvapiAvailable;
+        const bool hovNv = canToggleNv && hover_.kind == HitKind::NvidiaDrsToggle;
+
+        std::wstring nvBadge = L"Không có GPU NVIDIA";
+        D2D1_COLOR_F nbBg = Theme::BG_SURFACE_SUBTLE;
+        D2D1_COLOR_F nbBd = Theme::BORDER_DEFAULT;
+        D2D1_COLOR_F nbTx = Theme::TEXT_MUTED;
+        if (nvidiaDrs_.nvidiaGpuPresent && !nvidiaDrs_.nvapiAvailable) {
+            nvBadge = L"Không tìm thấy nvapi64";
+            nbBg = Theme::RISK49_WARN_BG;
+            nbBd = Theme::RISK49_WARN_BORDER;
+            nbTx = Theme::RISK49_WARN_ACCENT;
+        } else if (nvidiaDrs_.nvidiaGpuPresent && nvidiaDrs_.profileApplied) {
+            nvBadge = L"Đang bật • Trần " + std::to_wstring(nvidiaDrs_.targetMaxFps) + L" FPS";
+            nbBg = Theme::RISK49_SAFE_BG;
+            nbBd = Theme::RISK49_SAFE_BORDER;
+            nbTx = Theme::RISK49_SAFE_ACCENT;
+        } else if (nvidiaDrs_.nvidiaGpuPresent) {
+            nvBadge = L"Sẵn sàng (" + std::to_wstring(nvidiaDrs_.targetMaxFps) + L" FPS)";
+            nbBg = Theme::PRO49_TAG_REC_BG;
+            nbBd = Theme::HEADER_PILL_BORDER;
+            nbTx = Theme::PRO49_TAG_REC_TEXT;
+        }
+
+        const float nbW = (std::clamp)(draw::MeasureTextWidth(ui, nvBadge, ui.fontBadge, 210.0f) + 22.0f, 122.0f, 210.0f);
+        const D2D1_RECT_F nvBadgeR = D2D1::RectF(
+            m.nvidiaDrsToggle.left - 12.0f - nbW,
+            nc.top + 13.0f,
+            m.nvidiaDrsToggle.left - 12.0f,
+            nc.top + 33.0f);
+        DrawStatusPill(ui, nvBadgeR, nvBadge, nbBg, nbBd, nbTx, nvidiaDrs_.nvidiaGpuPresent, nbTx);
+
+        draw::DrawTextEllipsis(
+            ui,
+            L"Hồ sơ NVIDIA DRS (Driver toàn cục)",
+            cardTitleFmt,
+            D2D1::RectF(nc.left + kCardPadX, nc.top + 11.0f, nvBadgeR.left - 10.0f, nc.top + 33.0f),
+            nvidiaDrs_.nvidiaGpuPresent ? Theme::TITLE_GENZ : Theme::TEXT_SECONDARY,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false);
+
+        draw::DrawTextEllipsis(
+            ui,
+            L"Low Latency Ultra • Prefer Max Performance • Shader Cache không giới hạn • Threaded Opt • Texture High Perf • Khóa FPS",
+            descFmt,
+            D2D1::RectF(nc.left + kCardPadX, nc.top + 38.0f, m.nvidiaDrsToggle.left - 12.0f, nc.bottom - 10.0f),
+            Theme::TEXT_SECONDARY,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false);
+
+        DrawAnimatedTogglePill(ui, m.nvidiaDrsToggle, nvidiaDrsToggleAnim_, hovNv, canToggleNv, false);
+    }
+
+    // 2. Game Cards List (7 Official Games)
     if (m.gameCards.empty()) {
         const D2D1_RECT_F emptyR = D2D1::RectF(
-            m.gameToolbarCard.left,
-            m.gameToolbarCard.bottom + kCardGap,
-            m.gameToolbarCard.right,
-            m.gameToolbarCard.bottom + kCardGap + 112.0f);
+            m.nvidiaDrsCard.left,
+            m.nvidiaDrsCard.bottom + kCardGap,
+            m.nvidiaDrsCard.right,
+            m.nvidiaDrsCard.bottom + kCardGap + 112.0f);
         RenderElevatedCard(ui, emptyR, kCardRadius);
         draw::DrawTextEllipsis(
             ui,
-            L"Nhấn \"Quét lại Game\" để nhận diện Roblox, Minecraft Java, Valorant, Fortnite và CS2 trên máy.",
+            L"Nhấn \"Quét lại Game\" để nhận diện Roblox, Minecraft Java, Valorant, Fortnite, CS2, Genshin Impact và League of Legends.",
             ui.fontBody,
             D2D1::RectF(emptyR.left + 20.0f, emptyR.top + 16.0f, emptyR.right - 20.0f, emptyR.bottom - 16.0f),
             Theme::TEXT_SECONDARY,
@@ -1132,7 +1229,7 @@ void GameConfigSubView::RenderSubTabGameFiles(const UiResources& ui, const Layou
         // Extra note / status hint on bottom-left (cleared nicely before action buttons)
         const float noteRight = (g.id == GameId::MinecraftJava)
             ? (gc.btnCopyJvm.left - 10.0f)
-            : (gc.btnRestore.left - 10.0f);
+            : (gc.btnGpuPref.left - 10.0f);
         std::wstring noteText;
         D2D1_COLOR_F noteCol = Theme::TEXT_MUTED;
         if (g.installed && g.running) {
@@ -1169,12 +1266,27 @@ void GameConfigSubView::RenderSubTabGameFiles(const UiResources& ui, const Layou
                 false);
         }
 
-        // Action Buttons: [Sao chép tham số JVM (MC only)] [Khôi phục gốc] [Áp dụng preset]
+        // Action Buttons: [Sao chép tham số JVM (MC only)] [GPU Hiệu năng cao] [Khôi phục gốc] [Áp dụng preset]
         if (g.id == GameId::MinecraftJava) {
             const bool canCopy = !busy_ && !g.jvmArgsHint.empty();
             const bool hovJvm = canCopy && hover_.kind == HitKind::GameCopyJvmArgs && hover_.index == static_cast<int>(i);
             const bool prsJvm = canCopy && pressed_.kind == HitKind::GameCopyJvmArgs && pressed_.index == static_cast<int>(i);
-            DrawTactileIceButton(ui, gc.btnCopyJvm, 8.0f, hovJvm, prsJvm, !canCopy, brIceBtn_, brIceBtnHover_, L"Sao chép tham số JVM", btnFmt);
+            DrawTactileIceButton(ui, gc.btnCopyJvm, 8.0f, hovJvm, prsJvm, !canCopy, brIceBtn_, brIceBtnHover_, L"Sao chép JVM", btnFmt);
+        }
+
+        const bool canGpu = !busy_ && g.installed;
+        const bool hovGpu = canGpu && hover_.kind == HitKind::GameToggleHighPerfGpu && hover_.index == static_cast<int>(i);
+        const bool prsGpu = canGpu && pressed_.kind == HitKind::GameToggleHighPerfGpu && pressed_.index == static_cast<int>(i);
+        if (g.installed && g.highPerfGpu) {
+            const D2D1_COLOR_F bg = prsGpu ? Theme::RISK49_SAFE_BG : (hovGpu ? Theme::RISK49_SAFE_BG : Theme::STATUS_OK_BG);
+            draw::FillRoundRect(ui, gc.btnGpuPref, 8.0f, bg);
+            draw::DrawRoundRect(ui, gc.btnGpuPref, 8.0f, Theme::RISK49_SAFE_BORDER, 1.0f);
+            draw::DrawTextEllipsis(
+                ui, L"GPU Cao: Bật", btnFmt,
+                D2D1::RectF(gc.btnGpuPref.left + 6.0f, gc.btnGpuPref.top, gc.btnGpuPref.right - 6.0f, gc.btnGpuPref.bottom),
+                Theme::RISK49_SAFE_ACCENT, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+        } else {
+            DrawTactileIceButton(ui, gc.btnGpuPref, 8.0f, hovGpu, prsGpu, !canGpu, brIceBtn_, brIceBtnHover_, L"GPU Hiệu năng cao", btnFmt);
         }
 
         const bool canRestore = !busy_ && g.hasBackup;
@@ -1454,6 +1566,24 @@ bool GameConfigSubView::OnMouseUp(float x, float y, const D2D1_RECT_F& contentBo
             }
             return true;
 
+        case HitKind::NvidiaDrsToggle:
+            if (!busy_ && nvidiaDrs_.nvidiaGpuPresent && nvidiaDrs_.nvapiAvailable && callbacks_.onToggleNvidiaDrs) {
+                callbacks_.onToggleNvidiaDrs(!nvidiaDrs_.profileApplied);
+            }
+            return true;
+
+        case HitKind::GameToggleHighPerfGpu: {
+            if (!busy_ && releaseHit.index >= 0 &&
+                static_cast<size_t>(releaseHit.index) < games_.size() &&
+                callbacks_.onToggleGameHighPerfGpu) {
+                const auto& g = games_[static_cast<size_t>(releaseHit.index)];
+                if (g.installed) {
+                    callbacks_.onToggleGameHighPerfGpu(g.id, !g.highPerfGpu);
+                }
+            }
+            return true;
+        }
+
         case HitKind::GameApplyPreset: {
             if (!busy_ && releaseHit.index >= 0 &&
                 static_cast<size_t>(releaseHit.index) < games_.size() &&
@@ -1542,6 +1672,8 @@ void GameConfigSubView::OnDeactivate() {
             ifeoToggleAnim_[i] = ifeoEntries_[i].active ? 1.0f : 0.0f;
         }
     }
+    nvidiaDrsAnimActive_ = false;
+    nvidiaDrsToggleAnim_ = nvidiaDrs_.profileApplied ? 1.0f : 0.0f;
     ifeoAnimActive_ = false;
     scroll_.JumpTo(scroll_.CurrentY());
     lastMouseX_ = -1.0f;
@@ -1563,8 +1695,10 @@ bool GameConfigSubView::WantsHandCursor() const noexcept {
         case HitKind::PresetBalanced:
         case HitKind::PresetMaxFps:
         case HitKind::BtnRescanGames:
+        case HitKind::NvidiaDrsToggle:
         case HitKind::GameApplyPreset:
         case HitKind::GameRestoreBackup:
+        case HitKind::GameToggleHighPerfGpu:
         case HitKind::GameCopyJvmArgs:
         case HitKind::IfeoToggleRow:
         case HitKind::ScrollbarThumb:
@@ -1613,6 +1747,18 @@ bool GameConfigSubView::UpdateAnimation(float dtSeconds) {
         anyActive = true;
     }
 
+    if (nvidiaDrsAnimActive_) {
+        const float target = nvidiaDrs_.profileApplied ? 1.0f : 0.0f;
+        const float k = 1.0f - std::exp(-20.0f * dt);
+        if (std::fabs(target - nvidiaDrsToggleAnim_) > 0.008f) {
+            nvidiaDrsToggleAnim_ += (target - nvidiaDrsToggleAnim_) * k;
+        } else {
+            nvidiaDrsToggleAnim_ = target;
+            nvidiaDrsAnimActive_ = false;
+        }
+        anyActive = true;
+    }
+
     if (ifeoAnimActive_ && ifeoToggleAnim_.size() == ifeoEntries_.size()) {
         bool stillMoving = false;
         const float k = 1.0f - std::exp(-20.0f * dt);
@@ -1634,7 +1780,7 @@ bool GameConfigSubView::UpdateAnimation(float dtSeconds) {
 }
 
 bool GameConfigSubView::NeedsAnimation() const noexcept {
-    return scroll_.IsAnimating() || tabUnderlineAnimating_ || ifeoAnimActive_;
+    return scroll_.IsAnimating() || tabUnderlineAnimating_ || ifeoAnimActive_ || nvidiaDrsAnimActive_;
 }
 
 } // namespace volt

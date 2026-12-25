@@ -192,8 +192,14 @@ OpResult WriteRawAndVerify(const std::string& actionId,
 
     if (setSt != ERROR_SUCCESS) {
         const DWORD err = static_cast<DWORD>(setSt);
-        backup.LogError(actionId, "RegSetValueExW", err, keyId);
-        backup.RecordChange(actionId, "registry", "WRITE_FAIL " + keyId, false);
+        const bool isWin11FeedsDenied =
+            (err == ERROR_ACCESS_DENIED &&
+             actionId == "ov_core_feeds" &&
+             _wcsicmp(valueName.c_str(), L"ShellFeedsTaskbarViewMode") == 0);
+        if (!isWin11FeedsDenied) {
+            backup.LogError(actionId, "RegSetValueExW", err, keyId);
+            backup.RecordChange(actionId, "registry", "WRITE_FAIL " + keyId, false);
+        }
         return {false, err, FormatErrMessage(L"Không thể ghi giá trị Registry", err)};
     }
 

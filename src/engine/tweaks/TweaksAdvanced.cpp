@@ -1096,6 +1096,199 @@ std::vector<TweakDef> BuildAdvancedTweaks() {
             MakeModernStandbyS3Off(),
         });
 
+    // 199. adv_away_mode_off (Opt-in Caution: prevent silent half-awake Away Mode state)
+    AddTweak(list,
+        "adv_away_mode_off",
+        L"Tắt trạng thái chờ nửa thức Away Mode",
+        L"Ngăn hệ thống giữ máy chạy nền ở chế độ tắt màn hình giả khi ra lệnh ngủ; giúp tiết kiệm điện và mát máy hơn.",
+        TweakRisk::Caution, false, true, IconType::Clock,
+        {
+            MakeRegDword(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power", L"AwayModeEnabled", 0, 1, false),
+        });
+
+    // 200. adv_desktop_cursor_blink_off (Opt-in Caution: eliminate periodic caret redraw wakeups)
+    AddTweak(list,
+        "adv_desktop_cursor_blink_off",
+        L"Tắt nhấp nháy con trỏ soạn thảo để giảm vẽ lại",
+        L"Giữ con trỏ văn bản hiển thị cố định nhằm giảm các nhịp đánh thức giao diện nhỏ không cần thiết.",
+        TweakRisk::Caution, false, true, IconType::Monitor,
+        {
+            MakeRegString(HKEY_CURRENT_USER, L"Control Panel\\Desktop", L"CursorBlinkRate", L"-1", L"530", true),
+        });
+
+    // 201. adv_compat_pca_off (Opt-in Caution: disable Program Compatibility Assistant shim engine via policy)
+    AddTweak(list,
+        "adv_compat_pca_off",
+        L"Tắt bộ trợ lý kiểm tra tương thích ứng dụng",
+        L"Ngừng gắn lớp đệm giám sát tương thích khi mở trò chơi và phần mềm cũ; có thể khôi phục nguyên trạng bất cứ lúc nào.",
+        TweakRisk::Caution, true, true, IconType::Wrench,
+        {
+            MakeRegDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Windows\\AppCompat", L"DisablePCA", 1, 0, false),
+            MakeRegDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Windows\\AppCompat", L"DisableEngine", 1, 0, false),
+        });
+
+    // 202. adv_crash_auto_reboot_off (Opt-in Caution: stop automatic reboot/alert broadcast on BSOD)
+    AddTweak(list,
+        "adv_crash_auto_reboot_off",
+        L"Tắt tự khởi động lại và gửi cảnh báo khi gặp lỗi",
+        L"Giữ màn hình mã lỗi để dễ chẩn đoán nguyên nhân thay vì tự khởi động lại đột ngột hoặc phát thông báo quản trị.",
+        TweakRisk::Caution, false, true, IconType::Shield,
+        {
+            MakeRegDword(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\CrashControl", L"AutoReboot", 0, 1, true),
+            MakeRegDword(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\CrashControl", L"SendAlert", 0, 1, true),
+        });
+
+    // 203. adv_hung_app_timeout_fast (Faster closing of hung background apps without force-killing active work)
+    AddTweak(list,
+        "adv_hung_app_timeout_fast",
+        L"Rút ngắn thời gian chờ đóng ứng dụng bị treo",
+        L"Giảm thời gian chờ phản hồi khi thoát phần mềm treo hoặc tắt máy, tránh đứng chờ lâu ở màn hình nền.",
+        TweakRisk::Safe, false, false, IconType::Clock,
+        {
+            MakeRegString(HKEY_CURRENT_USER, L"Control Panel\\Desktop", L"HungAppTimeout", L"2000", L"5000", true),
+            MakeRegString(HKEY_CURRENT_USER, L"Control Panel\\Desktop", L"WaitToKillAppTimeout", L"3000", L"20000", true),
+            MakeRegString(HKEY_CURRENT_USER, L"Control Panel\\Desktop", L"MenuShowDelay", L"0", L"400", true),
+        });
+
+    // 204. adv_dwm_peek_thumbnail_off (Disable DWM Aero Peek live thumbnail caching)
+    AddTweak(list,
+        "adv_dwm_peek_thumbnail_off",
+        L"Tắt lưu ảnh xem trước cửa sổ của trình hiển thị",
+        L"Giảm nhẹ bộ nhớ đồ họa và chi phí vẽ lại nền khi mở cùng lúc nhiều cửa sổ trình duyệt và trò chơi.",
+        TweakRisk::Safe, false, false, IconType::Monitor,
+        {
+            MakeRegDword(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\DWM", L"EnableAeroPeek", 0, 1, true),
+            MakeRegDword(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\DWM", L"AlwaysHibernateThumbnails", 0, 1, false),
+        });
+
+    // 205. adv_mouse_accel_off_raw (Disable Windows Enhance Pointer Precision for pure 1:1 mouse aim)
+    AddTweak(list,
+        "adv_mouse_accel_off_raw",
+        L"Tắt gia tốc chuột tự động của Windows (1:1 thuần)",
+        L"Giữ khoảng cách di chuyển con trỏ khớp chính xác với tay, giúp luyện cảm giác chuột ổn định hơn khi chơi game.",
+        TweakRisk::Safe, false, false, IconType::Mouse,
+        {
+            MakeRegString(HKEY_CURRENT_USER, L"Control Panel\\Mouse", L"MouseSpeed", L"0", L"1", true),
+            MakeRegString(HKEY_CURRENT_USER, L"Control Panel\\Mouse", L"MouseThreshold1", L"0", L"6", true),
+            MakeRegString(HKEY_CURRENT_USER, L"Control Panel\\Mouse", L"MouseThreshold2", L"0", L"10", true),
+        });
+
+    // 206. adv_auto_maintenance_defer (Defer Windows automatic background maintenance tasks)
+    AddTweak(list,
+        "adv_auto_maintenance_defer",
+        L"Tạm hoãn bảo trì tự động chạy ngầm khi đang dùng máy",
+        L"Ngăn hệ thống bất ngờ quét dọn đĩa và tối ưu ngầm giữa lúc đang chơi game hoặc làm việc nặng.",
+        TweakRisk::Caution, true, false, IconType::Clock,
+        {
+            MakeRegDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Schedule\\Maintenance", L"MaintenanceDisabled", 1, 0, false),
+        });
+
+    // 207. adv_wer_no_ui_dumps (Disable Windows Error Reporting UI & background dump queues)
+    AddTweak(list,
+        "adv_wer_no_ui_dumps",
+        L"Tắt hộp thoại gửi báo cáo lỗi và hàng đợi dump nền",
+        L"Tránh chiếm dung lượng ổ cứng và băng thông khi ứng dụng cũ thoát lỗi mà không ảnh hưởng nhật ký lõi.",
+        TweakRisk::Safe, false, false, IconType::Shield,
+        {
+            MakeRegDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Windows\\Windows Error Reporting", L"Disabled", 1, 0, false),
+            MakeRegDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Windows\\Windows Error Reporting", L"DontShowUI", 1, 0, false),
+        });
+
+    // 208. adv_win_tips_lockscreen_off (Disable lockscreen tips, spotlight suggestions and welcome apps)
+    AddTweak(list,
+        "adv_win_tips_lockscreen_off",
+        L"Tắt nội dung gợi ý và tải ảnh quảng cáo màn hình khóa",
+        L"Ngăn Windows tự tải ảnh nền và nội dung khuyến nghị mỗi khi khóa hoặc mở màn hình.",
+        TweakRisk::Safe, false, false, IconType::EyeOff,
+        {
+            MakeRegDword(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager", L"RotatingLockScreenOverlayEnabled", 0, 1, false),
+            MakeRegDword(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager", L"SubscribedContent-338389Enabled", 0, 1, false),
+            MakeRegDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Windows\\CloudContent", L"DisableWindowsConsumerFeatures", 1, 0, false),
+        });
+
+    // 209. adv_remote_assistance_off (Disable Remote Assistance listening & solicitation)
+    AddTweak(list,
+        "adv_remote_assistance_off",
+        L"Tắt trợ giúp điều khiển máy từ xa khi không cần",
+        L"Giảm bề mặt dịch vụ mạng thừa và tiết kiệm tài nguyên nền trên máy tính cá nhân.",
+        TweakRisk::Caution, true, false, IconType::Shield,
+        {
+            MakeRegDword(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Remote Assistance", L"fAllowToGetHelp", 0, 1, true),
+        });
+
+    // 210. adv_print_notif_off (Suppress Print notification popups without disabling Spooler)
+    AddTweak(list,
+        "adv_print_notif_off",
+        L"Tắt thông báo trạng thái máy in bật lên màn hình",
+        L"Ẩn các thông báo in ấn phụ mà vẫn giữ nguyên dịch vụ máy in sẵn sàng khi bạn cần in tài liệu.",
+        TweakRisk::Safe, false, false, IconType::BellOff,
+        {
+            MakeRegDword(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Print\\Providers", L"EventLog", 0, 1, false),
+            MakeRegDword(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Print", L"BeepEnabled", 0, 1, false),
+        });
+
+    // 211. adv_diagnostic_policy_manual (Switch unnecessary diagnostic logging policy to minimum level 1)
+    AddTweak(list,
+        "adv_diagnostic_policy_manual",
+        L"Giới hạn mức thu thập chẩn đoán hệ thống ở tối thiểu",
+        L"Hạ lượng dữ liệu chẩn đoán gửi nền mà vẫn bảo toàn nguyên vẹn dịch vụ khôi phục và nhật ký lỗi lõi.",
+        TweakRisk::Caution, true, false, IconType::Sliders,
+        {
+            MakeRegDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Windows\\DataCollection", L"AllowTelemetry", 0, 1, false),
+            MakeRegDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\DataCollection", L"MaxTelemetryAllowed", 0, 1, false),
+        });
+
+    // 212. adv_svchost_watchdog_timer_off (Disable redundant Explorer background auto-tray cache check)
+    AddTweak(list,
+        "adv_svchost_watchdog_timer_off",
+        L"Tắt quét tự động thư mục trống và cập nhật bản đồ nền",
+        L"Giảm hoạt động đĩa nền khi Windows tự kiểm tra bản đồ ngoại tuyến và tự động sửa liên kết nội bộ.",
+        TweakRisk::Safe, false, false, IconType::Wrench,
+        {
+            MakeRegDword(HKEY_LOCAL_MACHINE, L"SYSTEM\\Maps", L"AutoUpdateEnabled", 0, 1, false),
+            MakeRegDword(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer", L"NoLowDiskSpaceChecks", 1, 0, false),
+        });
+
+    // 213. adv_dwm_max_queued_buffers (Reduce DWM queued present frames for lower input/display latency)
+    AddTweak(list,
+        "adv_dwm_max_queued_buffers",
+        L"Giảm hàng đợi khung hình DWM xuống mức tối thiểu",
+        L"Giảm độ trễ hiển thị và cảm giác nặng chuột khi chơi game chế độ cửa sổ không viền.",
+        TweakRisk::Caution, true, false, IconType::Monitor,
+        {
+            MakeRegDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\Dwm", L"MaxQueuedPresentBuffers", 1, 3, false),
+        });
+
+    // 214. adv_d3d_flip_no_vsync (Allow immediate Direct3D flip presentation without extra buffering)
+    AddTweak(list,
+        "adv_d3d_flip_no_vsync",
+        L"Giảm độ trễ xuất khung hình Direct3D khi chơi game",
+        L"Ưu tiên xuất khung hình ngay khi sẵn sàng để hạn chế drop 1% Low và khựng nhẹ.",
+        TweakRisk::Caution, true, false, IconType::Gauge,
+        {
+            MakeRegDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Direct3D", L"FlipNoVsync", 1, 0, false),
+        });
+
+    // 215. adv_ntfs_no_encrypt_pagefile (Prevent CPU/IO overhead from encrypting pagefile on low-RAM PCs)
+    AddTweak(list,
+        "adv_ntfs_no_encrypt_pagefile",
+        L"Tắt mã hóa tệp bộ nhớ ảo để giảm tải CPU và ổ đĩa",
+        L"Hạn chế khựng ổ khi RAM 8 GB gần đầy phải hoán đổi trang nhớ liên tục trong game.",
+        TweakRisk::Safe, false, false, IconType::HardDrive,
+        {
+            MakeRegDword(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\FileSystem", L"NtfsEncryptPagingFile", 0, 0, false),
+        });
+
+    // 216. adv_foreground_no_flash_focus (Stop background apps flashing taskbar & stealing micro focus)
+    AddTweak(list,
+        "adv_foreground_no_flash_focus",
+        L"Chặn ứng dụng nền nháy thanh tác vụ gây gián đoạn game",
+        L"Giữ ổn định tiêu điểm cửa sổ chính khi đang chơi game hoặc làm việc tập trung.",
+        TweakRisk::Safe, false, false, IconType::Sliders,
+        {
+            MakeRegDword(HKEY_CURRENT_USER, L"Control Panel\\Desktop", L"ForegroundFlashCount", 0, 7, false),
+        });
+
     ApplyWave53ClassificationToList(list);
     return list;
 }

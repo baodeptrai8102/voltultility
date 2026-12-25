@@ -24,7 +24,7 @@ void SafeRelease(T*& ptr) noexcept {
 
 // Restored Sora Utility Aero-Tech (Porcelain White x Ice Sky Blue x Electric Blue-Cyan)
 constexpr D2D1_COLOR_F kCardGradTop   = {1.0f, 1.0f, 1.0f, 1.0f};            // #FFFFFF
-constexpr D2D1_COLOR_F kCardGradBot   = {0.980f, 0.992f, 0.996f, 1.0f};      // #FAFDFE
+constexpr D2D1_COLOR_F kCardGradBot   = {0.969f, 0.984f, 1.0f, 1.0f};        // #F7FBFF
 constexpr D2D1_COLOR_F kCardBorder    = {0.831f, 0.902f, 0.980f, 1.0f};      // #D4E6FA
 constexpr D2D1_COLOR_F kAccentBlue    = {0.145f, 0.388f, 0.922f, 1.0f};      // #2563EB
 constexpr D2D1_COLOR_F kAccentCyan    = {0.024f, 0.714f, 0.831f, 1.0f};      // #06B6D4
@@ -99,6 +99,62 @@ std::wstring FormatGhz(double ghz) {
     wchar_t buf[24]{};
     swprintf_s(buf, L"%.2f GHz", ghz);
     return buf;
+}
+
+void DrawKpiVectorIcon(const UiResources& ui,
+                       int kind,
+                       float cx,
+                       float cy,
+                       const D2D1_COLOR_F& col,
+                       ID2D1StrokeStyle* stroke) noexcept {
+    if (!ui.rt || !ui.brush) return;
+    ui.brush->SetColor(col);
+    switch (kind) {
+        case 0: { // CPU chip
+            ui.rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx - 4.4f, cy - 4.4f, cx + 4.4f, cy + 4.4f), 1.4f, 1.4f), ui.brush, 1.3f, stroke);
+            ui.rt->DrawLine(D2D1::Point2F(cx - 2.0f, cy - 6.6f), D2D1::Point2F(cx - 2.0f, cy - 4.4f), ui.brush, 1.2f, stroke);
+            ui.rt->DrawLine(D2D1::Point2F(cx + 2.0f, cy - 6.6f), D2D1::Point2F(cx + 2.0f, cy - 4.4f), ui.brush, 1.2f, stroke);
+            ui.rt->DrawLine(D2D1::Point2F(cx - 2.0f, cy + 4.4f), D2D1::Point2F(cx - 2.0f, cy + 6.6f), ui.brush, 1.2f, stroke);
+            ui.rt->DrawLine(D2D1::Point2F(cx + 2.0f, cy + 4.4f), D2D1::Point2F(cx + 2.0f, cy + 6.6f), ui.brush, 1.2f, stroke);
+            ui.rt->DrawLine(D2D1::Point2F(cx - 6.6f, cy - 2.0f), D2D1::Point2F(cx - 4.4f, cy - 2.0f), ui.brush, 1.2f, stroke);
+            ui.rt->DrawLine(D2D1::Point2F(cx - 6.6f, cy + 2.0f), D2D1::Point2F(cx - 4.4f, cy + 2.0f), ui.brush, 1.2f, stroke);
+            ui.rt->DrawLine(D2D1::Point2F(cx + 4.4f, cy - 2.0f), D2D1::Point2F(cx + 6.6f, cy - 2.0f), ui.brush, 1.2f, stroke);
+            ui.rt->DrawLine(D2D1::Point2F(cx + 4.4f, cy + 2.0f), D2D1::Point2F(cx + 6.6f, cy + 2.0f), ui.brush, 1.2f, stroke);
+            break;
+        }
+        case 1: { // GPU monitor frame
+            ui.rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx - 6.2f, cy - 4.6f, cx + 6.2f, cy + 3.2f), 1.4f, 1.4f), ui.brush, 1.3f, stroke);
+            ui.rt->DrawLine(D2D1::Point2F(cx - 2.8f, cy + 5.8f), D2D1::Point2F(cx + 2.8f, cy + 5.8f), ui.brush, 1.3f, stroke);
+            ui.rt->DrawLine(D2D1::Point2F(cx, cy + 3.2f), D2D1::Point2F(cx, cy + 5.8f), ui.brush, 1.2f, stroke);
+            break;
+        }
+        case 2: { // RAM stick
+            ui.rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx - 6.6f, cy - 3.8f, cx + 6.6f, cy + 3.4f), 1.4f, 1.4f), ui.brush, 1.3f, stroke);
+            ui.rt->DrawLine(D2D1::Point2F(cx - 3.2f, cy - 1.4f), D2D1::Point2F(cx - 3.2f, cy + 1.2f), ui.brush, 1.3f, stroke);
+            ui.rt->DrawLine(D2D1::Point2F(cx, cy - 1.4f), D2D1::Point2F(cx, cy + 1.2f), ui.brush, 1.3f, stroke);
+            ui.rt->DrawLine(D2D1::Point2F(cx + 3.2f, cy - 1.4f), D2D1::Point2F(cx + 3.2f, cy + 1.2f), ui.brush, 1.3f, stroke);
+            ui.rt->DrawLine(D2D1::Point2F(cx - 4.2f, cy + 5.4f), D2D1::Point2F(cx + 4.2f, cy + 5.4f), ui.brush, 1.15f, stroke);
+            break;
+        }
+        default: { // Network globe
+            ui.rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 5.6f, 5.6f), ui.brush, 1.25f, stroke);
+            ui.rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 2.5f, 5.6f), ui.brush, 1.1f, stroke);
+            ui.rt->DrawLine(D2D1::Point2F(cx - 5.6f, cy), D2D1::Point2F(cx + 5.6f, cy), ui.brush, 1.1f, stroke);
+            break;
+        }
+    }
+}
+
+void DrawDriveMiniIcon(const UiResources& ui,
+                       float cx,
+                       float cy,
+                       const D2D1_COLOR_F& col,
+                       ID2D1StrokeStyle* stroke) noexcept {
+    if (!ui.rt || !ui.brush) return;
+    ui.brush->SetColor(col);
+    ui.rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(cx - 6.0f, cy - 4.4f, cx + 6.0f, cy + 4.4f), 1.8f, 1.8f), ui.brush, 1.3f, stroke);
+    ui.rt->DrawLine(D2D1::Point2F(cx - 5.4f, cy + 1.2f), D2D1::Point2F(cx + 5.4f, cy + 1.2f), ui.brush, 1.1f, stroke);
+    ui.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx + 3.2f, cy + 2.8f), 0.9f, 0.9f), ui.brush);
 }
 
 void DrawMiniVectorIcon(const UiResources& ui,
@@ -380,6 +436,13 @@ void HomeView::EnsureCachedResources(const UiResources& ui) const noexcept {
         props.lineJoin  = D2D1_LINE_JOIN_ROUND;
         ui.factory->CreateStrokeStyle(props, nullptr, 0, &roundStroke_);
     }
+    if (!dashStroke_ && ui.factory) {
+        const float dashes[2] = {3.0f, 3.0f};
+        D2D1_STROKE_STYLE_PROPERTIES props = D2D1::StrokeStyleProperties();
+        props.dashStyle = D2D1_DASH_STYLE_CUSTOM;
+        props.dashCap   = D2D1_CAP_STYLE_ROUND;
+        ui.factory->CreateStrokeStyle(props, dashes, 2, &dashStroke_);
+    }
     if (ui.factory && !geoFooterUpdate_) {
         if (SUCCEEDED(ui.factory->CreatePathGeometry(&geoFooterUpdate_)) && geoFooterUpdate_) {
             ID2D1GeometrySink* sink = nullptr;
@@ -431,6 +494,7 @@ void HomeView::EnsureCachedResources(const UiResources& ui) const noexcept {
 
 void HomeView::ReleaseCachedResources() noexcept {
     SafeRelease(roundStroke_);
+    SafeRelease(dashStroke_);
     SafeRelease(cardBgBrush_);
     for (auto*& br : accentBrushes_) {
         SafeRelease(br);
@@ -438,6 +502,7 @@ void HomeView::ReleaseCachedResources() noexcept {
     for (auto& sc : sparkCaches_) {
         SafeRelease(sc.fillGeo);
         SafeRelease(sc.lineGeo);
+        SafeRelease(sc.fillBrush);
         sc.count = 0;
     }
     SafeRelease(geoFooterUpdate_);
@@ -484,8 +549,8 @@ HomeView::LayoutMetrics HomeView::ComputeLayout(const D2D1_RECT_F& bounds) const
     y += 34.0f + 12.0f;
 
     const float availH = (std::max)(440.0f, bottomLimit - y);
-    const float tier3H = 62.0f;
-    const float tier1H = (std::clamp)(availH * 0.255f, 128.0f, 150.0f);
+    const float tier3H = 60.0f;
+    const float tier1H = (std::clamp)(availH * 0.265f, 130.0f, 156.0f);
     const float tier2H = (std::max)(230.0f, availH - tier1H - tier3H - kGap * 2.0f);
 
     // Tier 1: 4 equal KPI sparkline cards
@@ -504,12 +569,12 @@ HomeView::LayoutMetrics HomeView::ComputeLayout(const D2D1_RECT_F& bounds) const
 
     m.statusCard = D2D1::RectF(x0, y, x0 + col1W, y + tier2H);
     {
-        const float px = m.statusCard.left + 18.0f;
-        const float pw = m.statusCard.right - 18.0f;
+        const float px = m.statusCard.left + 16.0f;
+        const float pw = m.statusCard.right - 16.0f;
         const float btnH = 38.0f;
-        m.openTweaksBtn = D2D1::RectF(px, m.statusCard.bottom - 16.0f - btnH, pw, m.statusCard.bottom - 16.0f);
+        m.openTweaksBtn = D2D1::RectF(px, m.statusCard.bottom - 14.0f - btnH, pw, m.statusCard.bottom - 14.0f);
         const float rowsTop = m.statusCard.top + 48.0f;
-        const float rowsBot = m.openTweaksBtn.top - 14.0f;
+        const float rowsBot = m.openTweaksBtn.top - 12.0f;
         const float rowH = (std::max)(36.0f, (rowsBot - rowsTop) / 4.0f);
         for (int i = 0; i < 4; ++i) {
             const float ry = rowsTop + static_cast<float>(i) * rowH;
@@ -520,14 +585,14 @@ HomeView::LayoutMetrics HomeView::ComputeLayout(const D2D1_RECT_F& bounds) const
     const float c2x = m.statusCard.right + kGap;
     m.drivesCard = D2D1::RectF(c2x, y, c2x + col2W, y + tier2H);
     {
-        m.openPartitionsLink = D2D1::RectF(m.drivesCard.right - 104.0f, m.drivesCard.top + 13.0f, m.drivesCard.right - 16.0f, m.drivesCard.top + 37.0f);
+        m.openPartitionsLink = D2D1::RectF(m.drivesCard.right - 102.0f, m.drivesCard.top + 13.0f, m.drivesCard.right - 14.0f, m.drivesCard.top + 37.0f);
         const int count = (std::min)(static_cast<int>(driveRows_.size()), kMaxDriveRows);
         m.driveRowCount = count;
-        const float px = m.drivesCard.left + 18.0f;
-        const float pw = m.drivesCard.right - 18.0f;
+        const float px = m.drivesCard.left + 16.0f;
+        const float pw = m.drivesCard.right - 16.0f;
         const float rowsTop = m.drivesCard.top + 50.0f;
-        const float rowGap = 10.0f;
-        const float rowH = (count <= 2) ? 74.0f : (std::max)(48.0f, (m.drivesCard.bottom - 18.0f - rowsTop - rowGap * (count - 1)) / static_cast<float>((std::max)(1, count)));
+        const float rowGap = 9.0f;
+        const float rowH = (count <= 2) ? 74.0f : (std::max)(48.0f, (m.drivesCard.bottom - 16.0f - rowsTop - rowGap * (count - 1)) / static_cast<float>((std::max)(1, count)));
         for (int i = 0; i < count; ++i) {
             const float ry = rowsTop + static_cast<float>(i) * (rowH + rowGap);
             const D2D1_RECT_F rr = D2D1::RectF(px, ry, pw, ry + rowH);
@@ -545,8 +610,8 @@ HomeView::LayoutMetrics HomeView::ComputeLayout(const D2D1_RECT_F& bounds) const
         const float px = m.powerCard.left + 16.0f;
         const float pw = m.powerCard.right - 16.0f;
         const float rowsTop = m.powerCard.top + 50.0f;
-        const float rowsBot = m.powerCard.bottom - 16.0f;
-        const float rg = 8.0f;
+        const float rowsBot = m.powerCard.bottom - 14.0f;
+        const float rg = 7.0f;
         const float rh = (std::max)(40.0f, (rowsBot - rowsTop - rg * 3.0f) / 4.0f);
         for (int i = 0; i < 4; ++i) {
             const float ry = rowsTop + static_cast<float>(i) * (rh + rg);
@@ -649,15 +714,26 @@ void HomeView::DrawSparkline(const UiResources& ui,
     const float h = plotRect.bottom - plotRect.top;
     if (w < 8.0f || h < 8.0f) return;
 
-    // Subtle horizontal guide lines
-    ui.brush->SetColor(Theme::WithAlpha(kCardBorder, 0.55f));
-    ui.rt->DrawLine(D2D1::Point2F(plotRect.left, plotRect.top + h * 0.5f), D2D1::Point2F(plotRect.right, plotRect.top + h * 0.5f), ui.brush, 1.0f);
-    ui.rt->DrawLine(D2D1::Point2F(plotRect.left, plotRect.bottom - 1.0f), D2D1::Point2F(plotRect.right, plotRect.bottom - 1.0f), ui.brush, 1.0f);
+    const float yMin = plotRect.top + 4.0f;
+    const float yMax = plotRect.bottom - 3.0f;
+    const float plotH = (std::max)(2.0f, yMax - yMin);
+
+    // Subtle horizontal 25% / 50% / 75% dashed hairlines + crisp baseline
+    ui.brush->SetColor(Theme::WithAlpha(Theme::HOME_GRAPH_GRID, 0.90f));
+    ID2D1StrokeStyle* gridStyle = dashStroke_ ? dashStroke_ : nullptr;
+    for (int g = 1; g <= 3; ++g) {
+        const float frac = static_cast<float>(g) * 0.25f;
+        const float gy = std::floor(yMax - frac * plotH) + 0.5f;
+        ui.rt->DrawLine(D2D1::Point2F(plotRect.left, gy), D2D1::Point2F(plotRect.right, gy), ui.brush, 1.0f, gridStyle);
+    }
+    ui.brush->SetColor(Theme::WithAlpha(kCardBorder, 0.85f));
+    const float baseY = std::floor(plotRect.bottom - 1.0f) + 0.5f;
+    ui.rt->DrawLine(D2D1::Point2F(plotRect.left, baseY), D2D1::Point2F(plotRect.right, baseY), ui.brush, 1.0f);
 
     if (ring.count < 2) {
         // Gentle baseline bar while first live sample settles
         ui.brush->SetColor(Theme::WithAlpha(lineColor, 0.35f));
-        ui.rt->DrawLine(D2D1::Point2F(plotRect.left, plotRect.bottom - 4.0f), D2D1::Point2F(plotRect.right, plotRect.bottom - 4.0f), ui.brush, 1.5f, roundStroke_);
+        ui.rt->DrawLine(D2D1::Point2F(plotRect.left, baseY - 2.0f), D2D1::Point2F(plotRect.right, baseY - 2.0f), ui.brush, 1.5f, roundStroke_);
         return;
     }
 
@@ -678,6 +754,20 @@ void HomeView::DrawSparkline(const UiResources& ui,
             }
         }
     }
+    if (!cache.fillBrush) {
+        const D2D1_GRADIENT_STOP stops[2] = {
+            {0.0f, Theme::WithAlpha(lineColor, 0.22f)},
+            {1.0f, Theme::WithAlpha(lineColor, 0.01f)}
+        };
+        ID2D1GradientStopCollection* sc = nullptr;
+        if (SUCCEEDED(ui.rt->CreateGradientStopCollection(stops, 2, &sc)) && sc) {
+            const auto props = D2D1::LinearGradientBrushProperties(
+                D2D1::Point2F(plotRect.left, yMin),
+                D2D1::Point2F(plotRect.left, plotRect.bottom - 1.0f));
+            (void)ui.rt->CreateLinearGradientBrush(props, sc, &cache.fillBrush);
+            sc->Release();
+        }
+    }
     if (!dataMatch || !cache.fillGeo || !cache.lineGeo) {
         SafeRelease(cache.fillGeo);
         SafeRelease(cache.lineGeo);
@@ -686,30 +776,50 @@ void HomeView::DrawSparkline(const UiResources& ui,
             SafeRelease(cache.fillGeo);
             return;
         }
+        std::array<D2D1_POINT_2F, 60> pts{};
+        for (int i = 0; i < n; ++i) {
+            const float val = (std::clamp)(ring.values[static_cast<size_t>(i)], 0.0f, denom);
+            const float t = static_cast<float>(i) / static_cast<float>(n - 1);
+            pts[static_cast<size_t>(i)] = D2D1::Point2F(
+                plotRect.left + t * w,
+                (std::clamp)(yMax - (val / denom) * plotH, yMin, yMax));
+        }
+
+        // Smooth Catmull-Rom -> Cubic Bezier spline with Y-clamping to [yMin, yMax]
         ID2D1GeometrySink* fs = nullptr;
         ID2D1GeometrySink* ls = nullptr;
         if (SUCCEEDED(cache.fillGeo->Open(&fs)) && SUCCEEDED(cache.lineGeo->Open(&ls))) {
-            for (int i = 0; i < n; ++i) {
-                const float val = (std::clamp)(ring.values[static_cast<size_t>(i)], 0.0f, denom);
-                const float t = static_cast<float>(i) / static_cast<float>(n - 1);
-                const float px = plotRect.left + t * w;
-                const float py = plotRect.bottom - 2.0f - (val / denom) * (h - 6.0f);
-                if (i == 0) {
-                    fs->BeginFigure(D2D1::Point2F(px, plotRect.bottom - 1.0f), D2D1_FIGURE_BEGIN_FILLED);
-                    fs->AddLine(D2D1::Point2F(px, py));
-                    ls->BeginFigure(D2D1::Point2F(px, py), D2D1_FIGURE_BEGIN_HOLLOW);
-                } else {
-                    fs->AddLine(D2D1::Point2F(px, py));
-                    ls->AddLine(D2D1::Point2F(px, py));
-                }
-                if (i == n - 1) {
-                    fs->AddLine(D2D1::Point2F(px, plotRect.bottom - 1.0f));
-                    fs->EndFigure(D2D1_FIGURE_END_CLOSED);
-                    ls->EndFigure(D2D1_FIGURE_END_OPEN);
-                }
+            fs->BeginFigure(D2D1::Point2F(pts[0].x, plotRect.bottom - 1.0f), D2D1_FIGURE_BEGIN_FILLED);
+            fs->AddLine(pts[0]);
+            ls->BeginFigure(pts[0], D2D1_FIGURE_BEGIN_HOLLOW);
+
+            for (int i = 0; i < n - 1; ++i) {
+                const D2D1_POINT_2F p0 = pts[static_cast<size_t>((std::max)(0, i - 1))];
+                const D2D1_POINT_2F p1 = pts[static_cast<size_t>(i)];
+                const D2D1_POINT_2F p2 = pts[static_cast<size_t>(i + 1)];
+                const D2D1_POINT_2F p3 = pts[static_cast<size_t>((std::min)(n - 1, i + 2))];
+
+                const D2D1_POINT_2F cp1 = D2D1::Point2F(
+                    (std::clamp)(p1.x + (p2.x - p0.x) / 6.0f, p1.x, p2.x),
+                    (std::clamp)(p1.y + (p2.y - p0.y) / 6.0f, yMin, yMax));
+                const D2D1_POINT_2F cp2 = D2D1::Point2F(
+                    (std::clamp)(p2.x - (p3.x - p1.x) / 6.0f, p1.x, p2.x),
+                    (std::clamp)(p2.y - (p3.y - p1.y) / 6.0f, yMin, yMax));
+
+                const D2D1_BEZIER_SEGMENT seg = D2D1::BezierSegment(cp1, cp2, p2);
+                fs->AddBezier(seg);
+                ls->AddBezier(seg);
             }
+
+            const D2D1_POINT_2F lastPt = pts[static_cast<size_t>(n - 1)];
+            fs->AddLine(D2D1::Point2F(lastPt.x, plotRect.bottom - 1.0f));
+            fs->EndFigure(D2D1_FIGURE_END_CLOSED);
+            ls->EndFigure(D2D1_FIGURE_END_OPEN);
             fs->Close();
             ls->Close();
+
+            cache.lastX = lastPt.x;
+            cache.lastY = lastPt.y;
         }
         SafeRelease(fs);
         SafeRelease(ls);
@@ -719,10 +829,27 @@ void HomeView::DrawSparkline(const UiResources& ui,
         cache.values = ring.values;
     }
 
-    ui.brush->SetColor(fillColor);
-    ui.rt->FillGeometry(cache.fillGeo, ui.brush);
+    if (cache.fillBrush) {
+        cache.fillBrush->SetStartPoint(D2D1::Point2F(plotRect.left, yMin));
+        cache.fillBrush->SetEndPoint(D2D1::Point2F(plotRect.left, plotRect.bottom - 1.0f));
+        ui.rt->FillGeometry(cache.fillGeo, cache.fillBrush);
+    } else {
+        ui.brush->SetColor(fillColor);
+        ui.rt->FillGeometry(cache.fillGeo, ui.brush);
+    }
     ui.brush->SetColor(lineColor);
     ui.rt->DrawGeometry(cache.lineGeo, ui.brush, 2.0f, roundStroke_);
+
+    // Crisp highlighted current-value endpoint dot (soft outer halo ring + white cutout + core dot)
+    const D2D1_POINT_2F tip = D2D1::Point2F(cache.lastX, cache.lastY);
+    ui.brush->SetColor(Theme::WithAlpha(lineColor, 0.18f));
+    ui.rt->FillEllipse(D2D1::Ellipse(tip, 6.2f, 6.2f), ui.brush);
+    ui.brush->SetColor(Theme::WithAlpha(lineColor, 0.38f));
+    ui.rt->DrawEllipse(D2D1::Ellipse(tip, 6.2f, 6.2f), ui.brush, 1.0f);
+    ui.brush->SetColor(kCardGradTop);
+    ui.rt->FillEllipse(D2D1::Ellipse(tip, 3.8f, 3.8f), ui.brush);
+    ui.brush->SetColor(lineColor);
+    ui.rt->FillEllipse(D2D1::Ellipse(tip, 2.5f, 2.5f), ui.brush);
 }
 
 void HomeView::Render(const UiResources& ui, const D2D1_RECT_F& bounds) {
@@ -780,6 +907,8 @@ void HomeView::RenderTier1Kpis(const UiResources& ui, const LayoutMetrics& m) co
         float             maxVal;
     };
 
+    const bool ramHighWarn = (ramTotalGB_ > 0.1 && ramPct >= 85.0f);
+    const D2D1_COLOR_F ramAccent = ramHighWarn ? Theme::STATUS_WARN : kAccentRoyal;
     const bool hasCpuReading = latestSample_.cpuValid || (rings_[0].count > 0);
     const float displayCpuPct = latestSample_.cpuValid ? latestSample_.cpuPct : rings_[0].current;
     const std::array<KpiDef, 4> kpis = {{
@@ -801,13 +930,13 @@ void HomeView::RenderTier1Kpis(const UiResources& ui, const LayoutMetrics& m) co
             L"RAM",
             (ramTotalGB_ > 0.1) ? (std::to_wstring(static_cast<int>(std::lround(ramPct))) + L"%") : L"--%",
             (ramTotalGB_ > 0.1) ? (L"Trống " + FormatGBVal(freeRamGB)) : L"-- GB",
-            kAccentRoyal,
+            ramAccent,
             100.0f
         },
         {
             L"Mạng",
             (latestSample_.pingMs >= 0) ? (std::to_wstring(latestSample_.pingMs) + L" ms") : L"-- ms",
-            (latestSample_.pingMs >= 0 && latestSample_.pingMs < 40) ? L"Độ trễ thấp ổn định" : L"Độ trễ ICMP thực tế",
+            (latestSample_.pingMs >= 0 && latestSample_.pingMs < 40) ? L"Ổn định" : L"Độ trễ ICMP",
             kAccentSky,
             120.0f
         }
@@ -816,33 +945,49 @@ void HomeView::RenderTier1Kpis(const UiResources& ui, const LayoutMetrics& m) co
     for (int i = 0; i < 4; ++i) {
         const auto& r = m.kpiCards[static_cast<size_t>(i)];
         const bool hov = (hover_.kind == HitKind::KpiCard && hover_.index == i);
+        const bool sel = (static_cast<int>(selectedMetric_) == i);
+        const bool isRamWarn = (i == 2 && ramHighWarn);
         DrawAeroCard(ui, r, kCardRadius);
-        if (hov) {
-            draw::DrawRoundRect(ui, r, kCardRadius, kSoftIceBorder, 1.3f);
+        if (isRamWarn) {
+            draw::DrawRoundRect(ui, r, kCardRadius, Theme::WithAlpha(Theme::STATUS_WARN, sel || hov ? 0.85f : 0.50f), sel ? 1.5f : 1.25f);
+        } else if (sel || hov) {
+            const D2D1_COLOR_F bc = sel
+                ? Theme::WithAlpha(kpis[static_cast<size_t>(i)].color, hov ? 0.65f : 0.42f)
+                : kSoftIceBorder;
+            draw::DrawRoundRect(ui, r, kCardRadius, bc, sel ? 1.35f : 1.25f);
         }
 
-        // Tiny top color indicator pill
-        ui.brush->SetColor(kpis[static_cast<size_t>(i)].color);
-        ui.rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left + 16.0f, r.top + 16.0f, r.left + 20.0f, r.top + 30.0f), 2.0f, 2.0f), ui.brush);
+        // Vector icon box + label
+        const D2D1_COLOR_F ic = kpis[static_cast<size_t>(i)].color;
+        const D2D1_RECT_F iconPill = D2D1::RectF(r.left + 14.0f, r.top + 11.0f, r.left + 34.0f, r.top + 31.0f);
+        draw::FillRoundRect(ui, iconPill, 6.0f, isRamWarn ? Theme::STATUS_WARN_BG : Theme::WithAlpha(ic, 0.12f));
+        DrawKpiVectorIcon(ui, i, (iconPill.left + iconPill.right) * 0.5f, (iconPill.top + iconPill.bottom) * 0.5f, ic, roundStroke_);
 
         draw::DrawTextEllipsis(
             ui, kpis[static_cast<size_t>(i)].label, fontKpiLabel_,
-            D2D1::RectF(r.left + 27.0f, r.top + 12.0f, r.right - 16.0f, r.top + 32.0f),
-            kTextSub, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+            D2D1::RectF(iconPill.right + 8.0f, r.top + 11.0f, r.right - 14.0f, r.top + 31.0f),
+            isRamWarn ? Theme::STATUS_WARN : (sel ? kTextMain : kTextSub),
+            DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
 
         draw::DrawTextEllipsis(
             ui, kpis[static_cast<size_t>(i)].value, fontKpiVal_,
-            D2D1::RectF(r.left + 16.0f, r.top + 33.0f, r.left + 132.0f, r.top + 66.0f),
-            kTextMain, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+            D2D1::RectF(r.left + 15.0f, r.top + 33.0f, r.left + 116.0f, r.top + 63.0f),
+            isRamWarn ? Theme::STATUS_WARN : kTextMain,
+            DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
 
-        draw::DrawTextEllipsis(
-            ui, kpis[static_cast<size_t>(i)].sub, fontKpiSub_,
-            D2D1::RectF(r.left + 124.0f, r.top + 42.0f, r.right - 14.0f, r.top + 64.0f),
-            kTextMuted, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+        // Soft sub-info chip on right of value
+        const std::wstring& subStr = kpis[static_cast<size_t>(i)].sub;
+        const float chipMaxW = (std::max)(66.0f, (r.right - 14.0f) - (r.left + 108.0f));
+        const float chipW = (std::min)(chipMaxW, (std::max)(58.0f, draw::MeasureTextWidth(ui, subStr, fontMicro_, chipMaxW) + 14.0f));
+        const D2D1_RECT_F chipR = D2D1::RectF(r.right - 14.0f - chipW, r.top + 38.0f, r.right - 14.0f, r.top + 58.0f);
+        draw::DrawPastelBadge(ui, chipR, subStr,
+                              isRamWarn ? Theme::STATUS_WARN_BG : Theme::BG_CARD_TINT,
+                              isRamWarn ? Theme::WithAlpha(Theme::STATUS_WARN, 0.32f) : Theme::BORDER_DEFAULT,
+                              isRamWarn ? Theme::STATUS_WARN : kTextSub, 9.5f);
 
-        const D2D1_RECT_F plot = D2D1::RectF(r.left + 16.0f, r.top + 72.0f, r.right - 16.0f, r.bottom - 14.0f);
+        const D2D1_RECT_F plot = D2D1::RectF(r.left + 15.0f, r.top + 67.0f, r.right - 15.0f, r.bottom - 12.0f);
         DrawSparkline(ui, static_cast<int>(i), plot, rings_[static_cast<size_t>(i)], kpis[static_cast<size_t>(i)].maxVal,
-                      kpis[static_cast<size_t>(i)].color, Theme::WithAlpha(kpis[static_cast<size_t>(i)].color, 0.12f));
+                      ic, Theme::WithAlpha(ic, 0.14f));
     }
 }
 
@@ -850,8 +995,11 @@ void HomeView::RenderTier2StatusCard(const UiResources& ui, const LayoutMetrics&
     DrawAeroCard(ui, m.statusCard, kCardRadius);
     draw::DrawTextEllipsis(
         ui, L"Tình trạng máy", fontCardTitle_,
-        D2D1::RectF(m.statusCard.left + 18.0f, m.statusCard.top + 14.0f, m.statusCard.right - 18.0f, m.statusCard.top + 38.0f),
+        D2D1::RectF(m.statusCard.left + 16.0f, m.statusCard.top + 13.0f, m.statusCard.right - 16.0f, m.statusCard.top + 36.0f),
         kTextMain, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+    ui.brush->SetColor(Theme::DIVIDER_SOFT);
+    ui.rt->DrawLine(D2D1::Point2F(m.statusCard.left + 16.0f, m.statusCard.top + 41.5f),
+                    D2D1::Point2F(m.statusCard.right - 16.0f, m.statusCard.top + 41.5f), ui.brush, 1.0f);
 
     struct StatusRow {
         std::wstring_view label;
@@ -878,26 +1026,40 @@ void HomeView::RenderTier2StatusCard(const UiResources& ui, const LayoutMetrics&
         if (hov) {
             draw::FillRoundRect(ui, D2D1::RectF(rr.left - 6.0f, rr.top, rr.right + 6.0f, rr.bottom), 8.0f, kSoftIceBg);
         }
+        const float rcy = (rr.top + rr.bottom) * 0.5f;
+        const float dotY = (i == 1) ? (rcy - 4.0f) : rcy;
+        draw::FillCircle(ui, rr.left + 4.5f, dotY, 3.2f, rows[static_cast<size_t>(i)].valCol);
+
         draw::DrawTextEllipsis(
             ui, rows[static_cast<size_t>(i)].label, fontBody_,
-            D2D1::RectF(rr.left, rr.top, rr.left + 132.0f, rr.bottom),
+            D2D1::RectF(rr.left + 14.0f, rr.top, rr.left + 142.0f, (i == 1) ? (rr.bottom - 9.0f) : rr.bottom),
             kTextSub, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
         draw::DrawTextEllipsis(
             ui, rows[static_cast<size_t>(i)].value, fontBodySemi_,
-            D2D1::RectF(rr.left + 128.0f, rr.top, rr.right, rr.bottom),
+            D2D1::RectF(rr.left + 134.0f, rr.top, rr.right, (i == 1) ? (rr.bottom - 9.0f) : rr.bottom),
             rows[static_cast<size_t>(i)].valCol, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+
+        if (i == 1 && totalTweaks_ > 0) {
+            const float ratio = (std::clamp)(static_cast<float>(enabledTweaks_) / static_cast<float>(totalTweaks_), 0.0f, 1.0f);
+            const D2D1_RECT_F tr = D2D1::RectF(rr.left + 14.0f, rr.bottom - 9.0f, rr.right, rr.bottom - 4.0f);
+            draw::FillRoundRect(ui, tr, 2.5f, kTrackBg);
+            if (ratio > 0.01f) {
+                const float fw = (std::max)(6.0f, (tr.right - tr.left) * ratio);
+                draw::FillRoundRect(ui, D2D1::RectF(tr.left, tr.top, tr.left + fw, tr.bottom), 2.5f, kAccentBlue);
+            }
+        }
         if (i < 3) {
-            ui.brush->SetColor(Theme::WithAlpha(kCardBorder, 0.70f));
+            ui.brush->SetColor(Theme::DIVIDER_SOFT);
             ui.rt->DrawLine(D2D1::Point2F(rr.left, rr.bottom), D2D1::Point2F(rr.right, rr.bottom), ui.brush, 1.0f);
         }
     }
 
-    // Primary button: Mở Tối ưu hóa
+    // Primary button: Mở Tối ưu hóa →
     const bool hov = (hover_.kind == HitKind::OpenTweaksBtn);
     const bool prs = (pressed_.kind == HitKind::OpenTweaksBtn);
     DrawPrimaryGradBtn(ui, m.openTweaksBtn, 10.0f, hov, prs);
     draw::DrawTextEllipsis(
-        ui, L"Mở Tối ưu hóa", fontBodySemi_, m.openTweaksBtn,
+        ui, L"Mở Tối ưu hóa  →", fontBodySemi_, m.openTweaksBtn,
         Theme::HexColor(0xFFFFFF), DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
 }
 
@@ -905,12 +1067,19 @@ void HomeView::RenderTier2DrivesCard(const UiResources& ui, const LayoutMetrics&
     DrawAeroCard(ui, m.drivesCard, kCardRadius);
     draw::DrawTextEllipsis(
         ui, L"Ổ đĩa", fontCardTitle_,
-        D2D1::RectF(m.drivesCard.left + 18.0f, m.drivesCard.top + 14.0f, m.drivesCard.right - 110.0f, m.drivesCard.top + 38.0f),
+        D2D1::RectF(m.drivesCard.left + 16.0f, m.drivesCard.top + 13.0f, m.drivesCard.right - 108.0f, m.drivesCard.top + 36.0f),
         kTextMain, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+    ui.brush->SetColor(Theme::DIVIDER_SOFT);
+    ui.rt->DrawLine(D2D1::Point2F(m.drivesCard.left + 16.0f, m.drivesCard.top + 41.5f),
+                    D2D1::Point2F(m.drivesCard.right - 16.0f, m.drivesCard.top + 41.5f), ui.brush, 1.0f);
 
     const bool pHov = (hover_.kind == HitKind::OpenPartitionsLink);
+    if (pHov) {
+        draw::FillRoundRect(ui, m.openPartitionsLink, 7.0f, kSoftIceBg);
+    }
     draw::DrawTextEllipsis(
-        ui, L"Phân vùng →", fontSmall_, m.openPartitionsLink,
+        ui, L"Phân vùng →", fontSmall_,
+        D2D1::RectF(m.openPartitionsLink.left + 4.0f, m.openPartitionsLink.top, m.openPartitionsLink.right - 4.0f, m.openPartitionsLink.bottom),
         pHov ? kAccentBlue : kTextMuted, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
 
     for (int i = 0; i < m.driveRowCount; ++i) {
@@ -923,15 +1092,16 @@ void HomeView::RenderTier2DrivesCard(const UiResources& ui, const LayoutMetrics&
         draw::FillRoundRect(ui, rr, 10.0f, selected ? kSoftIceBg : (rowHov ? Theme::HexColor(0xF8FBFF) : Theme::HexColor(0xF6FAFE)));
         draw::DrawRoundRect(ui, rr, 10.0f, selected ? kSoftIceBorder : Theme::WithAlpha(kCardBorder, 0.85f), 1.0f);
 
+        DrawDriveMiniIcon(ui, rr.left + 20.0f, rr.top + 21.0f, selected ? kAccentBlue : kTextSub, roundStroke_);
         std::wstring title = std::wstring(1, info.letter) + L":";
         std::wstring freeTxt = FormatGB(info.freeBytes) + L" trống";
         draw::DrawTextEllipsis(
             ui, title, fontBodySemi_,
-            D2D1::RectF(rr.left + 12.0f, rr.top + 10.0f, rr.left + 44.0f, rr.top + 32.0f),
+            D2D1::RectF(rr.left + 32.0f, rr.top + 10.0f, rr.left + 56.0f, rr.top + 32.0f),
             kTextMain, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
         draw::DrawTextEllipsis(
             ui, freeTxt, fontSmall_,
-            D2D1::RectF(rr.left + 42.0f, rr.top + 11.0f, btn.left - 10.0f, rr.top + 32.0f),
+            D2D1::RectF(rr.left + 54.0f, rr.top + 11.0f, btn.left - 10.0f, rr.top + 32.0f),
             kTextSub, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
 
         // 6px thin progress bar
@@ -965,8 +1135,11 @@ void HomeView::RenderTier2PowerCard(const UiResources& ui, const LayoutMetrics& 
     DrawAeroCard(ui, m.powerCard, kCardRadius);
     draw::DrawTextEllipsis(
         ui, L"Chế độ điện năng", fontCardTitle_,
-        D2D1::RectF(m.powerCard.left + 18.0f, m.powerCard.top + 14.0f, m.powerCard.right - 18.0f, m.powerCard.top + 38.0f),
+        D2D1::RectF(m.powerCard.left + 16.0f, m.powerCard.top + 13.0f, m.powerCard.right - 16.0f, m.powerCard.top + 36.0f),
         kTextMain, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+    ui.brush->SetColor(Theme::DIVIDER_SOFT);
+    ui.rt->DrawLine(D2D1::Point2F(m.powerCard.left + 16.0f, m.powerCard.top + 41.5f),
+                    D2D1::Point2F(m.powerCard.right - 16.0f, m.powerCard.top + 41.5f), ui.brush, 1.0f);
 
     const int activeIdx = static_cast<int>(powerState_.activePreset);
     for (int i = 0; i < 4; ++i) {
@@ -975,21 +1148,27 @@ void HomeView::RenderTier2PowerCard(const UiResources& ui, const LayoutMetrics& 
         const bool hov = (hover_.kind == HitKind::PowerPlanRow && hover_.index == i);
 
         draw::FillRoundRect(ui, rr, 10.0f, isActive ? kSoftIceBg : (hov ? Theme::HexColor(0xF6FAFE) : kCardGradTop));
-        draw::DrawRoundRect(ui, rr, 10.0f, isActive ? kAccentBlue : Theme::WithAlpha(kCardBorder, 0.90f), isActive ? 1.4f : 1.0f);
+        draw::DrawRoundRect(ui, rr, 10.0f, isActive ? kAccentBlue : Theme::WithAlpha(kCardBorder, 0.90f), isActive ? 1.55f : 1.0f);
 
-        // Radio circle on left
-        const float rcx = rr.left + 20.0f;
-        const float rcy = (rr.top + rr.bottom) * 0.5f;
-        ui.brush->SetColor(isActive ? kAccentBlue : Theme::HexColor(0x94A3B8));
-        ui.rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(rcx, rcy), 7.5f, 7.5f), ui.brush, isActive ? 1.8f : 1.3f);
         if (isActive) {
             ui.brush->SetColor(kAccentBlue);
-            ui.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(rcx, rcy), 3.8f, 3.8f), ui.brush);
+            ui.rt->FillRoundedRectangle(D2D1::RoundedRect(
+                D2D1::RectF(rr.left + 3.5f, rr.top + 9.0f, rr.left + 7.0f, rr.bottom - 9.0f), 1.75f, 1.75f), ui.brush);
+        }
+
+        // Radio circle on left (crisp filled dot when active)
+        const float rcx = rr.left + 21.0f;
+        const float rcy = (rr.top + rr.bottom) * 0.5f;
+        ui.brush->SetColor(isActive ? kAccentBlue : Theme::HexColor(0x94A3B8));
+        ui.rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(rcx, rcy), 7.5f, 7.5f), ui.brush, isActive ? 2.0f : 1.3f);
+        if (isActive) {
+            ui.brush->SetColor(kAccentBlue);
+            ui.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(rcx, rcy), 4.0f, 4.0f), ui.brush);
         }
 
         draw::DrawTextEllipsis(
             ui, kPowerPlanLabels[static_cast<size_t>(i)], fontBodySemi_,
-            D2D1::RectF(rr.left + 38.0f, rr.top + 6.0f, rr.right - 12.0f, rcy + 2.0f),
+            D2D1::RectF(rr.left + 38.0f, rr.top + 5.0f, rr.right - 12.0f, rcy + 1.5f),
             isActive ? kAccentBlue : kTextMain, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
         draw::DrawTextEllipsis(
             ui, kPowerPlanSubs[static_cast<size_t>(i)], fontMicro_,

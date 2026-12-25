@@ -21,9 +21,9 @@ constexpr float kSidebarItemH = 29.0f;
 constexpr float kSidebarItemGap = 2.0f;
 constexpr float kSidebarRadius = 16.0f;
 
-constexpr float kRightHeaderH = 32.0f;
-constexpr float kToolbarH = 40.0f;
-constexpr float kSubTabGap = 18.0f;
+constexpr float kRightHeaderH = 34.0f;
+constexpr float kToolbarH = 44.0f;
+constexpr float kSubTabGap = 8.0f;
 constexpr float kGridGap = 12.0f;
 constexpr float kCardHeight = 102.0f;
 constexpr float kCardPadX = 15.0f;
@@ -42,7 +42,7 @@ constexpr float kDnsRowHeight = 56.0f;
 constexpr float kDnsTableHeaderH = 36.0f;
 constexpr size_t kMaxSearchLen = 64u;
 
-constexpr std::array<std::wstring_view, 16> kSidebarLabels = {
+constexpr std::array<std::wstring_view, 19> kSidebarLabels = {
     L"HYPERCORE",
     L"Tổng quan",
     L"Phần cứng",
@@ -51,17 +51,20 @@ constexpr std::array<std::wstring_view, 16> kSidebarLabels = {
     L"Đo tốc độ mạng",
     L"Nâng cao",
     L"Dọn dẹp",
+    L"Quét tệp trùng",
     L"Quản lý App",
     L"Khởi động",
     L"Quản lý nguồn",
     L"Hẹn giờ tắt máy",
+    L"Sao lưu Driver",
+    L"Đổi phím nhanh",
     L"Công cụ & BIOS",
     L"Tối ưu theo Game",
     L"Sức khỏe máy",
     L"Linh kiện"
 };
 
-constexpr std::array<IconType, 16> kSidebarIcons = {
+constexpr std::array<IconType, 19> kSidebarIcons = {
     IconType::Layers,
     IconType::Gauge,
     IconType::Cpu,
@@ -70,15 +73,48 @@ constexpr std::array<IconType, 16> kSidebarIcons = {
     IconType::Gauge,
     IconType::Wrench,
     IconType::Sparkles,
+    IconType::Layers,
     IconType::Apps,
     IconType::Sliders,
     IconType::Gauge,
     IconType::Clock,
+    IconType::HardDrive,
+    IconType::Sliders,
     IconType::Wrench,
     IconType::Apps,
     IconType::Shield,
     IconType::Cpu
 };
+
+struct SidebarAccordionGroupDef {
+    const wchar_t* title;
+    int items[4];
+    int count;
+};
+
+constexpr std::array<SidebarAccordionGroupDef, 5> kSidebarAccordionGroups = {{
+    {L"Tối ưu hiệu năng",   {0, 1, 2, 6},    4},
+    {L"Mạng & Độ trễ",      {3, 4, 5, -1},   3},
+    {L"Dọn dẹp & Ứng dụng", {7, 8, 9, 10},   4},
+    {L"Game & Tiện ích",    {16, 14, 15, 13}, 4},
+    {L"Nguồn & Chẩn đoán",  {11, 12, 17, 18}, 4},
+}};
+
+int SidebarItemToAccordionGroup(int sidebarIdx) noexcept {
+    for (int g = 0; g < static_cast<int>(kSidebarAccordionGroups.size()); ++g) {
+        for (int k = 0; k < kSidebarAccordionGroups[g].count; ++k) {
+            if (kSidebarAccordionGroups[g].items[k] == sidebarIdx) {
+                return g;
+            }
+        }
+    }
+    return 0;
+}
+
+constexpr float kSidebarGroupHeaderH = 34.0f;
+constexpr float kSidebarGroupGap = 4.0f;
+constexpr float kSidebarChildItemH = 36.0f;
+constexpr float kSidebarChildItemGap = 2.0f;
 
 bool IsSecurityBypassTweakId(const std::string& id) noexcept {
     if (id.rfind("adv_sec_", 0) == 0) {
@@ -765,18 +801,18 @@ struct SubTabInfo {
 };
 
 constexpr std::array<SubTabInfo, 5> kOverviewSubTabs = {{
-    {TweakSubGroup::Core,     L"Cốt lõi",         58.0f},
-    {TweakSubGroup::Privacy,  L"Quyền riêng tư",  108.0f},
-    {TweakSubGroup::Apps,     L"Ứng dụng",        76.0f},
-    {TweakSubGroup::Latency,  L"Độ trễ",          56.0f},
-    {TweakSubGroup::Services, L"Dịch vụ",         60.0f}
+    {TweakSubGroup::Core,     L"Cốt lõi",         92.0f},
+    {TweakSubGroup::Privacy,  L"Quyền riêng tư",  138.0f},
+    {TweakSubGroup::Apps,     L"Ứng dụng",        106.0f},
+    {TweakSubGroup::Latency,  L"Độ trễ",          86.0f},
+    {TweakSubGroup::Services, L"Dịch vụ",         90.0f}
 }};
 
 constexpr std::array<SubTabInfo, 4> kHardwareSubTabs = {{
-    {TweakSubGroup::Cpu,  L"CPU",    46.0f},
-    {TweakSubGroup::Gpu,  L"GPU",    46.0f},
-    {TweakSubGroup::Ram,  L"RAM",    48.0f},
-    {TweakSubGroup::Disk, L"Ổ đĩa",  56.0f}
+    {TweakSubGroup::Cpu,  L"CPU",    78.0f},
+    {TweakSubGroup::Gpu,  L"GPU",    78.0f},
+    {TweakSubGroup::Ram,  L"RAM",    80.0f},
+    {TweakSubGroup::Disk, L"Ổ đĩa",  88.0f}
 }};
 
 template <typename T>
@@ -1430,6 +1466,15 @@ void TweaksView::DeactivateSubView(int sidebarIdx) {
     case kSidebarCleanerIndex:
         cleanerSubView_.OnDeactivate();
         break;
+    case kSidebarDuplicateFinderIndex:
+        duplicateFinderSubView_.OnDeactivate();
+        break;
+    case kSidebarDriverBackupIndex:
+        driverBackupSubView_.OnDeactivate();
+        break;
+    case kSidebarKeyRemapIndex:
+        keyRemapSubView_.OnDeactivate();
+        break;
     case kSidebarAppsIndex:
         appManagerSubView_.OnDeactivate();
         break;
@@ -1479,6 +1524,22 @@ void TweaksView::SelectSidebarSection(int sidebarIdx) {
     scroll_.ResetToTop();
     subTabInitialized_ = false;
     subTabAnimating_ = false;
+
+    // Auto-expand the accordion group containing the selected section
+    const int targetGroup = SidebarItemToAccordionGroup(nextIdx);
+    if (targetGroup >= 0 && targetGroup < kSidebarGroupCount && !sidebarGroupExpanded_[targetGroup]) {
+        sidebarGroupExpanded_[targetGroup] = true;
+        if (hasLastBounds_) {
+            sidebarGroupAnimStart_[targetGroup] = sidebarGroupProgress_[targetGroup];
+            sidebarGroupAnimElapsed_[targetGroup] = 0.0f;
+            sidebarGroupAnimating_[targetGroup] = true;
+        } else {
+            sidebarGroupProgress_[targetGroup] = 1.0f;
+            sidebarGroupAnimStart_[targetGroup] = 1.0f;
+            sidebarGroupAnimElapsed_[targetGroup] = kSidebarGroupAnimSec;
+            sidebarGroupAnimating_[targetGroup] = false;
+        }
+    }
 
     if (hasLastBounds_) {
         const LayoutMetrics m = ComputeLayout(lastBounds_);
@@ -1763,6 +1824,9 @@ void TweaksView::ReleaseCachedBrushes() noexcept {
     ReleaseCom(geoDnsCustomPlus_);
     ReleaseCom(geoSidebarHyperCore_);
     ReleaseCom(geoSidebarSpeedo_);
+    ReleaseCom(fontSidebarHeader_);
+    ReleaseCom(fontSidebarItem_);
+    ReleaseCom(fontSidebarItemActive_);
 
     cachedBrushesReady_ = false;
 }
@@ -1776,79 +1840,68 @@ TweaksView::LayoutMetrics TweaksView::ComputeLayout(const D2D1_RECT_F& bounds) c
     const float y0 = bounds.top;
     const float bodyBottom = (std::max)(y0 + 340.0f, bounds.bottom - kViewportBottomMargin);
 
-    // 1. Fixed 208px Left Sidebar (3 groups, 15 items + status footer — zero clip at 100%-150% DPI)
+    // 1. Fixed 208px Left Sidebar (5 collapsible accordion groups, 19 items + fixed footer)
     const float totalWinW = bounds.left + bounds.right;
     const float sidebarW = (totalWinW >= 1200.0f) ? kSidebarWidthWide : kSidebarWidthCompact;
     m.sidebarCard = D2D1::RectF(x0, y0, x0 + sidebarW, bodyBottom);
 
-    const float sidebarH = (std::max)(340.0f, bodyBottom - y0);
     constexpr float kBottomBlockH = 62.0f;
-    constexpr float kGroupHeaderH = 17.0f;
-    constexpr float kGroupGapAfterLabel = 2.0f;
-    constexpr float kGroupDividerPadTop = 4.0f;
-    constexpr float kGroupDividerPadBot = 4.0f;
-    // Fixed non-item vertical overhead across 3 headers + 2 dividers + top/bottom padding (148px)
-    const float fixedChromeH =
-        8.0f + kGroupHeaderH + kGroupGapAfterLabel +
-        2.0f * (kGroupDividerPadTop + kGroupDividerPadBot + kGroupHeaderH + kGroupGapAfterLabel) +
-        kBottomBlockH + 5.0f;
-    const float availForItems = (std::max)(225.0f, sidebarH - fixedChromeH);
-    const float itemGap = (availForItems >= 445.0f) ? 2.0f : ((availForItems >= 380.0f) ? 1.5f : 1.0f);
-    // 16 items have 13 intra-group gaps (6 in Group 1 + 6 in Group 2 + 1 in Group 3)
-    const float itemH = (std::clamp)(
-        (availForItems - 13.0f * itemGap) / static_cast<float>(kSidebarCount),
-        15.0f,
-        28.0f
-    );
-    m.sidebarItemH = itemH;
-    m.sidebarItemGap = itemGap;
-
-    const float sidePadX = 9.0f;
-    float iy = y0 + 8.0f + kGroupHeaderH + kGroupGapAfterLabel;
-    for (int i = 0; i < kSidebarCleanerIndex; ++i) {
-        m.sidebarGroupRects[i] = D2D1::RectF(
-            x0 + sidePadX,
-            iy,
-            x0 + sidebarW - sidePadX,
-            iy + itemH
-        );
-        iy += itemH + ((i + 1 < kSidebarCleanerIndex) ? itemGap : 0.0f);
-    }
-
-    // Group 2 Divider + "QUẢN LÝ & DỌN DẸP" Header + 6 SubView Items (7..12)
-    m.sidebarGroup2DividerY = iy + kGroupDividerPadTop;
-    m.sidebarGroup2LabelY = m.sidebarGroup2DividerY + kGroupDividerPadBot;
-    iy = m.sidebarGroup2LabelY + kGroupHeaderH + kGroupGapAfterLabel;
-    for (int i = kSidebarCleanerIndex; i < kSidebarHealthIndex; ++i) {
-        m.sidebarGroupRects[i] = D2D1::RectF(
-            x0 + sidePadX,
-            iy,
-            x0 + sidebarW - sidePadX,
-            iy + itemH
-        );
-        iy += itemH + ((i + 1 < kSidebarHealthIndex) ? itemGap : 0.0f);
-    }
-
-    // Group 3 Divider + "CHẨN ĐOÁN" Header + 2 Diagnostics Items (13..14)
-    m.sidebarGroup3DividerY = iy + kGroupDividerPadTop;
-    m.sidebarGroup3LabelY = m.sidebarGroup3DividerY + kGroupDividerPadBot;
-    iy = m.sidebarGroup3LabelY + kGroupHeaderH + kGroupGapAfterLabel;
-    for (int i = kSidebarHealthIndex; i < kSidebarCount; ++i) {
-        m.sidebarGroupRects[i] = D2D1::RectF(
-            x0 + sidePadX,
-            iy,
-            x0 + sidebarW - sidePadX,
-            iy + itemH
-        );
-        iy += itemH + ((i + 1 < kSidebarCount) ? itemGap : 0.0f);
-    }
-
-    // Compact bottom status + slim 5px progress anchored cleanly at bottom of Sidebar
-    m.sidebarDividerY = (std::max)(iy + 4.0f, bodyBottom - kBottomBlockH);
+    m.sidebarDividerY = bodyBottom - kBottomBlockH;
     const float innerLeft = x0 + 14.0f;
     const float innerRight = x0 + sidebarW - 14.0f;
     const float progTop = (std::min)(bodyBottom - 9.0f, m.sidebarDividerY + 48.0f);
     m.sidebarProgressTrack = D2D1::RectF(innerLeft, progTop, innerRight, progTop + 5.0f);
+
+    m.sidebarScrollViewport = D2D1::RectF(x0 + 2.0f, y0 + 6.0f, x0 + sidebarW - 2.0f, m.sidebarDividerY - 4.0f);
+    m.sidebarItemH = kSidebarChildItemH;
+    m.sidebarItemGap = kSidebarChildItemGap;
+
+    const float sidePadX = 8.0f;
+    const float scrollY = sidebarScroll_.SnappedY(lastDpiScale_);
+    float totalSidebarH = 2.0f;
+    for (int g = 0; g < kSidebarGroupCount; ++g) {
+        const auto& grp = kSidebarAccordionGroups[g];
+        const float prog = (std::clamp)(sidebarGroupProgress_[g], 0.0f, 1.0f);
+        const float headerTop = m.sidebarScrollViewport.top + totalSidebarH - scrollY;
+        m.sidebarGroupHeaderRects[g] = D2D1::RectF(
+            x0 + sidePadX,
+            headerTop,
+            x0 + sidebarW - sidePadX,
+            headerTop + kSidebarGroupHeaderH
+        );
+        totalSidebarH += kSidebarGroupHeaderH;
+
+        const float fullItemsH =
+            static_cast<float>(grp.count) * kSidebarChildItemH +
+            static_cast<float>((std::max)(0, grp.count - 1)) * kSidebarChildItemGap +
+            4.0f;
+        const float visibleItemsH = fullItemsH * prog;
+        const float clipTop = headerTop + kSidebarGroupHeaderH;
+        m.sidebarGroupClipRects[g] = D2D1::RectF(
+            x0 + sidePadX - 2.0f,
+            clipTop,
+            x0 + sidebarW - sidePadX + 2.0f,
+            clipTop + visibleItemsH
+        );
+
+        float iy = clipTop + 2.0f;
+        for (int k = 0; k < grp.count; ++k) {
+            const int idx = grp.items[k];
+            m.sidebarGroupRects[idx] = D2D1::RectF(
+                x0 + sidePadX + 6.0f,
+                iy,
+                x0 + sidebarW - sidePadX,
+                iy + kSidebarChildItemH
+            );
+            iy += kSidebarChildItemH + kSidebarChildItemGap;
+        }
+        totalSidebarH += visibleItemsH + kSidebarGroupGap;
+    }
+
+    const float vpH = (std::max)(1.0f, m.sidebarScrollViewport.bottom - m.sidebarScrollViewport.top);
+    m.sidebarContentH = totalSidebarH + 4.0f;
+    m.sidebarMaxScroll = (std::max)(0.0f, m.sidebarContentH - vpH);
+    sidebarMaxScroll_ = m.sidebarMaxScroll;
 
     // 2. Right Content Area (Tweaks Mode OR Integrated Tối ưu DNS Mode OR Hosted SubView Mode)
     const float rx0 = x0 + sidebarW + kSidebarGap;
@@ -2263,12 +2316,7 @@ void TweaksView::SnapSidebarPill(const LayoutMetrics& m) noexcept {
 void TweaksView::StartSidebarAnimation(const LayoutMetrics& m, int newSidebarIdx) noexcept {
     const int idx = (std::clamp)(newSidebarIdx, 0, kSidebarCount - 1);
     const float targetY = m.sidebarGroupRects[idx].top;
-    const float minPillY = m.sidebarGroupRects[0].top;
-    const float maxPillY = m.sidebarGroupRects[kSidebarCount - 1].top;
-    if (SmoothScrollController::IsReducedMotionEnabled() ||
-        !sidebarPillInitialized_ ||
-        sidebarPillCurrentY_ < minPillY - 0.5f ||
-        sidebarPillCurrentY_ > maxPillY + 0.5f) {
+    if (SmoothScrollController::IsReducedMotionEnabled() || !sidebarPillInitialized_) {
         sidebarPillStartY_ = targetY;
         sidebarPillCurrentY_ = targetY;
         sidebarPillTargetY_ = targetY;
@@ -2362,10 +2410,22 @@ TweaksView::HitResult TweaksView::HitTest(float x, float y, const LayoutMetrics&
         return {};
     }
 
-    // Left Sidebar (9 items across 2 groups)
-    for (int i = 0; i < kSidebarCount; ++i) {
-        if (draw::PointInRect(x, y, m.sidebarGroupRects[i])) {
-            return {HitKind::SidebarGroup, i};
+    // Left Sidebar (5 collapsible accordion groups, 19 items, clipped strictly inside viewport)
+    if (draw::PointInRect(x, y, m.sidebarScrollViewport)) {
+        for (int g = 0; g < kSidebarGroupCount; ++g) {
+            if (draw::PointInRect(x, y, m.sidebarGroupHeaderRects[g])) {
+                return {HitKind::SidebarGroupHeader, g};
+            }
+            if (sidebarGroupExpanded_[g] && sidebarGroupProgress_[g] > 0.5f &&
+                draw::PointInRect(x, y, m.sidebarGroupClipRects[g])) {
+                const auto& grp = kSidebarAccordionGroups[g];
+                for (int k = 0; k < grp.count; ++k) {
+                    const int idx = grp.items[k];
+                    if (draw::PointInRect(x, y, m.sidebarGroupRects[idx])) {
+                        return {HitKind::SidebarGroup, idx};
+                    }
+                }
+            }
         }
     }
 
@@ -2567,18 +2627,16 @@ void TweaksView::Render(const UiResources& ui, const D2D1_RECT_F& bounds) {
     hasLastBounds_ = true;
     ClampScroll(bounds);
     const LayoutMetrics m = ComputeLayout(bounds);
+    sidebarScroll_.SetMaxScroll(m.sidebarMaxScroll);
 
     const int sIdx = (std::clamp)(activeSidebarIdx_, 0, kSidebarCount - 1);
     const float expectedTargetY = m.sidebarGroupRects[sIdx].top;
-    const float minPillY = m.sidebarGroupRects[0].top;
-    const float maxPillY = m.sidebarGroupRects[kSidebarCount - 1].top;
-    if (!sidebarPillInitialized_ ||
-        sidebarPillCurrentY_ < minPillY - 0.5f ||
-        sidebarPillCurrentY_ > maxPillY + 0.5f ||
-        std::fabs(sidebarPillTargetY_ - expectedTargetY) > 0.5f) {
+    if (!sidebarPillInitialized_) {
         SnapSidebarPill(m);
     } else if (!sidebarAnimating_) {
         sidebarPillCurrentY_ = expectedTargetY;
+        sidebarPillTargetY_ = expectedTargetY;
+    } else {
         sidebarPillTargetY_ = expectedTargetY;
     }
 
@@ -2606,6 +2664,15 @@ void TweaksView::Render(const UiResources& ui, const D2D1_RECT_F& bounds) {
             break;
         case kSidebarCleanerIndex:
             cleanerSubView_.Render(ui, m.subViewBounds);
+            break;
+        case kSidebarDuplicateFinderIndex:
+            duplicateFinderSubView_.Render(ui, m.subViewBounds);
+            break;
+        case kSidebarDriverBackupIndex:
+            driverBackupSubView_.Render(ui, m.subViewBounds);
+            break;
+        case kSidebarKeyRemapIndex:
+            keyRemapSubView_.Render(ui, m.subViewBounds);
             break;
         case kSidebarAppsIndex:
             appManagerSubView_.Render(ui, m.subViewBounds);
@@ -2674,221 +2741,270 @@ void TweaksView::Render(const UiResources& ui, const D2D1_RECT_F& bounds) {
 
 void TweaksView::RenderSidebar(const UiResources& ui, const LayoutMetrics& m) const {
     const D2D1_RECT_F& card = m.sidebarCard;
+    const auto& pal = Theme::GetActiveTheme();
     FillRoundRectCached(ui, brSidebarBg_, card, kSidebarRadius, Theme::SIDEBAR_BG_TOP);
     draw::DrawRoundRect(ui, card, kSidebarRadius, Theme::SIDEBAR_BORDER, 1.0f);
 
-    // Group 1 uppercase label: TỐI ƯU HÓA
-    draw::DrawTextClipped(
-        ui,
-        L"TỐI ƯU HÓA",
-        ui.fontBadge,
-        D2D1::RectF(card.left + 13.0f, card.top + 8.0f, card.right - 10.0f, card.top + 25.0f),
-        Theme::SIDEBAR_LABEL,
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-    );
+    if (!fontSidebarHeader_ && ui.dw) {
+        ui.dw->CreateTextFormat(Theme::FONT_FAMILY, nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                                DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                                12.5f, L"vi-VN", &fontSidebarHeader_);
+    }
+    if (!fontSidebarItem_ && ui.dw) {
+        ui.dw->CreateTextFormat(Theme::FONT_FAMILY, nullptr, DWRITE_FONT_WEIGHT_MEDIUM,
+                                DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                                13.0f, L"vi-VN", &fontSidebarItem_);
+    }
+    if (!fontSidebarItemActive_ && ui.dw) {
+        ui.dw->CreateTextFormat(Theme::FONT_FAMILY, nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                                DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                                13.0f, L"vi-VN", &fontSidebarItemActive_);
+    }
+    IDWriteTextFormat* hdrFont = fontSidebarHeader_ ? fontSidebarHeader_ : ui.fontCardTitle;
+    IDWriteTextFormat* itemFont = fontSidebarItem_ ? fontSidebarItem_ : ui.fontBody;
+    IDWriteTextFormat* itemActiveFont = fontSidebarItemActive_ ? fontSidebarItemActive_ : ui.fontCardTitle;
 
-    // Group 2 crisp 1px divider + uppercase label: QUẢN LÝ & DỌN DẸP
-    draw::DrawLine(
-        ui,
-        card.left + 12.0f,
-        m.sidebarGroup2DividerY,
-        card.right - 12.0f,
-        m.sidebarGroup2DividerY,
-        Theme::DIVIDER_SOFT,
-        1.0f
-    );
-    draw::DrawTextClipped(
-        ui,
-        L"QUẢN LÝ & DỌN DẸP",
-        ui.fontBadge,
-        D2D1::RectF(card.left + 13.0f, m.sidebarGroup2LabelY, card.right - 10.0f, m.sidebarGroup2LabelY + 17.0f),
-        Theme::SIDEBAR_LABEL,
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-    );
-
-    // Group 3 crisp 1px divider + uppercase label: CHẨN ĐOÁN (Wave 53 Part C)
-    draw::DrawLine(
-        ui,
-        card.left + 12.0f,
-        m.sidebarGroup3DividerY,
-        card.right - 12.0f,
-        m.sidebarGroup3DividerY,
-        Theme::DIVIDER_SOFT,
-        1.0f
-    );
-    draw::DrawTextClipped(
-        ui,
-        L"CHẨN ĐOÁN",
-        ui.fontBadge,
-        D2D1::RectF(card.left + 13.0f, m.sidebarGroup3LabelY, card.right - 10.0f, m.sidebarGroup3LabelY + 17.0f),
-        Theme::SIDEBAR_LABEL,
-        DWRITE_TEXT_ALIGNMENT_LEADING,
-        DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-    );
-
-    // Subtle hover fill for non-active hovered sidebar item (drawn behind sliding active pill)
     const int activeIdx = (std::clamp)(activeSidebarIdx_, 0, kSidebarCount - 1);
-    if (hover_.kind == HitKind::SidebarGroup &&
-        hover_.index >= 0 && hover_.index < kSidebarCount && hover_.index != activeIdx) {
-        draw::FillRoundRect(ui, m.sidebarGroupRects[hover_.index], 9.0f, Theme::BG_CARD_TINT);
-    }
+    const int activeGroup = SidebarItemToAccordionGroup(activeIdx);
 
-    // Smoothly sliding active pill + elastic vertical accent bar (260ms EaseOutCubic across all 15 items)
-    const float itemH = m.sidebarItemH;
-    const float pillTop = (std::clamp)(
-        sidebarPillCurrentY_,
-        m.sidebarGroupRects[0].top,
-        m.sidebarGroupRects[kSidebarCount - 1].top
-    );
-    const D2D1_RECT_F pillR = D2D1::RectF(
-        m.sidebarGroupRects[0].left,
-        pillTop,
-        m.sidebarGroupRects[0].right,
-        pillTop + itemH
-    );
-    FillRoundRectCached(ui, brSidebarActive_, pillR, 9.0f, Theme::SIDEBAR_ACTIVE_TOP);
-
-    const float stretch = (std::min)(4.0f, std::fabs(sidebarPillTargetY_ - pillTop) * 0.03f);
-    const float barH = (std::min)(itemH - 8.0f, 18.0f) + stretch;
-    const float pillCy = pillTop + itemH * 0.5f;
-    const D2D1_RECT_F accentBar = D2D1::RectF(
-        pillR.left + 4.0f,
-        pillCy - barH * 0.5f,
-        pillR.left + 7.0f,
-        pillCy + barH * 0.5f
-    );
-    draw::FillRoundRect(ui, accentBar, 1.5f, Theme::SIDEBAR_ACCENT_BAR);
-
-    // 15 vertical navigation items across 3 groups (Icon + Label + optional status dot)
-    const float stepH = itemH + m.sidebarItemGap;
-    for (int i = 0; i < kSidebarCount; ++i) {
-        const D2D1_RECT_F& r = m.sidebarGroupRects[i];
-        const bool isHovered = (i != activeIdx && hover_.kind == HitKind::SidebarGroup && hover_.index == i);
-        const float proximity = (std::clamp)(1.0f - std::fabs(r.top - pillTop) / stepH, 0.0f, 1.0f);
-
-        const D2D1_COLOR_F iconCol = isHovered
-            ? Theme::SIDEBAR_ACTIVE_TEXT
-            : Theme::LerpColor(Theme::DOCK_ICON_INACTIVE, Theme::SIDEBAR_ACTIVE_ICON, proximity);
-        const D2D1_COLOR_F textCol = isHovered
-            ? Theme::SIDEBAR_ACTIVE_TEXT
-            : Theme::LerpColor(Theme::BADGE_SYS_TEXT, Theme::SIDEBAR_ACTIVE_TEXT, proximity);
-
-        const float cy = (r.top + r.bottom) * 0.5f;
-        const float icx = r.left + 21.5f;
-        if (i == kSidebarHyperCoreIndex && geoSidebarHyperCore_) {
-            const D2D1_COLOR_F col = draw::ApplyContentAlpha(ui, iconCol);
-            if (col.a > 0.001f) {
-                D2D1_MATRIX_3X2_F prevXf{};
-                ui.rt->GetTransform(&prevXf);
-                const D2D1_ANTIALIAS_MODE prevAA = ui.rt->GetAntialiasMode();
-                ui.rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-                ui.rt->SetTransform(D2D1::Matrix3x2F::Translation(icx, cy) * prevXf);
-                ui.brush->SetColor(col);
-                ui.rt->DrawGeometry(geoSidebarHyperCore_, ui.brush, 1.45f, dnsStrokeRound_);
-                ui.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(0.0f, 0.0f), 1.15f, 1.15f), ui.brush);
-                ui.rt->SetTransform(prevXf);
-                ui.rt->SetAntialiasMode(prevAA);
-            }
-        } else if (i == kSidebarSpeedTestIndex && geoSidebarSpeedo_) {
-            const D2D1_COLOR_F col = draw::ApplyContentAlpha(ui, iconCol);
-            if (col.a > 0.001f) {
-                D2D1_MATRIX_3X2_F prevXf{};
-                ui.rt->GetTransform(&prevXf);
-                const D2D1_ANTIALIAS_MODE prevAA = ui.rt->GetAntialiasMode();
-                ui.rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-                ui.rt->SetTransform(D2D1::Matrix3x2F::Translation(icx, cy) * prevXf);
-                ui.brush->SetColor(col);
-                ui.rt->DrawGeometry(geoSidebarSpeedo_, ui.brush, 1.45f, dnsStrokeRound_);
-                ui.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(0.0f, 1.0f), 1.25f, 1.25f), ui.brush);
-                ui.rt->SetTransform(prevXf);
-                ui.rt->SetAntialiasMode(prevAA);
-            }
-        } else {
-            const D2D1_RECT_F iconR = D2D1::RectF(r.left + 14.0f, cy - 7.5f, r.left + 29.0f, cy + 7.5f);
-            icons::DrawTweakIcon(ui, kSidebarIcons[i], iconR, iconCol, 1.6f);
+    auto isItemActiveDot = [&](int i) -> bool {
+        if (i == kSidebarHyperCoreIndex) {
+            return hyperCoreSubView_.HasUnsavedDraftChanges() || hyperCoreSubView_.IsActive();
         }
-
-        const bool isHyperCoreUnsaved = (i == kSidebarHyperCoreIndex && hyperCoreSubView_.HasUnsavedDraftChanges());
-        const bool isHyperCoreOn = (i == kSidebarHyperCoreIndex && hyperCoreSubView_.IsActive());
+        if (i == kSidebarDnsIndex) {
+            return dnsAdapter_.hasAdapter && !dnsAdapter_.isDhcp;
+        }
+        if (i == kSidebarSpeedTestIndex) {
+            return speedTestSubView_.IsRunning();
+        }
+        if (i == kSidebarShutdownIndex) {
+            return shutdownScheduleActive_;
+        }
         const int gIdx = SidebarIndexToGroupIndex(i);
-        const int sidebarNewCount = (gIdx >= 0 && gIdx < kGroupCount) ? groupNewCounts_[static_cast<size_t>(gIdx)] : 0;
-        const bool isDiagPageNew =
-            (i == kSidebarHealthIndex && newItemIds_.find("page_health_check") != newItemIds_.end()) ||
-            (i == kSidebarInventoryIndex && newItemIds_.find("page_hardware_inventory") != newItemIds_.end());
+        return (gIdx >= 0 && gIdx < kGroupCount && groupActive_[gIdx] > 0);
+    };
 
-        bool hasActiveDot = false;
-        if (isHyperCoreUnsaved || isHyperCoreOn) {
-            hasActiveDot = true;
-        } else if (i == kSidebarDnsIndex) {
-            hasActiveDot = dnsAdapter_.hasAdapter && !dnsAdapter_.isDhcp;
-        } else if (i == kSidebarSpeedTestIndex) {
-            hasActiveDot = speedTestSubView_.IsRunning();
-        } else if (i == kSidebarShutdownIndex) {
-            hasActiveDot = shutdownScheduleActive_;
-        } else {
-            hasActiveDot = (gIdx >= 0 && gIdx < kGroupCount && groupActive_[gIdx] > 0);
-        }
+    // Clip all scrollable accordion content strictly inside sidebar viewport (NO scrollbar, 0 PushLayer)
+    ui.rt->PushAxisAlignedClip(m.sidebarScrollViewport, D2D1_ANTIALIAS_MODE_ALIASED);
 
-        float textRight = hasActiveDot ? (r.right - 22.0f) : (r.right - 7.0f);
-        if (isDiagPageNew) {
-            const float badgeW = (std::clamp)(MeasureBadgeWidth(ui, L"Mới", 32.0f), 32.0f, 40.0f);
-            const float badgeRight = r.right - 6.0f;
-            const float bh = (std::min)(16.0f, itemH - 3.0f);
-            const D2D1_RECT_F nbRect = D2D1::RectF(badgeRight - badgeW, cy - bh * 0.5f, badgeRight, cy + bh * 0.5f);
-            draw::FillRoundRect(ui, nbRect, bh * 0.5f, Theme::W54_NEW_BG);
-            draw::DrawRoundRect(ui, nbRect, bh * 0.5f, Theme::W54_NEW_BORDER, 1.0f);
-            draw::DrawTextClipped(
+    for (int g = 0; g < kSidebarGroupCount; ++g) {
+        const auto& grp = kSidebarAccordionGroups[g];
+        const float prog = (std::clamp)(sidebarGroupProgress_[g], 0.0f, 1.0f);
+        const D2D1_RECT_F& hr = m.sidebarGroupHeaderRects[g];
+        const bool hdrHovered = (hover_.kind == HitKind::SidebarGroupHeader && hover_.index == g);
+        const bool isExpanded = sidebarGroupExpanded_[g];
+
+        if (hr.bottom >= m.sidebarScrollViewport.top - 4.0f && hr.top <= m.sidebarScrollViewport.bottom + 4.0f) {
+            if (hdrHovered) {
+                draw::FillRoundRect(ui, hr, 8.0f, Theme::BG_CARD_TINT);
+            }
+
+            // Rotating chevron ▸ (0 deg closed -> 90 deg open)
+            const float chevCx = hr.left + 13.0f;
+            const float chevCy = (hr.top + hr.bottom) * 0.5f;
+            const D2D1_COLOR_F chevCol = draw::ApplyContentAlpha(
+                ui, (isExpanded || hdrHovered) ? Theme::TEXT_PRIMARY : Theme::TEXT_SECONDARY);
+            if (chevCol.a > 0.001f) {
+                D2D1_MATRIX_3X2_F prevXf{};
+                ui.rt->GetTransform(&prevXf);
+                const D2D1_ANTIALIAS_MODE prevAA = ui.rt->GetAntialiasMode();
+                ui.rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                ui.rt->SetTransform(D2D1::Matrix3x2F::Rotation(90.0f * prog, D2D1::Point2F(chevCx, chevCy)) * prevXf);
+                ui.brush->SetColor(chevCol);
+                ui.rt->DrawLine(D2D1::Point2F(chevCx - 2.2f, chevCy - 3.8f), D2D1::Point2F(chevCx + 2.4f, chevCy), ui.brush, 1.6f, dnsStrokeRound_);
+                ui.rt->DrawLine(D2D1::Point2F(chevCx + 2.4f, chevCy), D2D1::Point2F(chevCx - 2.2f, chevCy + 3.8f), ui.brush, 1.6f, dnsStrokeRound_);
+                ui.rt->SetTransform(prevXf);
+                ui.rt->SetAntialiasMode(prevAA);
+            }
+
+            // Small blue dot when group is collapsed and contains an active optimization/item
+            bool groupHasActive = false;
+            if (!isExpanded) {
+                for (int k = 0; k < grp.count; ++k) {
+                    if (isItemActiveDot(grp.items[k])) {
+                        groupHasActive = true;
+                        break;
+                    }
+                }
+            }
+            const float textRight = groupHasActive ? (hr.right - 20.0f) : (hr.right - 8.0f);
+            draw::DrawTextEllipsis(
                 ui,
-                L"Mới",
-                ui.fontBadge,
-                nbRect,
-                Theme::W54_NEW_TEXT,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
+                grp.title,
+                hdrFont,
+                D2D1::RectF(hr.left + 26.0f, hr.top, (std::max)(hr.left + 40.0f, textRight), hr.bottom),
+                (isExpanded || hdrHovered) ? Theme::TEXT_PRIMARY : Theme::TEXT_SECONDARY,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER
             );
-            textRight = nbRect.left - 5.0f;
-        } else if (sidebarNewCount > 0) {
-            const std::wstring cntStr = std::to_wstring(sidebarNewCount);
-            const float badgeW = (std::clamp)(MeasureBadgeWidth(ui, cntStr, 22.0f) + 6.0f, 24.0f, 38.0f);
-            const float badgeRight = hasActiveDot ? (r.right - 20.0f) : (r.right - 6.0f);
-            const float bh = (std::min)(16.0f, itemH - 3.0f);
-            const D2D1_RECT_F nbRect = D2D1::RectF(badgeRight - badgeW, cy - bh * 0.5f, badgeRight, cy + bh * 0.5f);
-            draw::FillRoundRect(ui, nbRect, bh * 0.5f, Theme::W54_NEW_BG);
-            draw::DrawRoundRect(ui, nbRect, bh * 0.5f, Theme::W54_NEW_BORDER, 1.0f);
-            draw::FillCircle(ui, nbRect.left + 6.5f, cy, 2.5f, Theme::W54_NEW_DOT);
-            draw::DrawTextClipped(
-                ui,
-                cntStr,
-                ui.fontBadge,
-                D2D1::RectF(nbRect.left + 10.5f, nbRect.top, nbRect.right - 4.0f, nbRect.bottom),
-                Theme::W54_NEW_TEXT,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-            );
-            textRight = nbRect.left - 5.0f;
+            if (groupHasActive) {
+                draw::FillCircle(ui, hr.right - 11.0f, chevCy, 3.2f, pal.accent);
+            }
         }
-        draw::DrawTextEllipsis(
-            ui,
-            kSidebarLabels[i],
-            (proximity > 0.55f) ? ui.fontCardTitle : ui.fontBody,
-            D2D1::RectF(r.left + 35.0f, r.top, (std::max)(r.left + 48.0f, textRight), r.bottom),
-            textCol,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-        );
 
-        if (isHyperCoreUnsaved) {
-            draw::FillCircle(ui, r.right - 12.0f, cy, 5.5f, Theme::WithAlpha(Theme::SIDEBAR_ACTIVE_DOT, 0.22f));
-            draw::FillCircle(ui, r.right - 12.0f, cy, 3.5f, Theme::SIDEBAR_ACTIVE_DOT);
-        } else if (isHyperCoreOn) {
-            draw::FillCircle(ui, r.right - 12.0f, cy, 5.5f, Theme::WithAlpha(Theme::HC32_SIDEBAR_ACTIVE_DOT, 0.24f));
-            draw::FillCircle(ui, r.right - 12.0f, cy, 3.5f, Theme::HC32_SIDEBAR_ACTIVE_DOT);
-        } else if (hasActiveDot) {
-            draw::FillCircle(ui, r.right - 12.0f, cy, 3.0f, Theme::SIDEBAR_ACTIVE_DOT);
+        // Group child items with smooth PushAxisAlignedClip accordion + staggered fade/slide
+        if (prog > 0.005f) {
+            const D2D1_RECT_F& gClip = m.sidebarGroupClipRects[g];
+            if (gClip.bottom > m.sidebarScrollViewport.top && gClip.top < m.sidebarScrollViewport.bottom) {
+                ui.rt->PushAxisAlignedClip(gClip, D2D1_ANTIALIAS_MODE_ALIASED);
+
+                // Sliding active pill inside the active group
+                if (g == activeGroup) {
+                    const D2D1_RECT_F& activeR = m.sidebarGroupRects[activeIdx];
+                    const float pillTop = sidebarAnimating_
+                        ? (std::clamp)(sidebarPillCurrentY_, gClip.top, (std::max)(gClip.top, gClip.bottom - kSidebarChildItemH))
+                        : activeR.top;
+                    const D2D1_RECT_F pillR = D2D1::RectF(activeR.left, pillTop, activeR.right, pillTop + kSidebarChildItemH);
+                    draw::FillRoundRect(ui, pillR, 9.0f, pal.accentSoftBg);
+
+                    const float stretch = (std::min)(4.0f, std::fabs(sidebarPillTargetY_ - pillTop) * 0.03f);
+                    const float barH = 18.0f + stretch;
+                    const float pillCy = pillTop + kSidebarChildItemH * 0.5f;
+                    draw::FillRoundRect(
+                        ui,
+                        D2D1::RectF(pillR.left + 3.0f, pillCy - barH * 0.5f, pillR.left + 6.0f, pillCy + barH * 0.5f),
+                        1.5f,
+                        pal.accent
+                    );
+                }
+
+                for (int k = 0; k < grp.count; ++k) {
+                    const int i = grp.items[k];
+                    const float staggerDelay = static_cast<float>(k) * 0.08f;
+                    const float localT = (std::clamp)((prog - staggerDelay) / (1.0f - staggerDelay), 0.0f, 1.0f);
+                    const float itemOffsetY = -6.0f * (1.0f - localT);
+                    const D2D1_RECT_F& baseR = m.sidebarGroupRects[i];
+                    const D2D1_RECT_F r = D2D1::RectF(baseR.left, baseR.top + itemOffsetY, baseR.right, baseR.bottom + itemOffsetY);
+
+                    if (r.bottom < m.sidebarScrollViewport.top - 4.0f || r.top > m.sidebarScrollViewport.bottom + 4.0f) {
+                        continue;
+                    }
+
+                    const bool isActive = (i == activeIdx);
+                    const bool isHovered = (!isActive && hover_.kind == HitKind::SidebarGroup && hover_.index == i);
+                    if (isHovered) {
+                        draw::FillRoundRect(ui, r, 9.0f, Theme::WithAlpha(Theme::BG_CARD_TINT, localT));
+                    }
+
+                    const D2D1_COLOR_F iconCol = Theme::WithAlpha(
+                        (isActive || isHovered) ? pal.accentText : Theme::DOCK_ICON_INACTIVE, localT);
+                    const D2D1_COLOR_F textCol = Theme::WithAlpha(
+                        (isActive || isHovered) ? pal.accentText : Theme::TEXT_PRIMARY, localT);
+
+                    const float cy = (r.top + r.bottom) * 0.5f;
+                    const float icx = r.left + 21.0f;
+                    if (i == kSidebarKeyRemapIndex) {
+                        const D2D1_COLOR_F col = draw::ApplyContentAlpha(ui, iconCol);
+                        if (col.a > 0.001f) {
+                            ui.brush->SetColor(col);
+                            const D2D1_RECT_F kb = D2D1::RectF(icx - 7.5f, cy - 4.8f, icx + 7.5f, cy + 4.8f);
+                            ui.rt->DrawRoundedRectangle(D2D1::RoundedRect(kb, 2.0f, 2.0f), ui.brush, 1.35f, dnsStrokeRound_);
+                            ui.rt->DrawLine(D2D1::Point2F(icx - 4.2f, cy - 1.5f), D2D1::Point2F(icx - 2.6f, cy - 1.5f), ui.brush, 1.2f, dnsStrokeRound_);
+                            ui.rt->DrawLine(D2D1::Point2F(icx - 0.8f, cy - 1.5f), D2D1::Point2F(icx + 0.8f, cy - 1.5f), ui.brush, 1.2f, dnsStrokeRound_);
+                            ui.rt->DrawLine(D2D1::Point2F(icx + 2.6f, cy - 1.5f), D2D1::Point2F(icx + 4.2f, cy - 1.5f), ui.brush, 1.2f, dnsStrokeRound_);
+                            ui.rt->DrawLine(D2D1::Point2F(icx - 3.6f, cy + 1.8f), D2D1::Point2F(icx + 3.6f, cy + 1.8f), ui.brush, 1.25f, dnsStrokeRound_);
+                        }
+                    } else if (i == kSidebarHyperCoreIndex && geoSidebarHyperCore_) {
+                        const D2D1_COLOR_F col = draw::ApplyContentAlpha(ui, iconCol);
+                        if (col.a > 0.001f) {
+                            D2D1_MATRIX_3X2_F prevXf{};
+                            ui.rt->GetTransform(&prevXf);
+                            const D2D1_ANTIALIAS_MODE prevAA = ui.rt->GetAntialiasMode();
+                            ui.rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                            ui.rt->SetTransform(D2D1::Matrix3x2F::Translation(icx, cy) * prevXf);
+                            ui.brush->SetColor(col);
+                            ui.rt->DrawGeometry(geoSidebarHyperCore_, ui.brush, 1.45f, dnsStrokeRound_);
+                            ui.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(0.0f, 0.0f), 1.15f, 1.15f), ui.brush);
+                            ui.rt->SetTransform(prevXf);
+                            ui.rt->SetAntialiasMode(prevAA);
+                        }
+                    } else if (i == kSidebarSpeedTestIndex && geoSidebarSpeedo_) {
+                        const D2D1_COLOR_F col = draw::ApplyContentAlpha(ui, iconCol);
+                        if (col.a > 0.001f) {
+                            D2D1_MATRIX_3X2_F prevXf{};
+                            ui.rt->GetTransform(&prevXf);
+                            const D2D1_ANTIALIAS_MODE prevAA = ui.rt->GetAntialiasMode();
+                            ui.rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                            ui.rt->SetTransform(D2D1::Matrix3x2F::Translation(icx, cy) * prevXf);
+                            ui.brush->SetColor(col);
+                            ui.rt->DrawGeometry(geoSidebarSpeedo_, ui.brush, 1.45f, dnsStrokeRound_);
+                            ui.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(0.0f, 1.0f), 1.25f, 1.25f), ui.brush);
+                            ui.rt->SetTransform(prevXf);
+                            ui.rt->SetAntialiasMode(prevAA);
+                        }
+                    } else if (i == kSidebarDuplicateFinderIndex) {
+                        const D2D1_COLOR_F col = draw::ApplyContentAlpha(ui, iconCol);
+                        if (col.a > 0.001f) {
+                            ui.brush->SetColor(col);
+                            ui.rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(icx - 5.5f, cy - 6.0f, icx + 1.5f, cy + 3.0f), 1.5f, 1.5f), ui.brush, 1.4f);
+                            ui.rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(icx - 1.5f, cy - 3.0f, icx + 5.5f, cy + 6.0f), 1.5f, 1.5f), ui.brush, 1.4f);
+                        }
+                    } else {
+                        const D2D1_RECT_F iconR = D2D1::RectF(r.left + 13.0f, cy - 8.0f, r.left + 29.0f, cy + 8.0f);
+                        icons::DrawTweakIcon(ui, kSidebarIcons[i], iconR, iconCol, 1.6f);
+                    }
+
+                    const bool isHyperCoreUnsaved = (i == kSidebarHyperCoreIndex && hyperCoreSubView_.HasUnsavedDraftChanges());
+                    const bool isHyperCoreOn = (i == kSidebarHyperCoreIndex && hyperCoreSubView_.IsActive());
+                    const int gIdx = SidebarIndexToGroupIndex(i);
+                    const int sidebarNewCount = (gIdx >= 0 && gIdx < kGroupCount) ? groupNewCounts_[static_cast<size_t>(gIdx)] : 0;
+                    const bool isDiagPageNew =
+                        (i == kSidebarHealthIndex && newItemIds_.find("page_health_check") != newItemIds_.end()) ||
+                        (i == kSidebarInventoryIndex && newItemIds_.find("page_hardware_inventory") != newItemIds_.end());
+                    const bool hasActiveDot = isItemActiveDot(i);
+
+                    float textRight = hasActiveDot ? (r.right - 20.0f) : (r.right - 7.0f);
+                    if (isDiagPageNew) {
+                        const float badgeW = (std::clamp)(MeasureBadgeWidth(ui, L"Mới", 32.0f), 32.0f, 40.0f);
+                        const float badgeRight = r.right - 6.0f;
+                        const D2D1_RECT_F nbRect = D2D1::RectF(badgeRight - badgeW, cy - 8.0f, badgeRight, cy + 8.0f);
+                        draw::FillRoundRect(ui, nbRect, 8.0f, Theme::WithAlpha(Theme::W54_NEW_BG, localT));
+                        draw::DrawRoundRect(ui, nbRect, 8.0f, Theme::WithAlpha(Theme::W54_NEW_BORDER, localT), 1.0f);
+                        draw::DrawTextClipped(ui, L"Mới", ui.fontBadge, nbRect, Theme::WithAlpha(Theme::W54_NEW_TEXT, localT),
+                                              DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                        textRight = nbRect.left - 5.0f;
+                    } else if (sidebarNewCount > 0) {
+                        const std::wstring cntStr = std::to_wstring(sidebarNewCount);
+                        const float badgeW = (std::clamp)(MeasureBadgeWidth(ui, cntStr, 22.0f) + 6.0f, 24.0f, 38.0f);
+                        const float badgeRight = hasActiveDot ? (r.right - 20.0f) : (r.right - 6.0f);
+                        const D2D1_RECT_F nbRect = D2D1::RectF(badgeRight - badgeW, cy - 8.0f, badgeRight, cy + 8.0f);
+                        draw::FillRoundRect(ui, nbRect, 8.0f, Theme::WithAlpha(Theme::W54_NEW_BG, localT));
+                        draw::DrawRoundRect(ui, nbRect, 8.0f, Theme::WithAlpha(Theme::W54_NEW_BORDER, localT), 1.0f);
+                        draw::FillCircle(ui, nbRect.left + 6.5f, cy, 2.5f, Theme::WithAlpha(Theme::W54_NEW_DOT, localT));
+                        draw::DrawTextClipped(ui, cntStr, ui.fontBadge,
+                                              D2D1::RectF(nbRect.left + 10.5f, nbRect.top, nbRect.right - 4.0f, nbRect.bottom),
+                                              Theme::WithAlpha(Theme::W54_NEW_TEXT, localT),
+                                              DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                        textRight = nbRect.left - 5.0f;
+                    }
+
+                    draw::DrawTextEllipsis(
+                        ui,
+                        kSidebarLabels[i],
+                        isActive ? itemActiveFont : itemFont,
+                        D2D1::RectF(r.left + 35.0f, r.top, (std::max)(r.left + 48.0f, textRight), r.bottom),
+                        textCol,
+                        DWRITE_TEXT_ALIGNMENT_LEADING,
+                        DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+                    );
+
+                    if (isHyperCoreUnsaved) {
+                        draw::FillCircle(ui, r.right - 11.0f, cy, 5.5f, Theme::WithAlpha(Theme::SIDEBAR_ACTIVE_DOT, 0.22f * localT));
+                        draw::FillCircle(ui, r.right - 11.0f, cy, 3.5f, Theme::WithAlpha(Theme::SIDEBAR_ACTIVE_DOT, localT));
+                    } else if (isHyperCoreOn) {
+                        draw::FillCircle(ui, r.right - 11.0f, cy, 5.5f, Theme::WithAlpha(Theme::HC32_SIDEBAR_ACTIVE_DOT, 0.24f * localT));
+                        draw::FillCircle(ui, r.right - 11.0f, cy, 3.5f, Theme::WithAlpha(Theme::HC32_SIDEBAR_ACTIVE_DOT, localT));
+                    } else if (hasActiveDot) {
+                        draw::FillCircle(ui, r.right - 11.0f, cy, 3.0f, Theme::WithAlpha(Theme::SIDEBAR_ACTIVE_DOT, localT));
+                    }
+                }
+
+                ui.rt->PopAxisAlignedClip();
+            }
         }
     }
+
+    ui.rt->PopAxisAlignedClip();
 
     // Compact bottom status section anchored at bottom of Sidebar
     draw::DrawLine(
@@ -3085,45 +3201,79 @@ void TweaksView::RenderRightHeader(const UiResources& ui, const LayoutMetrics& m
 void TweaksView::RenderToolbar(const UiResources& ui, const LayoutMetrics& m) const {
     const int gIdx = (std::clamp)(static_cast<int>(activeGroup_), 0, kGroupCount - 1);
 
-    // Bottom 1px divider spanning the unified single-row toolbar
+    // Bottom 1px divider spanning the unified toolbar
     const float divY = m.toolbarRect.bottom - 0.5f;
-    draw::DrawLine(ui, m.toolbarRect.left, divY, m.toolbarRect.right, divY, Theme::SUBTAB_DIVIDER, 1.0f);
+    draw::DrawLine(ui, m.toolbarRect.left, divY, m.toolbarRect.right, divY, Theme::DIVIDER_SOFT, 1.0f);
 
-    // Left: Count-free sliding sub-tabs (Overview/Hardware) OR clean 1-line subtitle (Network/Advanced)
+    // Left: Pill/Segmented sub-tabs with live active counts (e.g. "Cốt lõi 6/10") OR clean subtitle
     if (m.hasSubTabs) {
+        const auto& pal = Theme::GetActiveTheme();
         const int activeIdx = GetActiveSubTabIndex();
         for (int i = 0; i < m.subTabCount; ++i) {
             const SubTabInfo& info = (activeGroup_ == TweakMainGroup::Overview)
                 ? kOverviewSubTabs[i]
                 : kHardwareSubTabs[i];
 
+            int sgTotal = 0;
+            int sgActive = 0;
+            for (const auto& it : items_) {
+                if (it.mainGroup == activeGroup_ && it.subGroup == info.subGroup && it.applicable) {
+                    ++sgTotal;
+                    if (it.active) {
+                        ++sgActive;
+                    }
+                }
+            }
+
             const bool isActive = (i == activeIdx);
             const bool isHovered = (!isActive && hover_.kind == HitKind::SubTab && hover_.index == i);
+            const D2D1_RECT_F pillR = D2D1::RectF(
+                m.subTabRects[i].left,
+                m.subTabRects[i].top + 6.0f,
+                m.subTabRects[i].right,
+                m.subTabRects[i].bottom - 10.0f
+            );
+
+            if (isActive) {
+                draw::FillRoundRect(ui, pillR, 9.0f, pal.accentSoftBg);
+                draw::DrawRoundRect(ui, pillR, 9.0f, pal.accent, 1.15f);
+            } else if (isHovered) {
+                draw::FillRoundRect(ui, pillR, 9.0f, Theme::BG_SURFACE_HOVER);
+                draw::DrawRoundRect(ui, pillR, 9.0f, Theme::BORDER_ACTIVE, 1.0f);
+            } else {
+                draw::FillRoundRect(ui, pillR, 9.0f, Theme::BG_CARD);
+                draw::DrawRoundRect(ui, pillR, 9.0f, Theme::BORDER_DEFAULT, 1.0f);
+            }
 
             const D2D1_COLOR_F col = isActive
-                ? Theme::SIDEBAR_ACTIVE_TEXT
+                ? pal.accentText
                 : (isHovered ? Theme::TEXT_PRIMARY : Theme::TEXT_SECONDARY);
+
+            std::wstring labelWithCount(info.label);
+            if (sgTotal > 0) {
+                labelWithCount += L" " + std::to_wstring(sgActive) + L"/" + std::to_wstring(sgTotal);
+            }
 
             draw::DrawTextClipped(
                 ui,
-                info.label,
-                isActive ? ui.fontCardTitle : ui.fontBody,
-                D2D1::RectF(m.subTabRects[i].left, m.subTabRects[i].top, m.subTabRects[i].right, m.subTabRects[i].bottom - 4.0f),
+                labelWithCount,
+                isActive ? ui.fontSmall : ui.fontBadge,
+                pillR,
                 col,
                 DWRITE_TEXT_ALIGNMENT_CENTER,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER
             );
         }
 
-        // Smooth 2.5px rounded sliding underline (#3B96F0)
+        // Smooth slim active indicator line aligned under active pill
         if (subTabCurW_ > 1.0f) {
             const D2D1_RECT_F underline = D2D1::RectF(
-                subTabCurX_,
+                subTabCurX_ + 8.0f,
                 m.toolbarRect.bottom - 2.5f,
-                subTabCurX_ + subTabCurW_,
+                subTabCurX_ + subTabCurW_ - 8.0f,
                 m.toolbarRect.bottom
             );
-            draw::FillRoundRect(ui, underline, 1.25f, Theme::SIDEBAR_ACCENT_BAR);
+            draw::FillRoundRect(ui, underline, 1.25f, pal.accent);
         }
     } else {
         const std::wstring_view subText = (busy_ && !busyText_.empty())
@@ -3627,9 +3777,8 @@ void TweaksView::RenderCardGrid(const UiResources& ui, const LayoutMetrics& m) c
     // Viewport culling for locked 60 FPS Intel UHD scrolling + Zero-Jitter pixel-snapped text
     const draw::ScopedScrollTextMode scrollMode(ui, scroll_.IsAnimating());
     const UiResources scrollUi = scrollMode.MakeUi(ui);
-    const D2D1_DRAW_TEXT_OPTIONS layoutTextOpts = scrollUi.isScrolling
-        ? D2D1_DRAW_TEXT_OPTIONS_CLIP
-        : (D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_NO_SNAP);
+    const D2D1_DRAW_TEXT_OPTIONS layoutTextOpts =
+        D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_NO_SNAP;
 
     const float scrollY = scroll_.SnappedY(scrollUi.dpiScale);
     const float rowPitch = kCardHeight + kGridGap;
@@ -4670,50 +4819,15 @@ void TweaksView::RenderDnsPanel(const UiResources& ui, const LayoutMetrics& m) c
     draw::DrawRoundRect(ui, tc, 14.0f, Theme::BORDER_DEFAULT, 1.0f);
 }
 
-void TweaksView::RenderBottomFade(const UiResources& ui, const LayoutMetrics& m) const {
-    ID2D1LinearGradientBrush* fadeBr = m.isDnsMode ? brCardBottomFade_ : brBottomFade_;
-    if (!ui.rt || !fadeBr || m.maxScroll <= 0.5f) {
-        return;
-    }
-    const float remaining = m.maxScroll - scroll_.SnappedY(ui.dpiScale);
-    if (remaining <= 1.0f) {
-        return;
-    }
-    const float fadeStrength = (std::clamp)(remaining / 24.0f, 0.0f, 1.0f);
-    const float alphaScale = (std::clamp)(ui.contentAlpha, 0.0f, 1.0f) * fadeStrength;
-    if (alphaScale <= 0.005f) {
-        return;
-    }
-
-    const D2D1_RECT_F fadeRect = D2D1::RectF(
-        m.gridViewport.left,
-        (std::max)(m.gridViewport.top, m.gridViewport.bottom - kBottomFadeHeight),
-        m.gridViewport.right,
-        m.gridViewport.bottom
-    );
-
-    fadeBr->SetStartPoint(D2D1::Point2F(fadeRect.left, fadeRect.top));
-    fadeBr->SetEndPoint(D2D1::Point2F(fadeRect.left, fadeRect.bottom));
-    fadeBr->SetOpacity(alphaScale);
-    ui.rt->FillRectangle(fadeRect, fadeBr);
+void TweaksView::RenderBottomFade(const UiResources& /*ui*/, const LayoutMetrics& /*m*/) const {
+    // Bottom fade band removed so cards stay crisp above the compact BottomDock.
+    return;
 }
 
 void TweaksView::RenderScrollbar(const UiResources& ui, const LayoutMetrics& m) const {
-    if (m.maxScroll <= 0.5f) {
-        return;
-    }
-    const bool expanded = draggingScrollbar_ || (hover_.kind == HitKind::ScrollbarThumb);
-    const float barW = expanded ? kScrollbarWidthHover : kScrollbarWidth;
-    const D2D1_RECT_F thumbR = D2D1::RectF(
-        m.scrollThumbRect.right - barW,
-        m.scrollThumbRect.top,
-        m.scrollThumbRect.right,
-        m.scrollThumbRect.bottom
-    );
-    const D2D1_COLOR_F thumbCol = draggingScrollbar_
-        ? Theme::SCROLL_THUMB_DRAG
-        : (hover_.kind == HitKind::ScrollbarThumb ? Theme::SCROLL_THUMB_HOVER : Theme::SCROLL_THUMB);
-    draw::FillRoundRect(ui, thumbR, barW * 0.5f, thumbCol);
+    (void)ui;
+    (void)m;
+    return;
 }
 
 void TweaksView::RenderRiskTooltip(const UiResources& ui,
@@ -5171,12 +5285,15 @@ bool TweaksView::OnMouseMove(float x, float y, const D2D1_RECT_F& bounds) {
             dirty = true;
         }
 
-        const float sx = (hover_.kind == HitKind::SidebarGroup) ? -1.0f : x;
-        const float sy = (hover_.kind == HitKind::SidebarGroup) ? -1.0f : y;
+        const float sx = (hover_.kind == HitKind::SidebarGroup || hover_.kind == HitKind::SidebarGroupHeader) ? -1.0f : x;
+        const float sy = (hover_.kind == HitKind::SidebarGroup || hover_.kind == HitKind::SidebarGroupHeader) ? -1.0f : y;
         switch (activeSidebarIdx_) {
         case kSidebarHyperCoreIndex: dirty = hyperCoreSubView_.OnMouseMove(sx, sy, m.subViewBounds) || dirty; break;
         case kSidebarSpeedTestIndex: dirty = speedTestSubView_.OnMouseMove(sx, sy, m.subViewBounds) || dirty; break;
         case kSidebarCleanerIndex:   dirty = cleanerSubView_.OnMouseMove(sx, sy, m.subViewBounds) || dirty; break;
+        case kSidebarDuplicateFinderIndex: dirty = duplicateFinderSubView_.OnMouseMove(sx, sy, m.subViewBounds) || dirty; break;
+        case kSidebarDriverBackupIndex:    dirty = driverBackupSubView_.OnMouseMove(sx, sy, m.subViewBounds) || dirty; break;
+        case kSidebarKeyRemapIndex:        dirty = keyRemapSubView_.OnMouseMove(sx, sy, m.subViewBounds) || dirty; break;
         case kSidebarAppsIndex:      dirty = appManagerSubView_.OnMouseMove(sx, sy, m.subViewBounds) || dirty; break;
         case kSidebarStartupIndex:   dirty = startupSubView_.OnMouseMove(sx, sy, m.subViewBounds) || dirty; break;
         case kSidebarPowerIndex:      dirty = powerSubView_.OnMouseMove(sx, sy, m.subViewBounds) || dirty; break;
@@ -5235,7 +5352,7 @@ bool TweaksView::OnMouseDown(float x, float y, const D2D1_RECT_F& bounds) {
         }
         if (draw::PointInRect(x, y, m.sidebarCard)) {
             const HitResult h = HitTest(x, y, m);
-            if (h.kind == HitKind::SidebarGroup) {
+            if (h.kind == HitKind::SidebarGroup || h.kind == HitKind::SidebarGroupHeader) {
                 pressed_ = h;
                 hover_ = h;
                 return true;
@@ -5245,6 +5362,9 @@ bool TweaksView::OnMouseDown(float x, float y, const D2D1_RECT_F& bounds) {
         case kSidebarHyperCoreIndex: return hyperCoreSubView_.OnMouseDown(x, y, m.subViewBounds);
         case kSidebarSpeedTestIndex: return speedTestSubView_.OnMouseDown(x, y, m.subViewBounds);
         case kSidebarCleanerIndex:   return cleanerSubView_.OnMouseDown(x, y, m.subViewBounds);
+        case kSidebarDuplicateFinderIndex: return duplicateFinderSubView_.OnMouseDown(x, y, m.subViewBounds);
+        case kSidebarDriverBackupIndex:    return driverBackupSubView_.OnMouseDown(x, y, m.subViewBounds);
+        case kSidebarKeyRemapIndex:        return keyRemapSubView_.OnMouseDown(x, y, m.subViewBounds);
         case kSidebarAppsIndex:      return appManagerSubView_.OnMouseDown(x, y, m.subViewBounds);
         case kSidebarStartupIndex:   return startupSubView_.OnMouseDown(x, y, m.subViewBounds);
         case kSidebarPowerIndex:      return powerSubView_.OnMouseDown(x, y, m.subViewBounds);
@@ -5319,12 +5439,15 @@ bool TweaksView::OnMouseUp(float x, float y, const D2D1_RECT_F& bounds) {
     const LayoutMetrics m = ComputeLayout(bounds);
 
     if (m.isSubViewMode && !confirmModal_.open && !customDnsModalOpen_ &&
-        pressed_.kind != HitKind::SidebarGroup) {
+        pressed_.kind != HitKind::SidebarGroup && pressed_.kind != HitKind::SidebarGroupHeader) {
         pressed_ = {};
         switch (activeSidebarIdx_) {
         case kSidebarHyperCoreIndex: return hyperCoreSubView_.OnMouseUp(x, y, m.subViewBounds);
         case kSidebarSpeedTestIndex: return speedTestSubView_.OnMouseUp(x, y, m.subViewBounds);
         case kSidebarCleanerIndex:   return cleanerSubView_.OnMouseUp(x, y, m.subViewBounds);
+        case kSidebarDuplicateFinderIndex: return duplicateFinderSubView_.OnMouseUp(x, y, m.subViewBounds);
+        case kSidebarDriverBackupIndex:    return driverBackupSubView_.OnMouseUp(x, y, m.subViewBounds);
+        case kSidebarKeyRemapIndex:        return keyRemapSubView_.OnMouseUp(x, y, m.subViewBounds);
         case kSidebarAppsIndex:      return appManagerSubView_.OnMouseUp(x, y, m.subViewBounds);
         case kSidebarStartupIndex:   return startupSubView_.OnMouseUp(x, y, m.subViewBounds);
         case kSidebarPowerIndex:      return powerSubView_.OnMouseUp(x, y, m.subViewBounds);
@@ -5382,6 +5505,16 @@ bool TweaksView::OnMouseUp(float x, float y, const D2D1_RECT_F& bounds) {
         break;
     case HitKind::ModalConfirm:
         ExecuteConfirmedAction();
+        break;
+    case HitKind::SidebarGroupHeader:
+        if (wasPressed.index >= 0 && wasPressed.index < kSidebarGroupCount) {
+            const int g = wasPressed.index;
+            sidebarGroupExpanded_[g] = !sidebarGroupExpanded_[g];
+            sidebarGroupAnimStart_[g] = sidebarGroupProgress_[g];
+            sidebarGroupAnimElapsed_[g] = 0.0f;
+            sidebarGroupAnimating_[g] = true;
+            sidebarScroll_.SetMaxScroll(ComputeLayout(bounds).sidebarMaxScroll);
+        }
         break;
     case HitKind::SidebarGroup:
         if (wasPressed.index >= 0 && wasPressed.index < kSidebarCount && wasPressed.index != activeSidebarIdx_) {
@@ -5612,11 +5745,30 @@ bool TweaksView::OnMouseWheel(float delta, const D2D1_RECT_F& bounds) {
     hasLastBounds_ = true;
 
     const LayoutMetrics m = ComputeLayout(bounds);
+
+    // When pointer is over the left sidebar viewport, ONLY scroll the sidebar
+    if (draw::PointInRect(lastMouseX_, lastMouseY_, m.sidebarScrollViewport)) {
+        sidebarScroll_.SetMaxScroll(m.sidebarMaxScroll);
+        if (m.sidebarMaxScroll <= 0.5f) {
+            if (sidebarScroll_.CurrentY() > 0.0f || sidebarScroll_.IsAnimating()) {
+                sidebarScroll_.ResetToTop();
+                return true;
+            }
+            return true;
+        }
+        const float prevTarget = sidebarScroll_.TargetY();
+        sidebarScroll_.OnWheelDelta(delta);
+        return sidebarScroll_.IsAnimating() || (std::fabs(sidebarScroll_.TargetY() - prevTarget) >= 0.25f);
+    }
+
     if (m.isSubViewMode) {
         switch (activeSidebarIdx_) {
         case kSidebarHyperCoreIndex: return hyperCoreSubView_.OnMouseWheel(delta, m.subViewBounds);
         case kSidebarSpeedTestIndex: return speedTestSubView_.OnMouseWheel(delta, m.subViewBounds);
         case kSidebarCleanerIndex:   return cleanerSubView_.OnMouseWheel(delta, m.subViewBounds);
+        case kSidebarDuplicateFinderIndex: return duplicateFinderSubView_.OnMouseWheel(delta, m.subViewBounds);
+        case kSidebarDriverBackupIndex:    return driverBackupSubView_.OnMouseWheel(delta, m.subViewBounds);
+        case kSidebarKeyRemapIndex:        return keyRemapSubView_.OnMouseWheel(delta, m.subViewBounds);
         case kSidebarAppsIndex:      return appManagerSubView_.OnMouseWheel(delta, m.subViewBounds);
         case kSidebarStartupIndex:   return startupSubView_.OnMouseWheel(delta, m.subViewBounds);
         case kSidebarPowerIndex:      return powerSubView_.OnMouseWheel(delta, m.subViewBounds);
@@ -5838,6 +5990,13 @@ void TweaksView::OnDeactivate() {
     confirmModal_.open = false;
     customDnsModalOpen_ = false;
     scroll_.JumpTo(scroll_.CurrentY());
+    sidebarScroll_.JumpTo(sidebarScroll_.CurrentY());
+    for (int g = 0; g < kSidebarGroupCount; ++g) {
+        if (sidebarGroupAnimating_[g]) {
+            sidebarGroupProgress_[g] = sidebarGroupExpanded_[g] ? 1.0f : 0.0f;
+            sidebarGroupAnimating_[g] = false;
+        }
+    }
     if (sidebarAnimating_) {
         sidebarPillCurrentY_ = sidebarPillTargetY_;
         sidebarAnimating_ = false;
@@ -5866,6 +6025,9 @@ void TweaksView::OnDiscardDeviceResources() noexcept {
     hyperCoreSubView_.OnDiscardDeviceResources();
     speedTestSubView_.OnDiscardDeviceResources();
     cleanerSubView_.OnDiscardDeviceResources();
+    duplicateFinderSubView_.OnDiscardDeviceResources();
+    driverBackupSubView_.OnDiscardDeviceResources();
+    keyRemapSubView_.OnDiscardDeviceResources();
     appManagerSubView_.OnDiscardDeviceResources();
     startupSubView_.OnDiscardDeviceResources();
     powerSubView_.OnDiscardDeviceResources();
@@ -5883,13 +6045,16 @@ bool TweaksView::WantsHandCursor() const noexcept {
         return true;
     }
     if (IsSubViewSectionActive() && !confirmModal_.open && !customDnsModalOpen_) {
-        if (hover_.kind == HitKind::SidebarGroup) {
+        if (hover_.kind == HitKind::SidebarGroup || hover_.kind == HitKind::SidebarGroupHeader) {
             return true;
         }
         switch (activeSidebarIdx_) {
         case kSidebarHyperCoreIndex: return hyperCoreSubView_.WantsHandCursor();
         case kSidebarSpeedTestIndex: return speedTestSubView_.WantsHandCursor();
         case kSidebarCleanerIndex:   return cleanerSubView_.WantsHandCursor();
+        case kSidebarDuplicateFinderIndex: return duplicateFinderSubView_.WantsHandCursor();
+        case kSidebarDriverBackupIndex:    return driverBackupSubView_.WantsHandCursor();
+        case kSidebarKeyRemapIndex:        return keyRemapSubView_.WantsHandCursor();
         case kSidebarAppsIndex:      return appManagerSubView_.WantsHandCursor();
         case kSidebarStartupIndex:   return startupSubView_.WantsHandCursor();
         case kSidebarPowerIndex:      return powerSubView_.WantsHandCursor();
@@ -5902,6 +6067,7 @@ bool TweaksView::WantsHandCursor() const noexcept {
         }
     }
     switch (hover_.kind) {
+    case HitKind::SidebarGroupHeader:
     case HitKind::SidebarGroup:
     case HitKind::SearchClear:
     case HitKind::RevertGroupBtn:
@@ -5971,6 +6137,12 @@ UiCursor TweaksView::GetDesiredCursor() const noexcept {
             return speedTestSubView_.WantsHandCursor() ? UiCursor::Hand : UiCursor::Arrow;
         case kSidebarCleanerIndex:
             return cleanerSubView_.WantsHandCursor() ? UiCursor::Hand : UiCursor::Arrow;
+        case kSidebarDuplicateFinderIndex:
+            return duplicateFinderSubView_.WantsHandCursor() ? UiCursor::Hand : UiCursor::Arrow;
+        case kSidebarDriverBackupIndex:
+            return driverBackupSubView_.WantsHandCursor() ? UiCursor::Hand : UiCursor::Arrow;
+        case kSidebarKeyRemapIndex:
+            return keyRemapSubView_.WantsHandCursor() ? UiCursor::Hand : UiCursor::Arrow;
         case kSidebarPowerIndex:
             return powerSubView_.WantsHandCursor() ? UiCursor::Hand : UiCursor::Arrow;
         case kSidebarShutdownIndex:
@@ -6072,6 +6244,32 @@ bool TweaksView::UpdateAnimation(float dtSeconds) {
         anyActive = true;
     }
 
+    if (sidebarScroll_.Update(dt) || sidebarScroll_.IsAnimating()) {
+        anyActive = true;
+    }
+
+    for (int g = 0; g < kSidebarGroupCount; ++g) {
+        if (!sidebarGroupAnimating_[g]) {
+            continue;
+        }
+        sidebarGroupAnimElapsed_[g] += dt;
+        const float target = sidebarGroupExpanded_[g] ? 1.0f : 0.0f;
+        const float t = sidebarGroupAnimElapsed_[g] / kSidebarGroupAnimSec;
+        if (t >= 1.0f) {
+            sidebarGroupProgress_[g] = target;
+            sidebarGroupAnimating_[g] = false;
+            anyActive = true;
+        } else {
+            const float k = EaseOutCubic(t);
+            sidebarGroupProgress_[g] = sidebarGroupAnimStart_[g] + (target - sidebarGroupAnimStart_[g]) * k;
+            anyActive = true;
+        }
+    }
+    if (hasLastBounds_ && anyActive) {
+        const LayoutMetrics m = ComputeLayout(lastBounds_);
+        sidebarScroll_.SetMaxScroll(m.sidebarMaxScroll);
+    }
+
     if (sidebarAnimating_) {
         sidebarAnimElapsed_ += dt;
         const float t = sidebarAnimElapsed_ / kSidebarAnimSec;
@@ -6125,6 +6323,9 @@ bool TweaksView::UpdateAnimation(float dtSeconds) {
         case kSidebarHyperCoreIndex: anyActive = hyperCoreSubView_.UpdateAnimation(dt) || anyActive; break;
         case kSidebarSpeedTestIndex: anyActive = speedTestSubView_.UpdateAnimation(dt) || anyActive; break;
         case kSidebarCleanerIndex:   anyActive = cleanerSubView_.UpdateAnimation(dt) || anyActive; break;
+        case kSidebarDuplicateFinderIndex: anyActive = duplicateFinderSubView_.UpdateAnimation(dt) || anyActive; break;
+        case kSidebarDriverBackupIndex:    anyActive = driverBackupSubView_.UpdateAnimation(dt) || anyActive; break;
+        case kSidebarKeyRemapIndex:        anyActive = keyRemapSubView_.UpdateAnimation(dt) || anyActive; break;
         case kSidebarAppsIndex:      anyActive = appManagerSubView_.UpdateAnimation(dt) || anyActive; break;
         case kSidebarStartupIndex:   anyActive = startupSubView_.UpdateAnimation(dt) || anyActive; break;
         case kSidebarPowerIndex:      anyActive = powerSubView_.UpdateAnimation(dt) || anyActive; break;
@@ -6141,8 +6342,13 @@ bool TweaksView::UpdateAnimation(float dtSeconds) {
 }
 
 bool TweaksView::NeedsAnimation() const noexcept {
-    if (scroll_.IsAnimating() || sidebarAnimating_ || subTabAnimating_) {
+    if (scroll_.IsAnimating() || sidebarScroll_.IsAnimating() || sidebarAnimating_ || subTabAnimating_) {
         return true;
+    }
+    for (int g = 0; g < kSidebarGroupCount; ++g) {
+        if (sidebarGroupAnimating_[g]) {
+            return true;
+        }
     }
     for (const auto& kv : toggleAnims_) {
         if (kv.second.animating) {
@@ -6154,6 +6360,9 @@ bool TweaksView::NeedsAnimation() const noexcept {
         case kSidebarHyperCoreIndex: return hyperCoreSubView_.NeedsAnimation();
         case kSidebarSpeedTestIndex: return speedTestSubView_.NeedsAnimation();
         case kSidebarCleanerIndex:   return cleanerSubView_.NeedsAnimation();
+        case kSidebarDuplicateFinderIndex: return duplicateFinderSubView_.NeedsAnimation();
+        case kSidebarDriverBackupIndex:    return driverBackupSubView_.NeedsAnimation();
+        case kSidebarKeyRemapIndex:        return keyRemapSubView_.NeedsAnimation();
         case kSidebarAppsIndex:      return appManagerSubView_.NeedsAnimation();
         case kSidebarStartupIndex:   return startupSubView_.NeedsAnimation();
         case kSidebarPowerIndex:      return powerSubView_.NeedsAnimation();

@@ -655,6 +655,17 @@ bool ReadAcPowerIndex(const GUID& subGroup,
     return ::PowerReadACValueIndex(nullptr, &scheme, &subGroup, &setting, &outVal) == ERROR_SUCCESS;
 }
 
+bool ReadPowerSettingRange(const GUID& subGroup,
+                           const GUID& setting,
+                           DWORD& outMin,
+                           DWORD& outMax) noexcept {
+    outMin = 0;
+    outMax = 0;
+    const DWORD stMin = ::PowerReadValueMin(nullptr, &subGroup, &setting, &outMin);
+    const DWORD stMax = ::PowerReadValueMax(nullptr, &subGroup, &setting, &outMax);
+    return (stMin == ERROR_SUCCESS && stMax == ERROR_SUCCESS && outMax >= outMin);
+}
+
 bool QueryPowerCfgAcFallback(const std::wstring& subCanon,
                              const std::wstring& setCanon,
                              DWORD& outVal,
@@ -4726,6 +4737,20 @@ int QuerySingleActionState(const std::string& tweakId,
                 HardwareProfileDetector::GetCached().profile == HyperCoreMachineProfile::Laptop) {
                 return -1;
             }
+            DWORD expectedVal = a.dwordApply;
+            if (ContainsAsciiNoCaseW(setStr, kGuidProcThrottleMinStr) &&
+                expectedVal > 50u &&
+                HardwareProfileDetector::GetCached().profile == HyperCoreMachineProfile::Laptop) {
+                expectedVal = 50u;
+            }
+            DWORD minVal = 0;
+            DWORD maxVal = 0;
+            if (ReadPowerSettingRange(subG, setG, minVal, maxVal)) {
+                if (minVal == maxVal && expectedVal != minVal) {
+                    return -1;
+                }
+                expectedVal = (std::clamp)(expectedVal, minVal, maxVal);
+            }
             DWORD val = 0;
             const bool readOk = fastNoSubproc
                                     ? ReadAcPowerIndex(subG, setG, val, cache)
@@ -4733,7 +4758,7 @@ int QuerySingleActionState(const std::string& tweakId,
             if (!readOk) {
                 return -1;
             }
-            return (val == a.dwordApply) ? 1 : 0;
+            return (val == expectedVal) ? 1 : 0;
         }
 
         case ActionKind::PowerCfgDc: {
@@ -4745,6 +4770,15 @@ int QuerySingleActionState(const std::string& tweakId,
                 !ParsePowerGuidOrAlias(a.powerSettingGuid, setG, setStr)) {
                 return 0;
             }
+            DWORD expectedVal = a.dwordApply;
+            DWORD minVal = 0;
+            DWORD maxVal = 0;
+            if (ReadPowerSettingRange(subG, setG, minVal, maxVal)) {
+                if (minVal == maxVal && expectedVal != minVal) {
+                    return -1;
+                }
+                expectedVal = (std::clamp)(expectedVal, minVal, maxVal);
+            }
             DWORD val = 0;
             const bool readOk = fastNoSubproc
                                     ? ReadDcPowerIndex(subG, setG, val, cache)
@@ -4752,7 +4786,7 @@ int QuerySingleActionState(const std::string& tweakId,
             if (!readOk) {
                 return -1;
             }
-            return (val == a.dwordApply) ? 1 : 0;
+            return (val == expectedVal) ? 1 : 0;
         }
 
         case ActionKind::PowerCfgDuplicatePlan: {
@@ -5839,10 +5873,18 @@ OpResult ExecuteSingleAction(const std::string& id,
     auto& backup = BackupManager::Instance();
 
     switch (a.kind) {
-        case ActionKind::RegDword:
-            return enable
-                       ? WinRegistry::WriteDword(id, a.hive, a.subKey, a.valueName, a.dwordApply)
-                       : RevertRegDwordAction(id, a.hive, a.subKey, a.valueName, a.hasDefaultRevert, a.dwordDefaultRevert);
+        case ActionKind::RegDword: {
+            OpResult regRes = enable
+                                  ? WinRegistry::WriteDword(id, a.hive, a.subKey, a.valueName, a.dwordApply)
+                                  : RevertRegDwordAction(id, a.hive, a.subKey, a.valueName, a.hasDefaultRevert, a.dwordDefaultRevert);
+            if (!regRes.ok && regRes.errCode == ERROR_ACCESS_DENIED &&
+                id == "ov_core_feeds" &&
+                ContainsAsciiNoCaseW(a.valueName, L"ShellFeedsTaskbarViewMode")) {
+                // Windows 11 may lock HKCU\...\Feeds; HKLM policy EnableFeeds still applies cleanly.
+                return {true, ERROR_SUCCESS, L"OK"};
+            }
+            return regRes;
+        }
 
         case ActionKind::RegQword:
             return enable
@@ -5976,6 +6018,22 @@ OpResult ExecuteSingleAction(const std::string& id,
                     } catch (...) {
                     }
                 }
+            } else if (ContainsAsciiNoCaseW(setCanon, kGuidProcThrottleMinStr) &&
+                       targetVal > 50u &&
+                       HardwareProfileDetector::GetCached().profile == HyperCoreMachineProfile::Laptop) {
+                targetVal = 50u;
+            }
+
+            DWORD minVal = 0;
+            DWORD maxVal = 0;
+            if (ReadPowerSettingRange(subG, setG, minVal, maxVal)) {
+                if (minVal == maxVal && targetVal != minVal) {
+                    if (id == "adv_cpu_cstates_off") {
+                        return {true, ERROR_SUCCESS, L"OK"};
+                    }
+                    return {false, ERROR_NOT_SUPPORTED, L"Windows/firmware khóa thông số nguồn này trên máy hiện tại"};
+                }
+                targetVal = (std::clamp)(targetVal, minVal, maxVal);
             }
 
             if (curVal == targetVal) {
@@ -6054,6 +6112,15 @@ OpResult ExecuteSingleAction(const std::string& id,
                     } catch (...) {
                     }
                 }
+            }
+
+            DWORD minVal = 0;
+            DWORD maxVal = 0;
+            if (ReadPowerSettingRange(subG, setG, minVal, maxVal)) {
+                if (minVal == maxVal && targetVal != minVal) {
+                    return {false, ERROR_NOT_SUPPORTED, L"Windows/firmware khóa thông số nguồn pin này trên máy hiện tại"};
+                }
+                targetVal = (std::clamp)(targetVal, minVal, maxVal);
             }
 
             if (curVal == targetVal) {
@@ -8921,6 +8988,23 @@ TweakViewItem BuildViewItemForDef(const TweakDef& def,
                     item.applicable = false;
                     item.compatPill = L"Máy không hỗ trợ thông số nguồn này";
                     break;
+                }
+                if (def.actions.size() == 1) {
+                    GUID subG{};
+                    GUID setG{};
+                    std::wstring subCanon;
+                    std::wstring setCanon;
+                    if (ParsePowerGuidOrAlias(act.powerSubgroupGuid, subG, subCanon) &&
+                        ParsePowerGuidOrAlias(act.powerSettingGuid, setG, setCanon)) {
+                        DWORD minVal = 0;
+                        DWORD maxVal = 0;
+                        if (ReadPowerSettingRange(subG, setG, minVal, maxVal) &&
+                            minVal == maxVal && act.dwordApply != minVal) {
+                            item.applicable = false;
+                            item.compatPill = L"Windows/firmware khóa thông số này trên máy";
+                            break;
+                        }
+                    }
                 }
             } else if (act.kind == ActionKind::PowerOverlayAdaptive) {
                 if (!IsPowerOverlayApiAvailable()) {

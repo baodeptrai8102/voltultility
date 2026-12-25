@@ -205,9 +205,10 @@ inline constexpr D2D1_COLOR_F TOGGLE_OFF_BORDER      = HexColor(0xC6D8EA);
 inline constexpr D2D1_COLOR_F TOGGLE_ON_TOP          = HexColor(0x4EA5F7);
 inline constexpr D2D1_COLOR_F TOGGLE_ON_BOT          = HexColor(0x2B84E6);
 
-inline constexpr D2D1_COLOR_F SCROLL_THUMB           = HexColor(0xC4DCF6);
-inline constexpr D2D1_COLOR_F SCROLL_THUMB_HOVER     = HexColor(0x7EB7F3);
-inline constexpr D2D1_COLOR_F SCROLL_THUMB_DRAG      = HexColor(0x4DA3F5);
+// Scrollbars hidden app-wide (wheel/keyboard/touchpad scrolling remain 100% active)
+inline constexpr D2D1_COLOR_F SCROLL_THUMB           = HexColor(0x000000, 0.0f);
+inline constexpr D2D1_COLOR_F SCROLL_THUMB_HOVER     = HexColor(0x000000, 0.0f);
+inline constexpr D2D1_COLOR_F SCROLL_THUMB_DRAG      = HexColor(0x000000, 0.0f);
 
 inline constexpr D2D1_COLOR_F DANGER_BTN_BG          = HexColor(0xFEE2E2);
 inline constexpr D2D1_COLOR_F DANGER_BTN_BORDER      = HexColor(0xFCA5A5);
@@ -1215,5 +1216,156 @@ inline constexpr float RADIUS_TOAST               = 12.0f;
 inline constexpr float RADIUS_PRIMARY_BTN         = 10.0f;
 inline constexpr float RADIUS_CONTROL             = 8.0f;
 inline constexpr float RADIUS_BADGE               = 6.0f;
+
+// ---------------------------------------------------------------------------
+// Dynamic Theme Customizer & Sparkle Tokens (6 Presets + Custom + WCAG >= 4.5:1)
+// ---------------------------------------------------------------------------
+enum class ThemePresetId : int {
+    IceSky   = 0,
+    Mint     = 1,
+    Lavender = 2,
+    Sakura   = 3,
+    Cobalt   = 4,
+    Amber    = 5,
+    Custom   = 6
+};
+
+struct ActiveThemePalette {
+    ThemePresetId id = ThemePresetId::IceSky;
+    const wchar_t* name = L"Ice Sky";
+    uint32_t accentHex = 0x2B84E6u;
+    D2D1_COLOR_F bgStop0 = BG_WIN_STOP0;
+    D2D1_COLOR_F bgStop1 = BG_WIN_STOP1;
+    D2D1_COLOR_F bgStop2 = BG_WIN_STOP2;
+    D2D1_COLOR_F outerBorder = WINDOW_OUTER_BORDER;
+    D2D1_COLOR_F accent = ACCENT_PRIMARY;
+    D2D1_COLOR_F accentHover = ACCENT_HOVER;
+    D2D1_COLOR_F accentSoftBg = ACCENT_SOFT_BG;
+    D2D1_COLOR_F accentText = ACCENT_TEXT;
+    D2D1_COLOR_F onAccentText = TEXT_ON_ACCENT;
+    D2D1_COLOR_F dockCircleTop = DOCK_CIRCLE_TOP;
+    D2D1_COLOR_F dockCircleBot = DOCK_CIRCLE_BOTTOM;
+    D2D1_COLOR_F dockBorder = DOCK_BORDER;
+    D2D1_COLOR_F cardBorder = BORDER_DEFAULT;
+    D2D1_COLOR_F sparkleColor = HexColor(0x60B8FF, 0.70f);
+};
+
+inline float RelativeLuminance(const D2D1_COLOR_F& c) noexcept {
+    auto lin = [](float v) noexcept {
+        v = (std::clamp)(v, 0.0f, 1.0f);
+        return (v <= 0.03928f) ? (v / 12.92f) : (v * v * 0.72f + v * 0.28f); // fast monotonic approx
+    };
+    return 0.2126f * lin(c.r) + 0.7152f * lin(c.g) + 0.0722f * lin(c.b);
+}
+
+inline D2D1_COLOR_F EnsureReadableTextOnAccent(const D2D1_COLOR_F& bg) noexcept {
+    // Choose dark ink on bright accents or crisp white on mid/deep accents (>= 4.5:1)
+    return (RelativeLuminance(bg) > 0.42f) ? HexColor(0x13263E) : HexColor(0xFFFFFF);
+}
+
+inline D2D1_COLOR_F DarkenForAccentText(const D2D1_COLOR_F& c) noexcept {
+    const float lum = RelativeLuminance(c);
+    if (lum <= 0.24f) {
+        return c;
+    }
+    const float k = (std::clamp)(0.22f / (lum + 0.05f), 0.35f, 0.75f);
+    return D2D1_COLOR_F{c.r * k, c.g * k, c.b * k, 1.0f};
+}
+
+inline ActiveThemePalette BuildThemePalette(int presetId, uint32_t customAccentRgb) noexcept {
+    ActiveThemePalette p{};
+    const D2D1_COLOR_F white = HexColor(0xFFFFFF);
+    auto fillFromTint = [&](ThemePresetId id, const wchar_t* name, uint32_t bg0, uint32_t bg1, uint32_t bg2,
+                            uint32_t accentRgb, uint32_t topRgb, uint32_t botRgb, uint32_t borderRgb) noexcept {
+        p.id = id;
+        p.name = name;
+        p.accentHex = accentRgb & 0xFFFFFFu;
+        p.bgStop0 = HexColor(bg0);
+        p.bgStop1 = HexColor(bg1);
+        p.bgStop2 = HexColor(bg2);
+        p.accent = HexColor(p.accentHex);
+        p.accentHover = LerpColor(p.accent, HexColor(0x0F172A), 0.14f);
+        p.accentSoftBg = LerpColor(white, p.accent, 0.13f);
+        p.accentText = DarkenForAccentText(p.accent);
+        p.onAccentText = EnsureReadableTextOnAccent(p.accent);
+        p.dockCircleTop = HexColor(topRgb);
+        p.dockCircleBot = HexColor(botRgb);
+        p.dockBorder = HexColor(borderRgb);
+        p.outerBorder = HexColor(borderRgb);
+        p.cardBorder = LerpColor(white, p.accent, 0.20f);
+        p.sparkleColor = WithAlpha(LerpColor(p.accent, white, 0.35f), 0.72f);
+    };
+
+    switch (presetId) {
+    case static_cast<int>(ThemePresetId::Mint):
+        fillFromTint(ThemePresetId::Mint, L"Bạc Hà", 0xF2FBF8, 0xE8F7F2, 0xDDF3EB, 0x10B981, 0x34D399, 0x059669, 0xBCE5D5);
+        break;
+    case static_cast<int>(ThemePresetId::Lavender):
+        fillFromTint(ThemePresetId::Lavender, L"Lavender", 0xF7F5FF, 0xF0ECFE, 0xE8E2FD, 0x7C3AED, 0xA78BFA, 0x6D28D9, 0xD6C9F8);
+        break;
+    case static_cast<int>(ThemePresetId::Sakura):
+        fillFromTint(ThemePresetId::Sakura, L"Sakura", 0xFFF5F8, 0xFEEBF1, 0xFDE0EA, 0xEC4899, 0xF472B6, 0xDB2777, 0xF5C7DA);
+        break;
+    case static_cast<int>(ThemePresetId::Cobalt):
+        fillFromTint(ThemePresetId::Cobalt, L"Cobalt", 0xF0F5FF, 0xE5EEFE, 0xD9E6FE, 0x2563EB, 0x60A5FA, 0x1D4ED8, 0xC0D5FB);
+        break;
+    case static_cast<int>(ThemePresetId::Amber):
+        fillFromTint(ThemePresetId::Amber, L"Hổ Phách", 0xFFFBF2, 0xFEF5E4, 0xFDEED4, 0xD97706, 0xFBBF24, 0xB45309, 0xF4D9AC);
+        break;
+    case static_cast<int>(ThemePresetId::Custom): {
+        const uint32_t rgb = customAccentRgb & 0xFFFFFFu;
+        const D2D1_COLOR_F acc = HexColor(rgb);
+        p.id = ThemePresetId::Custom;
+        p.name = L"Tùy chỉnh";
+        p.accentHex = rgb;
+        p.bgStop0 = LerpColor(white, acc, 0.045f);
+        p.bgStop1 = LerpColor(white, acc, 0.075f);
+        p.bgStop2 = LerpColor(white, acc, 0.115f);
+        p.accent = acc;
+        p.accentHover = LerpColor(acc, HexColor(0x0F172A), 0.14f);
+        p.accentSoftBg = LerpColor(white, acc, 0.13f);
+        p.accentText = DarkenForAccentText(acc);
+        p.onAccentText = EnsureReadableTextOnAccent(acc);
+        p.dockCircleTop = LerpColor(acc, white, 0.28f);
+        p.dockCircleBot = LerpColor(acc, HexColor(0x0F172A), 0.10f);
+        p.dockBorder = LerpColor(white, acc, 0.28f);
+        p.outerBorder = p.dockBorder;
+        p.cardBorder = LerpColor(white, acc, 0.20f);
+        p.sparkleColor = WithAlpha(LerpColor(acc, white, 0.35f), 0.72f);
+        break;
+    }
+    case static_cast<int>(ThemePresetId::IceSky):
+    default:
+        p = ActiveThemePalette{};
+        p.id = ThemePresetId::IceSky;
+        p.name = L"Ice Sky";
+        p.accentHex = 0x2B84E6u;
+        break;
+    }
+    return p;
+}
+
+inline ActiveThemePalette& MutableActiveThemeStorage() noexcept {
+    static ActiveThemePalette s_active = BuildThemePalette(0, 0x2563EBu);
+    return s_active;
+}
+
+inline bool& MutableSparkleStorage() noexcept {
+    static bool s_sparkle = false;
+    return s_sparkle;
+}
+
+inline const ActiveThemePalette& GetActiveTheme() noexcept {
+    return MutableActiveThemeStorage();
+}
+
+inline bool IsSparkleEnabled() noexcept {
+    return MutableSparkleStorage();
+}
+
+inline void SetActiveTheme(int presetId, uint32_t customAccentRgb, bool sparkleEnabled) noexcept {
+    MutableActiveThemeStorage() = BuildThemePalette(presetId, customAccentRgb);
+    MutableSparkleStorage() = sparkleEnabled;
+}
 
 } // namespace volt::Theme

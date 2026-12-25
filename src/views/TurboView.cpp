@@ -129,7 +129,7 @@ constexpr std::array<ModuleMeta, 20> kModuleMeta = {{
     {"od_mod_10",
      L"Chế độ Siêu nhẹ",
      L"Tắt Explorer có thể làm nháy thanh tác vụ, mất biểu tượng khay và tăng lại tiến trình khi khôi phục.",
-     L"Tắt Explorer có thể làm nháy thanh tác vụ, mất biểu tượng khay và tăng lại tiến trình khi khôi phục. Chỉ nên bật thủ công; nhấn Ctrl + Shift + T để hiện lại ngay.",
+     L"Tắt Explorer có thể làm nháy thanh tác vụ, mất biểu tượng khay và tăng lại tiến trình khi khôi phục. Chỉ nên bật thủ công và bấm Dừng Overdrive để hiện lại ngay.",
      ModRisk::High},
     {"od_mod_11",
      L"Dọn tiến trình rác nền",
@@ -1205,7 +1205,7 @@ std::wstring TurboView::BuildModuleMetricChip(int modIdx) const {
     case 8:
         return options_.autoTurboGames ? L"Theo dõi" : L"Tắt";
     case 9:
-        return status_.ultraLightActive ? L"Đang bật" : L"Ctrl+Shift+T";
+        return status_.ultraLightActive ? L"Đang bật" : L"Thủ công";
     case 10:
         if (status_.active && procDelta > 0) return L"-" + std::to_wstring(procDelta) + L" tiến trình";
         return options_.deepBloatProcessCut ? L"An toàn" : L"Tắt";
@@ -3134,10 +3134,9 @@ void TurboView::DrawTextSnapped(const UiResources& ui,
         return;
     }
 
-    const D2D1_RECT_F drawR = ui.isScrolling ? draw::SnapRect(ui, rect) : rect;
-    const D2D1_DRAW_TEXT_OPTIONS opts = ui.isScrolling
-        ? D2D1_DRAW_TEXT_OPTIONS_CLIP
-        : (D2D1_DRAW_TEXT_OPTIONS_NO_SNAP | D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    const D2D1_RECT_F drawR = ui.isScrolling ? rect : draw::SnapRect(ui, rect);
+    const D2D1_DRAW_TEXT_OPTIONS opts =
+        D2D1_DRAW_TEXT_OPTIONS_NO_SNAP | D2D1_DRAW_TEXT_OPTIONS_CLIP;
 
     const DWRITE_TEXT_ALIGNMENT prevH = useFmt->GetTextAlignment();
     const DWRITE_PARAGRAPH_ALIGNMENT prevV = useFmt->GetParagraphAlignment();

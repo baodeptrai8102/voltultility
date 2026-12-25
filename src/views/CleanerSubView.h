@@ -50,6 +50,7 @@ private:
         None = 0,
         BtnReminder,
         BtnScanDeep,
+        BtnCancelScan,
         BtnSelectSafe,
         BtnDeselectAll,
         BtnCleanNow,
@@ -90,6 +91,7 @@ private:
 
         // State A summary strip (fixed below header)
         D2D1_RECT_F summaryRect{};
+        D2D1_RECT_F btnCancelScanRect{};
         D2D1_RECT_F btnSelectSafeRect{};
         D2D1_RECT_F btnDeselectAllRect{};
         D2D1_RECT_F btnCleanNowRect{};
@@ -133,14 +135,22 @@ private:
     void RenderBottomFade(const UiResources& ui, const LayoutMetrics& m) const;
     void RenderScrollbar(const UiResources& ui, const LayoutMetrics& m) const;
 
+    bool IsVisualScanning() const noexcept;
+    void CommitPendingScanItems() noexcept;
+
     CleanerSubViewCallbacks callbacks_{};
     std::vector<CleanItemSpec> items_;
+    std::vector<CleanItemSpec> pendingItems_;
+    bool hasPendingItems_ = false;
     DeepCleanReport report_{};
     bool hasReport_ = false;
     bool showReport_ = false;
     bool cleanReminderEnabled_ = true;
     bool scanning_ = false;
     bool cleaning_ = false;
+    bool scanAnimActive_ = false;
+    bool scanCancelled_ = false;
+    float scanAnimElapsed_ = 0.0f;
 
     SmoothScrollController scroll_;
     bool draggingScrollbar_ = false;

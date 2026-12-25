@@ -28,6 +28,7 @@
 #include <memory>
 #include <sstream>
 #include <string_view>
+#include <tuple>
 
 namespace volt {
 namespace {
@@ -183,23 +184,27 @@ int ComputeAutoFpsCap(int fpsCapOverride) {
 
 std::string GameIdSlug(GameId id) {
     switch (id) {
-        case GameId::Roblox:        return "roblox";
-        case GameId::MinecraftJava: return "minecraft_java";
-        case GameId::Valorant:      return "valorant";
-        case GameId::Fortnite:      return "fortnite";
-        case GameId::CS2:           return "cs2";
-        default:                    return "unknown";
+        case GameId::Roblox:          return "roblox";
+        case GameId::MinecraftJava:   return "minecraft_java";
+        case GameId::Valorant:        return "valorant";
+        case GameId::Fortnite:        return "fortnite";
+        case GameId::CS2:             return "cs2";
+        case GameId::GenshinImpact:   return "genshin_impact";
+        case GameId::LeagueOfLegends: return "league_of_legends";
+        default:                      return "unknown";
     }
 }
 
 std::wstring GameDisplayName(GameId id) {
     switch (id) {
-        case GameId::Roblox:        return L"Roblox";
-        case GameId::MinecraftJava: return L"Minecraft Java";
-        case GameId::Valorant:      return L"Valorant";
-        case GameId::Fortnite:      return L"Fortnite";
-        case GameId::CS2:           return L"Counter-Strike 2";
-        default:                    return L"Game";
+        case GameId::Roblox:          return L"Roblox";
+        case GameId::MinecraftJava:   return L"Minecraft Java";
+        case GameId::Valorant:        return L"Valorant";
+        case GameId::Fortnite:        return L"Fortnite";
+        case GameId::CS2:             return L"Counter-Strike 2";
+        case GameId::GenshinImpact:   return L"Genshin Impact";
+        case GameId::LeagueOfLegends: return L"League of Legends";
+        default:                      return L"Game";
     }
 }
 
@@ -967,21 +972,28 @@ std::string UpdateValveVideoTxt(const std::string& existing,
 }
 
 std::string BuildCs2AutoexecCfg(const std::string& existing, int fpsCap) {
-    constexpr const char* kBeginMarker = "// --- VOLT Engine FPS Preset Begin ---";
-    constexpr const char* kEndMarker = "// --- VOLT Engine FPS Preset End ---";
+    constexpr const char* kBeginMarker = "// --- Sora Utility FPS Preset Begin ---";
+    constexpr const char* kEndMarker = "// --- Sora Utility FPS Preset End ---";
+    constexpr const char* kLegacyBegin = "// --- VOLT Engine FPS Preset Begin ---";
+    constexpr const char* kLegacyEnd = "// --- VOLT Engine FPS Preset End ---";
 
     std::string base = existing;
-    const size_t bPos = base.find(kBeginMarker);
-    if (bPos != std::string::npos) {
-        const size_t ePos = base.find(kEndMarker, bPos);
-        if (ePos != std::string::npos) {
-            size_t cutEnd = ePos + std::strlen(kEndMarker);
-            while (cutEnd < base.size() && (base[cutEnd] == '\r' || base[cutEnd] == '\n')) {
-                ++cutEnd;
+    auto stripBlock = [&base](const char* beginMark, const char* endMark) {
+        const size_t bPos = base.find(beginMark);
+        if (bPos != std::string::npos) {
+            const size_t ePos = base.find(endMark, bPos);
+            if (ePos != std::string::npos) {
+                size_t cutEnd = ePos + std::strlen(endMark);
+                while (cutEnd < base.size() && (base[cutEnd] == '\r' || base[cutEnd] == '\n')) {
+                    ++cutEnd;
+                }
+                base.erase(bPos, cutEnd - bPos);
             }
-            base.erase(bPos, cutEnd - bPos);
         }
-    }
+    };
+    stripBlock(kLegacyBegin, kLegacyEnd);
+    stripBlock(kBeginMarker, kEndMarker);
+
     if (!base.empty() && base.back() != '\n') {
         base.push_back('\n');
     }
@@ -991,6 +1003,316 @@ std::string BuildCs2AutoexecCfg(const std::string& existing, int fpsCap) {
     base += "r_fullscreen_gamma 2.2\n";
     base += std::string(kEndMarker) + "\n";
     return base;
+}
+
+std::string UpdateSectionedIniFile(
+    const std::string& existing,
+    const std::vector<std::tuple<std::string, std::string, std::string>>& updates) {
+    // updates tuple: (sectionHeader without brackets, key, value)
+    std::vector<std::string> lines;
+    size_t pos = 0;
+    while (pos < existing.size()) {
+        size_t eol = existing.find('\n', pos);
+        if (eol == std::string::npos) {
+            eol = existing.size();
+        }
+        std::string line = existing.substr(pos, eol - pos);
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        lines.push_back(std::move(line));
+        pos = (eol < existing.size()) ? (eol + 1) : existing.size();
+    }
+
+    std::vector<bool> updated(updates.size(), false);
+    std::string curSection;
+    for (std::string& line : lines) {
+        const std::string t = TrimAscii(line);
+        if (t.size() >= 2 && t.front() == '[' && t.back() == ']') {
+            curSection = TrimAscii(std::string_view(t.data() + 1, t.size() - 2));
+            continue;
+        }
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos) {
+            continue;
+        }
+        const std::string key = TrimAscii(std::string_view(line.data(), eq));
+        for (size_t i = 0; i < updates.size(); ++i) {
+            const auto& [sec, k, val] = updates[i];
+            if (EqualsIgnoreCaseA(curSection, sec) && EqualsIgnoreCaseA(key, k)) {
+                line = k + "=" + val;
+                updated[i] = true;
+                break;
+            }
+        }
+    }
+
+    for (size_t i = 0; i < updates.size(); ++i) {
+        if (updated[i]) {
+            continue;
+        }
+        const auto& [sec, k, val] = updates[i];
+        const std::string targetHdr = "[" + sec + "]";
+        size_t insertIdx = lines.size();
+        bool foundSec = false;
+        for (size_t ln = 0; ln < lines.size(); ++ln) {
+            if (EqualsIgnoreCaseA(TrimAscii(lines[ln]), targetHdr)) {
+                foundSec = true;
+                insertIdx = ln + 1;
+                while (insertIdx < lines.size()) {
+                    const std::string lt = TrimAscii(lines[insertIdx]);
+                    if (lt.size() >= 2 && lt.front() == '[' && lt.back() == ']') {
+                        break;
+                    }
+                    ++insertIdx;
+                }
+                while (insertIdx > ln + 1 && TrimAscii(lines[insertIdx - 1]).empty()) {
+                    --insertIdx;
+                }
+                break;
+            }
+        }
+        if (!foundSec) {
+            if (!lines.empty() && !TrimAscii(lines.back()).empty()) {
+                lines.emplace_back("");
+            }
+            lines.push_back(targetHdr);
+            insertIdx = lines.size();
+        }
+        lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(insertIdx), k + "=" + val);
+    }
+
+    std::string out;
+    out.reserve(existing.size() + 256);
+    for (const auto& l : lines) {
+        out += l;
+        out.push_back('\n');
+    }
+    return out;
+}
+
+std::wstring FindGenshinInstallDirFromRegistry() {
+    static const std::array<std::pair<HKEY, const wchar_t*>, 4> kUninstallKeys = {{
+        {HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Genshin Impact"},
+        {HKEY_LOCAL_MACHINE, L"SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Genshin Impact"},
+        {HKEY_CURRENT_USER,  L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Genshin Impact"},
+        {HKEY_CURRENT_USER,  L"Software\\miHoYo\\HYP\\1_1"},
+    }};
+    for (const auto& [root, sub] : kUninstallKeys) {
+        auto inst = WinRegistry::ReadString(root, sub, L"InstallPath");
+        if (!inst.has_value() || inst->empty()) {
+            inst = WinRegistry::ReadString(root, sub, L"GameInstallPath");
+        }
+        if (inst.has_value() && !inst->empty()) {
+            std::wstring p = *inst;
+            while (!p.empty() && (p.back() == L'\\' || p.back() == L'/')) {
+                p.pop_back();
+            }
+            if (FileExistsW(p + L"\\GenshinImpact.exe")) {
+                return p;
+            }
+            if (FileExistsW(p + L"\\Genshin Impact game\\GenshinImpact.exe")) {
+                return p + L"\\Genshin Impact game";
+            }
+            if (FileExistsW(p + L"\\games\\Genshin Impact game\\GenshinImpact.exe")) {
+                return p + L"\\games\\Genshin Impact game";
+            }
+        }
+    }
+
+    // Check HoYoPlay HYP subkeys safely (read-only)
+    for (HKEY root : {HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE}) {
+        const auto subKeys = WinRegistry::EnumSubKeys(root, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall");
+        for (const auto& sk : subKeys) {
+            if (!StartsWithIgnoreCaseW(sk, L"HYP_") && !StartsWithIgnoreCaseW(sk, L"Genshin")) {
+                continue;
+            }
+            const std::wstring full = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\" + sk;
+            const auto disp = WinRegistry::ReadString(root, full, L"DisplayName").value_or(L"");
+            if (disp.find(L"Genshin") == std::wstring::npos && disp.find(L"HoYoPlay") == std::wstring::npos) {
+                continue;
+            }
+            const auto loc = WinRegistry::ReadString(root, full, L"InstallLocation").value_or(L"");
+            if (loc.empty()) {
+                continue;
+            }
+            std::wstring p = loc;
+            while (!p.empty() && (p.back() == L'\\' || p.back() == L'/')) {
+                p.pop_back();
+            }
+            if (FileExistsW(p + L"\\GenshinImpact.exe")) {
+                return p;
+            }
+            if (FileExistsW(p + L"\\Genshin Impact game\\GenshinImpact.exe")) {
+                return p + L"\\Genshin Impact game";
+            }
+            if (FileExistsW(p + L"\\games\\Genshin Impact game\\GenshinImpact.exe")) {
+                return p + L"\\games\\Genshin Impact game";
+            }
+        }
+    }
+    return {};
+}
+
+std::wstring FindGenshinGameDir() {
+    const std::wstring regDir = FindGenshinInstallDirFromRegistry();
+    if (!regDir.empty()) {
+        return regDir;
+    }
+    static constexpr std::array<const wchar_t*, 4> kDrives = {L"C:", L"D:", L"E:", L"F:"};
+    static constexpr std::array<const wchar_t*, 4> kRelPaths = {
+        L"\\Program Files\\Genshin Impact\\Genshin Impact game",
+        L"\\Program Files\\HoYoPlay\\games\\Genshin Impact game",
+        L"\\HoYoPlay\\games\\Genshin Impact game",
+        L"\\Genshin Impact\\Genshin Impact game",
+    };
+    for (const wchar_t* drv : kDrives) {
+        for (const wchar_t* rel : kRelPaths) {
+            const std::wstring candidate = std::wstring(drv) + rel;
+            if (FileExistsW(candidate + L"\\GenshinImpact.exe")) {
+                return candidate;
+            }
+        }
+    }
+    return {};
+}
+
+std::wstring FindLeagueRootDir() {
+    static const std::array<std::pair<HKEY, const wchar_t*>, 3> kKeys = {{
+        {HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Riot Game league_of_legends.live"},
+        {HKEY_LOCAL_MACHINE, L"SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Riot Game league_of_legends.live"},
+        {HKEY_CURRENT_USER,  L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Riot Game league_of_legends.live"},
+    }};
+    for (const auto& [root, sub] : kKeys) {
+        auto loc = WinRegistry::ReadString(root, sub, L"InstallLocation");
+        if (!loc.has_value() || loc->empty()) {
+            continue;
+        }
+        std::wstring p = *loc;
+        for (wchar_t& ch : p) {
+            if (ch == L'/') {
+                ch = L'\\';
+            }
+        }
+        while (!p.empty() && p.back() == L'\\') {
+            p.pop_back();
+        }
+        if (FileExistsW(p + L"\\Config\\game.cfg") || FileExistsW(p + L"\\Game\\League of Legends.exe")) {
+            return p;
+        }
+    }
+
+    static constexpr std::array<const wchar_t*, 4> kDrives = {L"C:", L"D:", L"E:", L"F:"};
+    for (const wchar_t* drv : kDrives) {
+        const std::wstring candidate = std::wstring(drv) + L"\\Riot Games\\League of Legends";
+        if (FileExistsW(candidate + L"\\Config\\game.cfg") || FileExistsW(candidate + L"\\Game\\League of Legends.exe")) {
+            return candidate;
+        }
+    }
+    return {};
+}
+
+std::wstring FindGenshinUnityQualityValueName() {
+    ScopedRegKey key;
+    if (::RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\miHoYo\\Genshin Impact", 0, KEY_QUERY_VALUE, key.Put()) !=
+            ERROR_SUCCESS || !key) {
+        return {};
+    }
+    for (DWORD idx = 0; idx < 256; ++idx) {
+        wchar_t nameBuf[256] = {};
+        DWORD nameLen = ARRAYSIZE(nameBuf);
+        DWORD type = 0;
+        const LSTATUS st = ::RegEnumValueW(key.Get(), idx, nameBuf, &nameLen, nullptr, &type, nullptr, nullptr);
+        if (st == ERROR_NO_MORE_ITEMS) {
+            break;
+        }
+        if (st == ERROR_SUCCESS && type == REG_DWORD) {
+            const std::wstring name(nameBuf, nameLen);
+            if (StartsWithIgnoreCaseW(name, L"UnityGraphicsQuality_h")) {
+                return name;
+            }
+        }
+    }
+    return {};
+}
+
+std::vector<std::wstring> FindSteamLibraryRoots(const std::wstring& steamRoot);
+std::wstring FindNewestRobloxVersionDir(const std::wstring& versionsDir);
+
+std::wstring ResolveGameExePath(GameId id) {
+    const std::wstring localApp = GetKnownFolderPathW(FOLDERID_LocalAppData);
+    switch (id) {
+        case GameId::Roblox: {
+            const std::wstring fish = FindNewestRobloxVersionDir(localApp + L"\\Fishstrap\\Versions");
+            if (!fish.empty()) return fish + L"\\RobloxPlayerBeta.exe";
+            const std::wstring blox = FindNewestRobloxVersionDir(localApp + L"\\Bloxstrap\\Versions");
+            if (!blox.empty()) return blox + L"\\RobloxPlayerBeta.exe";
+            const std::wstring off = FindNewestRobloxVersionDir(localApp + L"\\Roblox\\Versions");
+            if (!off.empty()) return off + L"\\RobloxPlayerBeta.exe";
+            break;
+        }
+        case GameId::MinecraftJava: {
+            static constexpr std::array<const wchar_t*, 3> kMcPaths = {
+                L"C:\\Program Files (x86)\\Minecraft Launcher\\runtime\\java-runtime-gamma\\windows-x64\\java-runtime-gamma\\bin\\javaw.exe",
+                L"C:\\Program Files (x86)\\Minecraft Launcher\\runtime\\java-runtime-delta\\windows-x64\\java-runtime-delta\\bin\\javaw.exe",
+                L"C:\\Program Files\\Eclipse Adoptium\\jdk-21\\bin\\javaw.exe",
+            };
+            for (const wchar_t* p : kMcPaths) {
+                if (FileExistsW(p)) return p;
+            }
+            break;
+        }
+        case GameId::Valorant: {
+            static constexpr std::array<const wchar_t*, 4> kDrives = {L"C:", L"D:", L"E:", L"F:"};
+            for (const wchar_t* drv : kDrives) {
+                const std::wstring p = std::wstring(drv) +
+                                       L"\\Riot Games\\VALORANT\\live\\ShooterGame\\Binaries\\Win64\\VALORANT-Win64-Shipping.exe";
+                if (FileExistsW(p)) return p;
+            }
+            break;
+        }
+        case GameId::Fortnite: {
+            static constexpr std::array<const wchar_t*, 4> kDrives = {L"C:", L"D:", L"E:", L"F:"};
+            for (const wchar_t* drv : kDrives) {
+                const std::wstring p = std::wstring(drv) +
+                                       L"\\Program Files\\Epic Games\\Fortnite\\FortniteGame\\Binaries\\Win64\\FortniteClient-Win64-Shipping.exe";
+                if (FileExistsW(p)) return p;
+            }
+            break;
+        }
+        case GameId::CS2: {
+            const auto steamOpt = WinRegistry::ReadString(HKEY_CURRENT_USER, L"Software\\Valve\\Steam", L"SteamPath");
+            if (steamOpt.has_value() && !steamOpt->empty()) {
+                std::wstring sp = *steamOpt;
+                for (wchar_t& ch : sp) {
+                    if (ch == L'/') ch = L'\\';
+                }
+                while (!sp.empty() && sp.back() == L'\\') sp.pop_back();
+                for (const auto& lib : FindSteamLibraryRoots(sp)) {
+                    const std::wstring p = lib + L"\\steamapps\\common\\Counter-Strike Global Offensive\\game\\bin\\win64\\cs2.exe";
+                    if (FileExistsW(p)) return p;
+                }
+            }
+            break;
+        }
+        case GameId::GenshinImpact: {
+            const std::wstring dir = FindGenshinGameDir();
+            if (!dir.empty()) {
+                const std::wstring exe = dir + L"\\GenshinImpact.exe";
+                if (FileExistsW(exe)) return exe;
+            }
+            break;
+        }
+        case GameId::LeagueOfLegends: {
+            const std::wstring root = FindLeagueRootDir();
+            if (!root.empty()) {
+                const std::wstring exe = root + L"\\Game\\League of Legends.exe";
+                if (FileExistsW(exe)) return exe;
+            }
+            break;
+        }
+    }
+    return {};
 }
 
 // ============================================================================
@@ -1328,6 +1650,38 @@ ResolvedGamePaths ResolvePathsForGame(GameId id) {
             }
             break;
         }
+        case GameId::GenshinImpact: {
+            const std::wstring gameDir = FindGenshinGameDir();
+            if (!gameDir.empty()) {
+                out.installed = true;
+                const std::wstring cfgIni = gameDir + L"\\config.ini";
+                out.primaryConfig = FileExistsW(cfgIni) ? cfgIni : (gameDir + L"\\GenshinImpact.exe");
+                out.detectedLauncherLabel = L"HoYoPlay / PC";
+                const std::wstring qVal = FindGenshinUnityQualityValueName();
+                if (!qVal.empty()) {
+                    out.extraModsNote = L"Sẵn sàng tinh chỉnh UnityGraphicsQuality & GPU ưu tiên";
+                } else {
+                    out.extraModsNote = L"Sẵn sàng bật ưu tiên GPU hiệu năng cao (an toàn anti-cheat)";
+                }
+            }
+            break;
+        }
+        case GameId::LeagueOfLegends: {
+            const std::wstring root = FindLeagueRootDir();
+            if (!root.empty()) {
+                const std::wstring cfgPath = root + L"\\Config\\game.cfg";
+                if (FileExistsW(cfgPath)) {
+                    out.installed = true;
+                    out.primaryConfig = cfgPath;
+                    out.detectedLauncherLabel = L"Riot Client";
+                } else if (FileExistsW(root + L"\\Game\\League of Legends.exe")) {
+                    out.installed = true;
+                    out.primaryConfig = cfgPath;
+                    out.detectedLauncherLabel = L"Riot Client";
+                }
+            }
+            break;
+        }
     }
 
     return out;
@@ -1499,6 +1853,106 @@ GameConfigOpResult ApplyPresetToResolvedPaths(GameId id,
             }
             return {true, L"Đã áp dụng cấu hình tối ưu cho Counter-Strike 2 (" + std::to_wstring(fpsCap) + L" FPS)."};
         }
+
+        case GameId::GenshinImpact: {
+            // Safe & reversible: adjust UnityGraphicsQuality_h* DWORD when present + High-Perf GPU pref.
+            // Never mutates encrypted/binary anti-cheat or account files.
+            bool changedAnything = false;
+            const std::wstring qValName = FindGenshinUnityQualityValueName();
+            if (!qValName.empty()) {
+                const DWORD targetQ = maxFps ? 1U : 2U;
+                const OpResult regRes = WinRegistry::WriteDword(
+                    "gamecfg_genshin_quality",
+                    HKEY_CURRENT_USER,
+                    L"Software\\miHoYo\\Genshin Impact",
+                    qValName,
+                    targetQ);
+                if (!regRes.ok) {
+                    return {false, L"Không thể ghi cấu hình chất lượng đồ họa Genshin Impact."};
+                }
+                BackupManager::Instance().RecordCustomOriginalOnce("genshin_unity_q_valname", WideToUtf8(qValName));
+                changedAnything = true;
+            }
+
+            // Record backup manifest entry so RestoreGameBackupSync cleanly marks restored & reverts reg.
+            std::error_code ec;
+            std::filesystem::create_directories(std::filesystem::path(backupDir), ec);
+            if (!FileExistsW(backupDir + L"\\manifest.tsv")) {
+                SaveBackupManifest(backupDir, {{"genshin_meta", backupDir + L"\\genshin_meta.flag", false}});
+            }
+            (void)AtomicWriteUtf8File(
+                backupDir + L"\\genshin_meta.flag",
+                std::string("preset=") + (maxFps ? "MaxFps" : "Balanced") + "\n");
+
+            if (!paths.primaryConfig.empty() && EndsWithIgnoreCaseW(paths.primaryConfig, L"GenshinImpact.exe")) {
+                const OpResult gpuRes = WinRegistry::WriteString(
+                    "gamecfg_gpu_genshin_impact",
+                    HKEY_CURRENT_USER,
+                    L"Software\\Microsoft\\DirectX\\UserGpuPreferences",
+                    paths.primaryConfig,
+                    L"GpuPreference=2;");
+                if (gpuRes.ok) {
+                    changedAnything = true;
+                }
+            } else {
+                const std::wstring exePath = ResolveGameExePath(GameId::GenshinImpact);
+                if (!exePath.empty()) {
+                    const OpResult gpuRes = WinRegistry::WriteString(
+                        "gamecfg_gpu_genshin_impact",
+                        HKEY_CURRENT_USER,
+                        L"Software\\Microsoft\\DirectX\\UserGpuPreferences",
+                        exePath,
+                        L"GpuPreference=2;");
+                    if (gpuRes.ok) {
+                        changedAnything = true;
+                    }
+                }
+            }
+
+            if (!changedAnything) {
+                return {true, L"Đã ghi nhận hồ sơ tối ưu Genshin Impact (hãy mở game 1 lần để tạo khóa đồ họa Unity)."};
+            }
+            return {true, L"Đã áp dụng tối ưu an toàn cho Genshin Impact (" +
+                              std::wstring(maxFps ? L"FPS tối đa" : L"Cân bằng") + L")."};
+        }
+
+        case GameId::LeagueOfLegends: {
+            if (paths.primaryConfig.empty()) {
+                return {false, L"Không tìm thấy đường dẫn Config\\game.cfg của League of Legends."};
+            }
+            if (!EnsureFirstTouchBackup(backupDir, "game_cfg", paths.primaryConfig)) {
+                return {false, L"Không thể sao lưu tệp Config\\game.cfg của League of Legends."};
+            }
+            const std::string origCfg = ReadUtf8FileSafe(paths.primaryConfig).value_or("[General]\n[Performance]\n");
+            const std::vector<std::tuple<std::string, std::string, std::string>> lolUpdates =
+                maxFps
+                    ? std::vector<std::tuple<std::string, std::string, std::string>>{
+                          {"General", "WaitForVerticalSync", "0"},
+                          {"Performance", "ShadowsEnabled", "0"},
+                          {"Performance", "CharacterInking", "0"},
+                          {"Performance", "EnableFXAA", "0"},
+                          {"Performance", "EnableGrassSwaying", "0"},
+                          {"Performance", "EffectsQuality", "0"},
+                          {"Performance", "EnvironmentQuality", "0"},
+                          {"Performance", "ShadowQuality", "0"},
+                          {"Performance", "CharacterQuality", "1"},
+                      }
+                    : std::vector<std::tuple<std::string, std::string, std::string>>{
+                          {"General", "WaitForVerticalSync", "0"},
+                          {"Performance", "ShadowsEnabled", "1"},
+                          {"Performance", "CharacterInking", "0"},
+                          {"Performance", "EnableFXAA", "0"},
+                          {"Performance", "EffectsQuality", "2"},
+                          {"Performance", "EnvironmentQuality", "2"},
+                          {"Performance", "ShadowQuality", "1"},
+                          {"Performance", "CharacterQuality", "2"},
+                      };
+            if (!WriteConfigFileVerified(paths.primaryConfig, UpdateSectionedIniFile(origCfg, lolUpdates))) {
+                return {false, L"Ghi cấu hình League of Legends (game.cfg) thất bại."};
+            }
+            return {true, L"Đã áp dụng cấu hình tối ưu cho League of Legends (" +
+                              std::wstring(maxFps ? L"FPS tối đa" : L"Cân bằng") + L")."};
+        }
     }
 
     return {false, L"Trò chơi không được hỗ trợ."};
@@ -1630,7 +2084,7 @@ bool RegKeyIsEmpty(HKEY root, const std::wstring& subKey) noexcept {
 
 std::vector<GameProfileInfo> GameConfigEngine::DetectAllGamesSync() {
     std::vector<GameProfileInfo> list;
-    list.reserve(5);
+    list.reserve(7);
 
     const std::wstring backupRoot = GetDefaultGameBackupRootDir();
 
@@ -1642,7 +2096,7 @@ std::vector<GameProfileInfo> GameConfigEngine::DetectAllGamesSync() {
         const wchar_t* jvmHint;
     };
 
-    const std::array<GameMetaSpec, 5> specs = {{
+    const std::array<GameMetaSpec, 7> specs = {{
         {GameId::Roblox, L"Roblox", L"RobloxPlayerBeta.exe", {L"RobloxPlayerBeta.exe", L"RobloxPlayerLauncher.exe"}, L""},
         {GameId::MinecraftJava,
          L"Minecraft Java",
@@ -1652,6 +2106,8 @@ std::vector<GameProfileInfo> GameConfigEngine::DetectAllGamesSync() {
         {GameId::Valorant, L"Valorant", L"VALORANT-Win64-Shipping.exe", {L"VALORANT-Win64-Shipping.exe"}, L""},
         {GameId::Fortnite, L"Fortnite", L"FortniteClient-Win64-Shipping.exe", {L"FortniteClient-Win64-Shipping.exe"}, L""},
         {GameId::CS2, L"Counter-Strike 2", L"cs2.exe", {L"cs2.exe"}, L""},
+        {GameId::GenshinImpact, L"Genshin Impact", L"GenshinImpact.exe", {L"GenshinImpact.exe"}, L""},
+        {GameId::LeagueOfLegends, L"League of Legends", L"League of Legends.exe", {L"League of Legends.exe"}, L""},
     }};
 
     for (const auto& s : specs) {
@@ -1671,6 +2127,7 @@ std::vector<GameProfileInfo> GameConfigEngine::DetectAllGamesSync() {
         info.running = info.installed && IsAnyProcessRunning(s.runningExes);
         info.hasBackup = FileExistsW(bDir + L"\\manifest.tsv");
         info.applied = info.hasBackup && FileExistsW(bDir + L"\\applied.flag");
+        info.highPerfGpu = info.installed && QueryGameHighPerfGpu(s.id);
         info.jvmArgsHint = s.jvmHint;
         list.push_back(std::move(info));
     }
@@ -1736,6 +2193,25 @@ GameConfigOpResult GameConfigEngine::RestoreGameBackupSync(GameId id) {
         return {false, err};
     }
 
+    if (id == GameId::GenshinImpact) {
+        const auto savedValName = BackupManager::Instance().GetCustomOriginal("genshin_unity_q_valname");
+        if (savedValName.has_value() && !savedValName->empty()) {
+            (void)WinRegistry::RevertValue(
+                "gamecfg_genshin_quality",
+                HKEY_CURRENT_USER,
+                L"Software\\miHoYo\\Genshin Impact",
+                Utf8ToWide(*savedValName));
+        }
+        const std::wstring exePath = ResolveGameExePath(GameId::GenshinImpact);
+        if (!exePath.empty()) {
+            (void)WinRegistry::RevertValue(
+                "gamecfg_gpu_genshin_impact",
+                HKEY_CURRENT_USER,
+                L"Software\\Microsoft\\DirectX\\UserGpuPreferences",
+                exePath);
+        }
+    }
+
     ::DeleteFileW((backupDir + L"\\applied.flag").c_str());
     BackupManager::Instance().RecordChange(
         "gamecfg_restore_" + GameIdSlug(id),
@@ -1746,18 +2222,70 @@ GameConfigOpResult GameConfigEngine::RestoreGameBackupSync(GameId id) {
 }
 
 // ============================================================================
+// 3b. Per-Game Windows High-Performance GPU Preference
+// ============================================================================
+
+bool GameConfigEngine::QueryGameHighPerfGpu(GameId id) {
+    const std::wstring exePath = ResolveGameExePath(id);
+    if (exePath.empty()) {
+        return false;
+    }
+    const auto val = WinRegistry::ReadString(
+        HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\DirectX\\UserGpuPreferences",
+        exePath);
+    if (!val.has_value()) {
+        return false;
+    }
+    return val->find(L"GpuPreference=2") != std::wstring::npos;
+}
+
+GameConfigOpResult GameConfigEngine::SetGameHighPerfGpuSync(GameId id, bool enable) {
+    const std::wstring exePath = ResolveGameExePath(id);
+    if (exePath.empty()) {
+        return {false, L"Không tìm thấy tệp thực thi của " + GameDisplayName(id) + L" để gán GPU hiệu năng cao."};
+    }
+
+    const std::string actionId = "gamecfg_gpu_" + GameIdSlug(id);
+    constexpr const wchar_t* kGpuPrefKey = L"Software\\Microsoft\\DirectX\\UserGpuPreferences";
+
+    if (enable) {
+        const OpResult res = WinRegistry::WriteString(
+            actionId,
+            HKEY_CURRENT_USER,
+            kGpuPrefKey,
+            exePath,
+            L"GpuPreference=2;");
+        if (!res.ok) {
+            return {false, L"Không thể bật ưu tiên GPU hiệu năng cao: " + res.message};
+        }
+        return {true, L"Đã bật GPU hiệu năng cao (Windows Graphics) cho " + GameDisplayName(id) + L"."};
+    }
+
+    const OpResult res = WinRegistry::RevertValue(
+        actionId,
+        HKEY_CURRENT_USER,
+        kGpuPrefKey,
+        exePath);
+    if (!res.ok) {
+        return {false, L"Không thể khôi phục ưu tiên GPU cho " + GameDisplayName(id) + L": " + res.message};
+    }
+    return {true, L"Đã đặt lại tùy chọn GPU mặc định cho " + GameDisplayName(id) + L"."};
+}
+
+// ============================================================================
 // 4. Gate 6 Sandbox Self-Test
 // ============================================================================
 
 bool GameConfigEngine::RunGameConfigSelfTestSync(std::wstring& outReport) {
     std::string report;
-    report.reserve(2048);
-    report += "VOLT Engine v3.0 — Wave 51 GameConfigEngine Sandbox Self-Test\n";
+    report.reserve(2560);
+    report += "Sora Utility — GameConfigEngine Sandbox Self-Test\n";
 
     // (a) Running-process refusal verification (simulate running game using current process exe)
     wchar_t selfPathBuf[MAX_PATH]{};
     const DWORD selfLen = ::GetModuleFileNameW(nullptr, selfPathBuf, static_cast<DWORD>(std::size(selfPathBuf)));
-    std::wstring selfExe = L"VOLT.exe";
+    std::wstring selfExe = L"SoraUtility.exe";
     if (selfLen > 0 && selfLen < std::size(selfPathBuf)) {
         const std::wstring full(selfPathBuf, selfLen);
         const size_t sl = full.find_last_of(L"\\/");
@@ -1771,7 +2299,7 @@ bool GameConfigEngine::RunGameConfigSelfTestSync(std::wstring& outReport) {
     const DWORD tempLen = ::GetTempPathW(static_cast<DWORD>(std::size(tempBuf)), tempBuf);
     const std::wstring sandboxRoot =
         ((tempLen > 0 && tempLen < std::size(tempBuf)) ? std::wstring(tempBuf, tempLen) : L"C:\\Windows\\Temp\\") +
-        L"VOLT_Wave51_GameSandbox_" + std::to_wstring(::GetCurrentProcessId());
+        L"SoraUtility_GameSandbox_" + std::to_wstring(::GetCurrentProcessId());
     const std::wstring backupRoot = sandboxRoot + L"\\backups";
 
     struct SandboxCleanup {
@@ -1837,7 +2365,7 @@ bool GameConfigEngine::RunGameConfigSelfTestSync(std::wstring& outReport) {
         }
     };
 
-    // 1. Roblox (ClientAppSettings.json newly created by VOLT + GlobalBasicSettings_13.xml pre-existing)
+    // 1. Roblox (ClientAppSettings.json newly created by Sora Utility + GlobalBasicSettings_13.xml pre-existing)
     {
         ResolvedGamePaths p{};
         p.installed = true;
@@ -1982,7 +2510,7 @@ bool GameConfigEngine::RunGameConfigSelfTestSync(std::wstring& outReport) {
         testGame(GameId::Fortnite, "Fortnite", p, {{p.primaryConfig, seedIni}}, {}, false);
     }
 
-    // 5. CS2 (cs2_video.txt pre-existing + autoexec.cfg newly created by VOLT)
+    // 5. CS2 (cs2_video.txt pre-existing + autoexec.cfg newly created by Sora Utility)
     {
         ResolvedGamePaths p{};
         p.installed = true;
@@ -1993,6 +2521,16 @@ bool GameConfigEngine::RunGameConfigSelfTestSync(std::wstring& outReport) {
         testGame(GameId::CS2, "CS2", p, {{p.primaryConfig, seedVid}}, {p.extraConfig1}, false);
     }
 
+    // 6. League of Legends (Config\game.cfg exact apply & restore)
+    {
+        ResolvedGamePaths p{};
+        p.installed = true;
+        p.primaryConfig = sandboxRoot + L"\\lol\\Config\\game.cfg";
+        const std::string seedCfg =
+            "[General]\nWaitForVerticalSync=1\n\n[Performance]\nShadowsEnabled=1\nCharacterInking=1\nEnableFXAA=1\n";
+        testGame(GameId::LeagueOfLegends, "LeagueOfLegends", p, {{p.primaryConfig, seedCfg}}, {}, false);
+    }
+
     // Verify IFEO anti-cheat / OS hard-block
     const bool ifeoSafetyOk =
         IsForbiddenIfeoExe(L"vgc.exe") &&
@@ -2001,6 +2539,7 @@ bool GameConfigEngine::RunGameConfigSelfTestSync(std::wstring& outReport) {
         IsForbiddenIfeoExe(L"csrss.exe") &&
         IsForbiddenIfeoExe(L"explorer.exe") &&
         IsForbiddenIfeoExe(L"UniKeyNT.exe") &&
+        IsForbiddenIfeoExe(L"SoraUtility.exe") &&
         !IsForbiddenIfeoExe(L"RobloxPlayerBeta.exe");
     report += std::string("CheckB_IfeoForbiddenGuard = ") + (ifeoSafetyOk ? "PASS\n" : "FAIL\n");
 
@@ -2032,7 +2571,7 @@ bool GameConfigEngine::IsForbiddenIfeoExe(const std::wstring& exeName) noexcept 
         return true;
     }
 
-    static constexpr std::array<std::wstring_view, 19> kExactForbidden = {
+    static constexpr std::array<std::wstring_view, 20> kExactForbidden = {
         L"csrss.exe",
         L"lsass.exe",
         L"dwm.exe",
@@ -2048,10 +2587,11 @@ bool GameConfigEngine::IsForbiddenIfeoExe(const std::wstring& exeName) noexcept 
         L"vgk.sys",
         L"BEService.exe",
         L"BEDaisy.sys",
+        L"mhyprot2.sys",
+        L"HoYoKProtect.sys",
         L"MsMpEng.exe",
         L"SecurityHealthService.exe",
         L"SoraUtility.exe",
-        L"VOLT.exe",
     };
     for (std::wstring_view f : kExactForbidden) {
         if (EqualsIgnoreCaseW(exeName, f)) {
@@ -2075,12 +2615,14 @@ std::vector<IfeoGameEntry> GameConfigEngine::GetIfeoPresetEntries() {
         const wchar_t* label;
         bool isUpdater;
     };
-    static constexpr std::array<Spec, 9> kSpecs = {{
+    static constexpr std::array<Spec, 11> kSpecs = {{
         {L"RobloxPlayerBeta.exe", L"Roblox", false},
         {L"javaw.exe", L"Minecraft Java", false},
         {L"VALORANT-Win64-Shipping.exe", L"Valorant", false},
         {L"cs2.exe", L"Counter-Strike 2", false},
         {L"FortniteClient-Win64-Shipping.exe", L"Fortnite", false},
+        {L"GenshinImpact.exe", L"Genshin Impact", false},
+        {L"League of Legends.exe", L"League of Legends", false},
         {L"GTA5.exe", L"Grand Theft Auto V", false},
         {L"HD-Player.exe", L"BlueStacks / MSI App Player", false},
         {L"GoogleUpdate.exe", L"Trình cập nhật Google chạy nền", true},

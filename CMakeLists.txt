@@ -65,6 +65,10 @@ set(VOLT_SOURCES
     src/engine/GameConfigEngine.cpp
     src/engine/ProToolsEngine.cpp
     src/engine/ShutdownScheduler.cpp
+    src/engine/FastDownloadEngine.cpp
+    src/engine/DriverBackupEngine.cpp
+    src/engine/DuplicateFinderEngine.cpp
+    src/engine/KeyRemapEngine.cpp
     src/engine/PerfAuditEngine.cpp
     src/ui/MenuAnimator.cpp
     src/ui/BrandAssets.cpp
@@ -90,6 +94,10 @@ set(VOLT_SOURCES
     src/views/StartupSubView.cpp
     src/views/PowerSubView.cpp
     src/views/ShutdownSubView.cpp
+    src/views/DownloadSubView.cpp
+    src/views/DriverBackupSubView.cpp
+    src/views/DuplicateFinderSubView.cpp
+    src/views/KeyRemapSubView.cpp
     src/views/HyperCoreSubView.cpp
     src/views/SpeedTestSubView.cpp
     src/views/ProToolsSubView.cpp

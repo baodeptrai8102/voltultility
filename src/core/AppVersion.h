@@ -3,11 +3,11 @@
 // Single source of truth for both C++ code and Windows RC VERSIONINFO.
 #define VOLT_VERSION_MAJOR       3
 #define VOLT_VERSION_MINOR       3
-#define VOLT_VERSION_PATCH       4
+#define VOLT_VERSION_PATCH       5
 #define VOLT_VERSION_BUILD       0
-#define VOLT_VERSION_STR         "3.3.4"
-#define VOLT_VERSION_FULL_STR    "3.3.4.0"
-#define VOLT_VERSION_FULL_RC_STR "3.3.4.0\0"
+#define VOLT_VERSION_STR         "3.3.5"
+#define VOLT_VERSION_FULL_STR    "3.3.5.0"
+#define VOLT_VERSION_FULL_RC_STR "3.3.5.0\0"
 
 #ifndef RC_INVOKED
 
@@ -19,9 +19,9 @@ inline constexpr int kVoltVersionPatch = VOLT_VERSION_PATCH;
 
 inline constexpr char    kVoltShortVersion[]   = "3.3";
 inline constexpr char    kVoltVersionString[]  = VOLT_VERSION_STR;
-inline constexpr wchar_t kVoltVersionWide[]    = L"3.3.4";
-inline constexpr wchar_t kVoltVersionDisplay[] = L"v3.3.4";
-inline constexpr wchar_t kVoltVersionFull[]    = L"3.3.4.0";
+inline constexpr wchar_t kVoltVersionWide[]    = L"3.3.5";
+inline constexpr wchar_t kVoltVersionDisplay[] = L"v3.3.5";
+inline constexpr wchar_t kVoltVersionFull[]    = L"3.3.5.0";
 
 inline constexpr char kVoltDefaultGithubOwner[] = "baodeptrai8102";
 inline constexpr char kVoltDefaultGithubRepo[]  = "baodeptrai8102/voltultility";

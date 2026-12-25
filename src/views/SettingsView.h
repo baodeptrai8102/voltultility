@@ -81,6 +81,7 @@ public:
                           bool unconfigured);
     void SetOnCheckUpdatesNow(std::function<void()> cb);
     void SetOnToggleAutoUpdate(std::function<void(bool enabled)> cb);
+    void SetOnThemeChanged(std::function<void(int presetId, uint32_t customAccentRgb, bool sparkleEnabled)> cb);
 
     // Wave 53: Expert Mode toggle (default OFF; hides expert-only Boot/Disk items when OFF)
     void SetExpertMode(bool enabled) noexcept;
@@ -103,9 +104,11 @@ public:
     bool NeedsAnimation() const noexcept override;
 
 private:
-    static constexpr int kLeftSubTabCount = 4;
+    static constexpr int kLeftSubTabCount = 5;
     static constexpr int kSettingCount = 8;
     static constexpr int kTelemetryCount = 6; // OS+Build, CPU, GPU, RAM, C:, VSS
+    static constexpr int kThemePresetCount = 7; // 6 presets + Custom
+    static constexpr int kCustomSwatchCount = 12;
     static constexpr size_t kMaxRestoreNameLen = 48u;
 
     enum class ActiveModal {
@@ -135,6 +138,10 @@ private:
         BtnClearLogsAndCache,
         UpdateAutoToggle,
         BtnCheckUpdatesNow,
+        ThemePresetCard,
+        ThemeCustomSwatch,
+        BtnThemeColorPicker,
+        ThemeSparkleToggle,
         SearchBox,
         SearchClear,
         BtnDeleteSelected,
@@ -204,12 +211,20 @@ private:
         D2D1_RECT_F btnOpenLogsFolder{};
         D2D1_RECT_F btnClearLogsAndCache{};
 
-        // Sub-tab 3: Cập nhật ứng dụng (Auto-Update Wave 48)
+        // Sub-tab 4: Cập nhật ứng dụng (Auto-Update Wave 48)
         D2D1_RECT_F updateHeroCard{};
         D2D1_RECT_F updateAutoToggleCard{};
         D2D1_RECT_F updateAutoToggleBadge{};
         D2D1_RECT_F btnCheckUpdatesNow{};
         D2D1_RECT_F updateInfoCard{};
+
+        // Sub-tab 1: Giao diện & Màu sắc (Theme Customizer & Sparkle)
+        D2D1_RECT_F themePreviewCard{};
+        std::array<D2D1_RECT_F, kThemePresetCount> themePresetCards{};
+        std::array<D2D1_RECT_F, kCustomSwatchCount> themeCustomSwatches{};
+        D2D1_RECT_F btnThemeColorPicker{};
+        D2D1_RECT_F themeSparkleCard{};
+        D2D1_RECT_F themeSparkleBadge{};
 
         // Right Column (Tạo khôi phục — Windows VSS)
         D2D1_RECT_F vssCard{};
@@ -269,9 +284,11 @@ private:
     void RenderElevatedCard(const UiResources& ui, const D2D1_RECT_F& rect, float radius) const noexcept;
     void RenderLeftColumnCard(const UiResources& ui, const LayoutMetrics& m) const;
     void RenderLeftSubTabApp(const UiResources& ui, const LayoutMetrics& m) const;
+    void RenderLeftSubTabTheme(const UiResources& ui, const LayoutMetrics& m) const;
     void RenderLeftSubTabProfileSystem(const UiResources& ui, const LayoutMetrics& m) const;
     void RenderLeftSubTabLogs(const UiResources& ui, const LayoutMetrics& m) const;
     void RenderLeftSubTabUpdates(const UiResources& ui, const LayoutMetrics& m) const;
+    void OpenCustomColorDialog();
     void RenderRestorePointsCard(const UiResources& ui, const LayoutMetrics& m) const;
     void RenderRestoreTable(const UiResources& ui, const LayoutMetrics& m) const;
     void RenderScrollbar(const UiResources& ui,
@@ -362,6 +379,7 @@ private:
     std::function<void(const std::wstring& message)> onShowInfoToast_;
     std::function<void()> onCheckUpdatesNow_;
     std::function<void(bool enabled)> onToggleAutoUpdate_;
+    std::function<void(int presetId, uint32_t customAccentRgb, bool sparkleEnabled)> onThemeChanged_;
     std::function<void(bool)> onExpertModeChanged_;
 
     // Cached device-dependent & device-independent Direct2D/DirectWrite resources
