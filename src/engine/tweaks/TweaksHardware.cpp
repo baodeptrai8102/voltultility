@@ -827,6 +827,7 @@ std::vector<TweakDef> BuildHardwareTweaks() {
         {
             MakePowerShell(L"Disable-MMAgent -MemoryCompression", L"Enable-MMAgent -MemoryCompression", L"memcomp"),
         });
+    list.back().minOsBuild = 10240u;
 
     // 85. hw_ram_paging_exec
     AddTweak(list,
@@ -1261,6 +1262,20 @@ std::vector<TweakDef> BuildHardwareTweaks() {
         {
             MakeRegDword(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power", L"CoalescingTimerInterval", 0, 1, false),
         });
+
+    // Security Opt-In Hardware tweaks (default OFF, NEVER auto-enabled!)
+    {
+        TweakAction cfgAct{};
+        cfgAct.kind = ActionKind::IfeoGameCfgOff;
+        AddTweak(list,
+            "hw_sec_game_cfg_off",
+            L"Tắt kiểm tra luồng CFG riêng theo tệp game (.exe)",
+            L"Giảm độ trễ gọi hàm DX12/CPU cho game đã cài qua IFEO. Cảnh báo: giảm bảo vệ bộ nhớ game và có thể xung đột anti-cheat (Vanguard/EAC/BattlEye).",
+            TweakSubGroup::Cpu, TweakRisk::Advanced, false, true, 0, GpuVendorFilter::Any, IconType::Cpu,
+            {cfgAct});
+        list.back().minOsBuild = 10240u;
+        list.back().expertOnly = true;
+    }
 
     ApplyWave53ClassificationToList(list);
     return list;

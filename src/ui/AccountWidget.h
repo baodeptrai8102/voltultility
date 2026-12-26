@@ -226,10 +226,10 @@ public:
         const float camCy = m.avatarCy + 24.0f;
         const bool camHov = (hoverKind_ == Hit::AvatarCamera);
         draw::FillCircle(ui, camCx, camCy, 11.5f, camHov ? pal.accentHover : pal.accent);
-        draw::DrawCircle(ui, camCx, camCy, 11.5f, D2D1::ColorF(D2D1::ColorF::White), 1.6f);
+        draw::DrawCircle(ui, camCx, camCy, 11.5f, Theme::BG_CARD_TOP, 1.6f);
         // Tiny camera glyph (rect + lens circle)
-        draw::FillRoundRect(ui, D2D1::RectF(camCx - 5.0f, camCy - 2.6f, camCx + 5.0f, camCy + 3.6f), 1.5f, D2D1::ColorF(D2D1::ColorF::White));
-        draw::FillRoundRect(ui, D2D1::RectF(camCx - 2.2f, camCy - 4.2f, camCx + 2.2f, camCy - 2.2f), 1.0f, D2D1::ColorF(D2D1::ColorF::White));
+        draw::FillRoundRect(ui, D2D1::RectF(camCx - 5.0f, camCy - 2.6f, camCx + 5.0f, camCy + 3.6f), 1.5f, pal.onAccentText);
+        draw::FillRoundRect(ui, D2D1::RectF(camCx - 2.2f, camCy - 4.2f, camCx + 2.2f, camCy - 2.2f), 1.0f, pal.onAccentText);
         draw::DrawCircle(ui, camCx, camCy + 0.5f, 1.8f, pal.accent, 1.2f);
 
         draw::DrawTextEllipsis(ui, CleanDisplayLabel(session_), ui.fontHeading ? ui.fontHeading : ui.fontCardTitle,
@@ -700,21 +700,40 @@ private:
             return;
         }
         IWICBitmapFrameDecode* frame = nullptr;
+        IWICBitmapScaler* scaler = nullptr;
         IWICFormatConverter* conv = nullptr;
-        if (SUCCEEDED(decoder->GetFrame(0, &frame)) && frame &&
-            SUCCEEDED(wicFactory_->CreateFormatConverter(&conv)) && conv &&
-            SUCCEEDED(conv->Initialize(frame, GUID_WICPixelFormat32bppPBGRA,
-                                       WICBitmapDitherTypeNone, nullptr, 0.0,
-                                       WICBitmapPaletteTypeCustom))) {
-            if (SUCCEEDED(ui.rt->CreateBitmapFromWicBitmap(conv, nullptr, &avatarBmp_)) && avatarBmp_) {
-                const D2D1_BITMAP_BRUSH_PROPERTIES bp = D2D1::BitmapBrushProperties(
-                    D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_CLAMP, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
-                (void)ui.rt->CreateBitmapBrush(avatarBmp_, bp, &avatarBrush_);
+        if (SUCCEEDED(decoder->GetFrame(0, &frame)) && frame) {
+            UINT fw = 0, fh = 0;
+            (void)frame->GetSize(&fw, &fh);
+            IWICBitmapSource* src = frame;
+            // Downscale oversized user avatars to max 128x128 to keep RAM ultra-light
+            if (fw > 128u || fh > 128u) {
+                const double k = 128.0 / static_cast<double>((std::max)(fw, fh));
+                const UINT nw = (std::max)(1u, static_cast<UINT>(fw * k + 0.5));
+                const UINT nh = (std::max)(1u, static_cast<UINT>(fh * k + 0.5));
+                if (SUCCEEDED(wicFactory_->CreateBitmapScaler(&scaler)) && scaler &&
+                    SUCCEEDED(scaler->Initialize(frame, nw, nh, WICBitmapInterpolationModeHighQualityCubic))) {
+                    src = scaler;
+                }
+            }
+            if (SUCCEEDED(wicFactory_->CreateFormatConverter(&conv)) && conv &&
+                SUCCEEDED(conv->Initialize(src, GUID_WICPixelFormat32bppPBGRA,
+                                           WICBitmapDitherTypeNone, nullptr, 0.0,
+                                           WICBitmapPaletteTypeCustom))) {
+                if (SUCCEEDED(ui.rt->CreateBitmapFromWicBitmap(conv, nullptr, &avatarBmp_)) && avatarBmp_) {
+                    const D2D1_BITMAP_BRUSH_PROPERTIES bp = D2D1::BitmapBrushProperties(
+                        D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_CLAMP, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                    (void)ui.rt->CreateBitmapBrush(avatarBmp_, bp, &avatarBrush_);
+                }
             }
         }
         if (conv) conv->Release();
+        if (scaler) scaler->Release();
         if (frame) frame->Release();
         decoder->Release();
+        // Release WIC factory immediately after decode so zero idle COM buffers remain
+        wicFactory_->Release();
+        wicFactory_ = nullptr;
     }
 
     void DrawCircularAvatar(const UiResources& ui, float cx, float cy, float r, bool showOnlineDot) const noexcept {

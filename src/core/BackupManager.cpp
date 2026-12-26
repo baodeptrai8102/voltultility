@@ -329,7 +329,11 @@ void AppendJsonEscaped(std::string& out, std::string_view s) {
 
 class JsonCursor {
 public:
-    explicit JsonCursor(std::string_view src) noexcept : src_(src) {}
+    explicit JsonCursor(std::string_view src) noexcept : src_(src) {
+        if (src_.size() >= 3 && src_.compare(0, 3, "\xEF\xBB\xBF") == 0) {
+            pos_ = 3;
+        }
+    }
 
     void SkipWs() noexcept {
         while (pos_ < src_.size()) {
@@ -1181,6 +1185,40 @@ std::optional<std::string> BackupManager::GetCustomOriginal(const std::string& k
     return it->second;
 }
 
+bool BackupManager::SetCustomState(const std::string& keyId, const std::string& value) {
+    if (keyId.empty()) {
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = customState_.find(keyId);
+    const bool hadPrev = (it != customState_.end());
+    const std::string prevVal = hadPrev ? it->second : std::string{};
+    customState_[keyId] = value;
+    if (!SaveOrigStateLocked()) {
+        if (hadPrev) {
+            customState_[keyId] = prevVal;
+        } else {
+            customState_.erase(keyId);
+        }
+        return false;
+    }
+    return true;
+}
+
+std::optional<std::string> BackupManager::GetCustomState(const std::string& keyId) const {
+    if (keyId.empty()) {
+        return std::nullopt;
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = customState_.find(keyId);
+    if (it == customState_.end()) {
+        return std::nullopt;
+    }
+    return it->second;
+}
+
 bool BackupManager::WriteTweakAuditLog(const std::string& report) const {
     std::lock_guard<std::mutex> lock(mutex_);
     return AtomicWriteFile(GetTweakAuditLogPathLocked(), report);
@@ -1645,13 +1683,41 @@ AppSettingsRecord BackupManager::LoadAppSettings() const {
                 } else if (field == "themePresetId") {
                     uint64_t tmp = 0;
                     if (!cur.ParseUInt64(tmp)) break;
-                    s.themePresetId = (tmp <= 6u) ? static_cast<int>(tmp) : 0;
+                    s.themePresetId = (tmp <= 7u) ? static_cast<int>(tmp) : 0;
+                } else if (field == "customBgHex") {
+                    uint64_t tmp = 0xF2F8FFu;
+                    if (!cur.ParseUInt64(tmp)) break;
+                    s.customBgHex = static_cast<uint32_t>(tmp & 0xFFFFFFu);
+                } else if (field == "customCardHex") {
+                    uint64_t tmp = 0xFFFFFFu;
+                    if (!cur.ParseUInt64(tmp)) break;
+                    s.customCardHex = static_cast<uint32_t>(tmp & 0xFFFFFFu);
                 } else if (field == "customAccentRgb") {
                     uint64_t tmp = 0x2563EBu;
                     if (!cur.ParseUInt64(tmp)) break;
                     s.customAccentRgb = static_cast<uint32_t>(tmp & 0xFFFFFFu);
+                } else if (field == "customTextHex") {
+                    uint64_t tmp = 0x16263Au;
+                    if (!cur.ParseUInt64(tmp)) break;
+                    s.customTextHex = static_cast<uint32_t>(tmp & 0xFFFFFFu);
                 } else if (field == "sparkleEnabled") {
                     if (!cur.ParseBool(s.sparkleEnabled)) break;
+                    if (s.sparkleEnabled && s.ambientEffect == 0) {
+                        s.ambientEffect = 1;
+                    }
+                } else if (field == "ambientEffect") {
+                    uint64_t tmp = 0;
+                    if (!cur.ParseUInt64(tmp)) break;
+                    s.ambientEffect = (tmp <= 4u) ? static_cast<int>(tmp) : 0;
+                    s.sparkleEnabled = (s.ambientEffect > 0);
+                } else if (field == "ambientIntensity") {
+                    uint64_t tmp = 0;
+                    if (!cur.ParseUInt64(tmp)) break;
+                    s.ambientIntensity = (tmp <= 1u) ? static_cast<int>(tmp) : 0;
+                } else if (field == "scrollBounceFilter") {
+                    if (!cur.ParseBool(s.scrollBounceFilter)) break;
+                } else if (field == "autoPilotEnabled") {
+                    if (!cur.ParseBool(s.autoPilotEnabled)) break;
                 } else {
                     if (!cur.SkipValue()) break;
                 }
@@ -1704,10 +1770,24 @@ bool BackupManager::SaveAppSettingsAtomic(const AppSettingsRecord& s) const {
     json.append(std::to_string(s.lastCleanedEpochSec));
     json.append(",\n  \"themePresetId\": ");
     json.append(std::to_string(s.themePresetId));
+    json.append(",\n  \"customBgHex\": ");
+    json.append(std::to_string(s.customBgHex & 0xFFFFFFu));
+    json.append(",\n  \"customCardHex\": ");
+    json.append(std::to_string(s.customCardHex & 0xFFFFFFu));
     json.append(",\n  \"customAccentRgb\": ");
     json.append(std::to_string(s.customAccentRgb & 0xFFFFFFu));
+    json.append(",\n  \"customTextHex\": ");
+    json.append(std::to_string(s.customTextHex & 0xFFFFFFu));
     json.append(",\n  \"sparkleEnabled\": ");
-    json.append(s.sparkleEnabled ? "true" : "false");
+    json.append((s.sparkleEnabled || s.ambientEffect > 0) ? "true" : "false");
+    json.append(",\n  \"ambientEffect\": ");
+    json.append(std::to_string((std::clamp)(s.ambientEffect, 0, 4)));
+    json.append(",\n  \"ambientIntensity\": ");
+    json.append(std::to_string((std::clamp)(s.ambientIntensity, 0, 1)));
+    json.append(",\n  \"scrollBounceFilter\": ");
+    json.append(s.scrollBounceFilter ? "true" : "false");
+    json.append(",\n  \"autoPilotEnabled\": ");
+    json.append(s.autoPilotEnabled ? "true" : "false");
     json.append("\n}\n");
 
     std::lock_guard<std::mutex> lock(mutex_);
@@ -1988,6 +2068,8 @@ TurboPrefsRecord BackupManager::LoadTurboPrefs() const {
                     if (!cur.ParseBool(prefs.etwFpsMonitor)) break;
                 } else if (field == "batteryUnplugGuard") {
                     if (!cur.ParseBool(prefs.batteryUnplugGuard)) break;
+                } else if (field == "tempSecurityRelief") {
+                    if (!cur.ParseBool(prefs.tempSecurityRelief)) break;
                 } else if (field == "profile") {
                     DWORD v = 0;
                     if (!cur.ParseUInt32(v)) break;
@@ -2103,6 +2185,8 @@ bool BackupManager::SaveTurboPrefsAtomic(const TurboPrefsRecord& prefs) const {
     json.append(prefs.etwFpsMonitor ? "true" : "false");
     json.append(",\n  \"batteryUnplugGuard\": ");
     json.append(prefs.batteryUnplugGuard ? "true" : "false");
+    json.append(",\n  \"tempSecurityRelief\": ");
+    json.append(prefs.tempSecurityRelief ? "true" : "false");
     json.append(",\n  \"profile\": ");
     json.append(std::to_string((prefs.profile >= 0 && prefs.profile <= 4) ? prefs.profile : 0));
     json.append(",\n  \"intensities\": [");
@@ -2246,6 +2330,28 @@ std::optional<TurboSessionRecord> BackupManager::LoadTurboSession() const {
                     session.origWifiPowerDc = static_cast<uint32_t>(v);
                 } else if (field == "batteryGuardActive") {
                     if (!cur.ParseBool(session.batteryGuardActive)) break;
+                } else if (field == "hasOrigSmartScreenWeb") {
+                    if (!cur.ParseBool(session.hasOrigSmartScreenWeb)) break;
+                } else if (field == "origSmartScreenWebExisted") {
+                    if (!cur.ParseBool(session.origSmartScreenWebExisted)) break;
+                } else if (field == "origSmartScreenWebVal") {
+                    DWORD v = 1;
+                    if (!cur.ParseUInt32(v)) break;
+                    session.origSmartScreenWebVal = static_cast<uint32_t>(v);
+                } else if (field == "pausedSecurityServices") {
+                    if (!cur.Consume('[')) break;
+                    bool arrOk = true;
+                    if (!cur.Consume(']')) {
+                        for (;;) {
+                            std::string s;
+                            if (!cur.ParseString(s)) { arrOk = false; break; }
+                            session.pausedSecurityServices.push_back(std::move(s));
+                            if (cur.Consume(',')) continue;
+                            if (!cur.Consume(']')) arrOk = false;
+                            break;
+                        }
+                    }
+                    if (!arrOk) break;
                 } else if (field == "frozenPids") {
                     if (!cur.Consume('[')) break;
                     bool arrOk = true;
@@ -2454,7 +2560,18 @@ bool BackupManager::SaveTurboSessionAtomic(const TurboSessionRecord& session) co
     }
     json.append("],\n  \"batteryGuardActive\": ");
     json.append(session.batteryGuardActive ? "true" : "false");
-    json.append(",\n  \"frozenPids\": [");
+    json.append(",\n  \"hasOrigSmartScreenWeb\": ");
+    json.append(session.hasOrigSmartScreenWeb ? "true" : "false");
+    json.append(",\n  \"origSmartScreenWebExisted\": ");
+    json.append(session.origSmartScreenWebExisted ? "true" : "false");
+    json.append(",\n  \"origSmartScreenWebVal\": ");
+    json.append(std::to_string(session.origSmartScreenWebVal));
+    json.append(",\n  \"pausedSecurityServices\": [");
+    for (size_t i = 0; i < session.pausedSecurityServices.size(); ++i) {
+        if (i > 0) json.push_back(',');
+        AppendJsonEscaped(json, session.pausedSecurityServices[i]);
+    }
+    json.append("],\n  \"frozenPids\": [");
     bool firstFp = true;
     for (const auto& fp : session.frozenPids) {
         if (fp.pid <= 4U) continue;
@@ -2699,7 +2816,8 @@ std::vector<ChangeRecord> BackupManager::GetHistory() const {
 
 bool BackupManager::SaveOrigStateLocked() const {
     std::string json;
-    json.reserve(512 + regOriginals_.size() * 128 + serviceOriginals_.size() * 96 + customOriginals_.size() * 96);
+    json.reserve(512 + regOriginals_.size() * 128 + serviceOriginals_.size() * 96 +
+                 (customOriginals_.size() + customState_.size()) * 96);
 
     json.append("{\n  \"version\": 1,\n  \"registry\": {");
     bool firstReg = true;
@@ -2756,6 +2874,22 @@ bool BackupManager::SaveOrigStateLocked() const {
         AppendJsonEscaped(json, val);
     }
     if (!firstCustom) {
+        json.append("\n  ");
+    }
+    json.append("},\n  \"customState\": {");
+
+    bool firstState = true;
+    for (const auto& [key, val] : customState_) {
+        if (!firstState) {
+            json.push_back(',');
+        }
+        firstState = false;
+        json.append("\n    ");
+        AppendJsonEscaped(json, key);
+        json.append(": ");
+        AppendJsonEscaped(json, val);
+    }
+    if (!firstState) {
         json.append("\n  ");
     }
     json.append("}\n}\n");
@@ -2968,6 +3102,7 @@ void BackupManager::LoadOrigStateLocked() {
     std::map<std::string, RegOrigRecord> parsedReg;
     std::map<std::string, ServiceOrigRecord> parsedSvc;
     std::map<std::string, std::string> parsedCustom;
+    std::map<std::string, std::string> parsedCustomState;
     bool ok = false;
     JsonCursor cur(content);
     if (cur.Consume('{')) {
@@ -3050,6 +3185,29 @@ void BackupManager::LoadOrigStateLocked() {
                             break;
                         }
                     }
+                } else if (section == "customState") {
+                    if (!cur.Consume('{')) {
+                        sectionOk = false;
+                    } else if (!cur.Consume('}')) {
+                        for (;;) {
+                            std::string stateKey;
+                            std::string stateVal;
+                            if (!cur.ParseString(stateKey) || !cur.Consume(':') || !cur.ParseString(stateVal)) {
+                                sectionOk = false;
+                                break;
+                            }
+                            if (!stateKey.empty()) {
+                                parsedCustomState.emplace(std::move(stateKey), std::move(stateVal));
+                            }
+                            if (cur.Consume(',')) {
+                                continue;
+                            }
+                            if (!cur.Consume('}')) {
+                                sectionOk = false;
+                            }
+                            break;
+                        }
+                    }
                 } else {
                     if (!cur.SkipValue()) {
                         sectionOk = false;
@@ -3080,12 +3238,14 @@ void BackupManager::LoadOrigStateLocked() {
         regOriginals_.clear();
         serviceOriginals_.clear();
         customOriginals_.clear();
+        customState_.clear();
         return;
     }
 
     regOriginals_ = std::move(parsedReg);
     serviceOriginals_ = std::move(parsedSvc);
     customOriginals_ = std::move(parsedCustom);
+    customState_ = std::move(parsedCustomState);
 }
 
 bool BackupManager::LoadHistoryJsonLocked() {

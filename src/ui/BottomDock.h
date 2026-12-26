@@ -90,7 +90,7 @@ private:
 
     // Pre-built cached D2D resources (ZERO per-frame Create* calls during Render!)
     ID2D1Factory*                      cachedFactory_        = nullptr;
-    ID2D1HwndRenderTarget*             cachedRt_             = nullptr;
+    ID2D1RenderTarget*                 cachedRt_             = nullptr;
     ID2D1StrokeStyle*                  cachedRoundStroke_    = nullptr;
     std::array<ID2D1PathGeometry*, kTabCount> cachedIconGeos_{};
     ID2D1LinearGradientBrush*          cachedDockFillBrush_  = nullptr;

@@ -87,6 +87,12 @@ struct EmulatorDeviceProfile {
     int sdkVersion = 25;
     bool bootCompleted = true;
     bool hasRoot = false;
+    int vmTotalRamMb = 0;
+    bool hasCpuFreqPerfGov = false;
+    bool hasZram0 = false;
+    int pointerSpeed = 0;
+    std::wstring currentResLabel;
+    std::wstring currentDpiLabel;
     std::unordered_set<std::string> installedPackages;
     std::vector<std::string> detectedGames;
 };
@@ -94,6 +100,14 @@ struct EmulatorDeviceProfile {
 enum class EmuTweakLayer : int {
     WindowsHost = 0,
     AndroidAdb  = 1,
+    ManualDeep  = 2,
+    RootDeep    = 3,
+};
+
+enum class EmuTweakBadgeLevel : int {
+    Recommended = 0,
+    Custom      = 1,
+    DeepRisk    = 2,
 };
 
 struct EmulatorDeepTweakItem {
@@ -105,6 +119,28 @@ struct EmulatorDeepTweakItem {
     bool requiresRoot = false;
     bool supportedOnDevice = true;
     std::wstring statusBadge;
+    EmuTweakBadgeLevel badgeLevel = EmuTweakBadgeLevel::Recommended;
+};
+
+struct BlueStacksConfSettings {
+    bool exists = false;
+    bool emulatorRunning = false;
+    bool hasBackup = false;
+    std::wstring confPath;
+    std::wstring instanceId;
+    bool highFps = false;
+    int maxFps = 60;
+    int cpus = 2;
+    int ramMb = 2048;
+    int maxSafeCpus = 4;
+    int maxSafeRamMb = 4096;
+    bool hasHighFpsKey = false;
+    bool hasMaxFpsKey = false;
+    bool hasCpusKey = false;
+    bool hasRamKey = false;
+    int promoKeysFound = 0;
+    bool disablePromo = false;
+    std::wstring errorText;
 };
 
 struct EmulatorScanPortResult {
@@ -152,6 +188,15 @@ struct EmulatorDeepScanResult {
     EmulatorDeviceProfile deviceProfile;
     std::vector<EmulatorDeepTweakItem> deepTweaks;
 
+    std::wstring title;
+    std::wstring detail;
+};
+
+struct AndroidRamPurgeResult {
+    bool ok = false;
+    uint64_t freeBeforeMb = 0;
+    uint64_t freeAfterMb = 0;
+    bool usedRootDropCaches = false;
     std::wstring title;
     std::wstring detail;
 };
@@ -216,54 +261,60 @@ public:
     // MUST be called on a Worker Thread.
     EmulatorOpResult DisconnectAdb(EmulatorBrand brand, int port);
 
-    // 100% reversible single package toggle (CoreLocked hard-blocked; NEVER writes bluestacks.conf).
+    // 100% reversible single package toggle (sensitive override requires explicit UI confirmation; ALWAYS backed up first).
     // MUST be called on a Worker Thread.
     EmulatorOpResult SetAndroidPackageEnabled(EmulatorBrand brand,
                                               const std::wstring& instanceId,
                                               int port,
                                               const std::string& pkg,
-                                              bool enable);
+                                              bool enable,
+                                              bool allowSensitiveOverride = false);
 
-    // Uninstall package for user 0 (CoreLocked hard-blocked; recorded in VOLT ADB state JSON).
+    // Uninstall package for user 0 (reversible via install-existing; sensitive override requires UI confirmation).
     // MUST be called on a Worker Thread.
     EmulatorOpResult UninstallAndroidPackage(EmulatorBrand brand,
                                              const std::wstring& instanceId,
                                              int port,
                                              const std::string& pkg,
-                                             bool isSystem);
+                                             bool isSystem,
+                                             bool allowSensitiveOverride = false);
 
-    // Stop a single background service (coreProtected hard-blocked).
+    // Stop a single background service (sensitive override requires explicit UI confirmation).
     // MUST be called on a Worker Thread.
     EmulatorOpResult StopService(EmulatorBrand brand,
                                  const std::wstring& instanceId,
                                  int port,
                                  const std::string& pkg,
-                                 const std::string& fullClass);
+                                 const std::string& fullClass,
+                                 bool allowSensitiveOverride = false);
 
-    // Disable or re-enable a single background service component (coreProtected hard-blocked).
+    // Disable or re-enable a single background service component (ALWAYS backed up first).
     // MUST be called on a Worker Thread.
     EmulatorOpResult SetServiceEnabled(EmulatorBrand brand,
                                        const std::wstring& instanceId,
                                        int port,
                                        const std::string& pkg,
                                        const std::string& fullClass,
-                                       bool enable);
+                                       bool enable,
+                                       bool allowSensitiveOverride = false);
 
-    // Stop an app service group (NEVER calls force-stop on IsForceStopBlockedPackage; stops safe children instead).
+    // Stop an app service group (sensitive override requires explicit UI confirmation).
     // MUST be called on a Worker Thread.
     EmulatorOpResult StopServiceGroup(EmulatorBrand brand,
                                       const std::wstring& instanceId,
                                       int port,
                                       const std::string& pkg,
-                                      const std::vector<AndroidServiceEntry>& services);
+                                      const std::vector<AndroidServiceEntry>& services,
+                                      bool allowSensitiveOverride = false);
 
-    // Disable non-protected child services of a group (hard-blocks CoreLocked packages).
+    // Disable child services of a group (ALWAYS backed up first).
     // MUST be called on a Worker Thread.
     EmulatorOpResult DisableServiceGroup(EmulatorBrand brand,
                                          const std::wstring& instanceId,
                                          int port,
                                          const std::string& pkg,
-                                         const std::vector<AndroidServiceEntry>& services);
+                                         const std::vector<AndroidServiceEntry>& services,
+                                         bool allowSensitiveOverride = false);
 
     // Disable ONLY active Tier 1 SafeBloatAd packages (skips CoreLocked, SystemCaution, UserApp).
     // MUST be called on a Worker Thread.
@@ -318,6 +369,60 @@ public:
     EmulatorOpResult ForceRestartHungEmulator(EmulatorBrand brand,
                                               const std::wstring& exePathOverride,
                                               EmuProgressCb progressCb = {});
+
+    // Deep ADB RAM purge (am kill-all + pm trim-caches + root drop_caches when available).
+    // Reads real /proc/meminfo before & after. MUST be called on a Worker Thread.
+    AndroidRamPurgeResult PurgeAndroidRamSync(EmulatorBrand brand,
+                                              const std::wstring& instanceId,
+                                              int port);
+
+    // Disable/restore Android system animations (window/transition/animator_duration_scale).
+    EmulatorOpResult SetAndroidAnimationsDisabledSync(EmulatorBrand brand,
+                                                      const std::wstring& instanceId,
+                                                      int port,
+                                                      bool disable);
+
+    // 1-Click Recommended Smart Profile & Revert (strictly safe tweaks only; never disables Play/Store/WebView)
+    EmulatorOpResult RunRecommendedOptimizeSync(EmulatorBrand brand,
+                                                const std::wstring& instanceId,
+                                                int port,
+                                                const std::vector<AndroidPackageEntry>& scannedPkgs,
+                                                EmuProgressCb progressCb = {});
+    EmulatorOpResult RestoreRecommendedSync(EmulatorBrand brand,
+                                            const std::wstring& instanceId,
+                                            int port);
+
+    // Custom ADB tuning controls (Zero Stub, backup + verify)
+    EmulatorOpResult SetAndroidPointerSpeedSync(EmulatorBrand brand,
+                                                const std::wstring& instanceId,
+                                                int port,
+                                                int speed);
+    EmulatorOpResult ApplyAndroidResDpiPresetSync(EmulatorBrand brand,
+                                                 const std::wstring& instanceId,
+                                                 int port,
+                                                 const std::wstring& sizeWxH,
+                                                 int densityDpi);
+    EmulatorOpResult RunAndroidMaintenanceSync(EmulatorBrand brand,
+                                               const std::wstring& instanceId,
+                                               int port,
+                                               bool runBgDexopt);
+    EmulatorOpResult SetStrictBgCapSync(EmulatorBrand brand,
+                                        const std::wstring& instanceId,
+                                        int port,
+                                        int maxCachedProcs);
+
+    // bluestacks.conf Core Editor (strictly locked when HD-Player.exe is running; immutable first-touch backup)
+    BlueStacksConfSettings ReadBlueStacksConfSettingsSync(EmulatorBrand brand,
+                                                          const std::wstring& instanceId);
+    EmulatorOpResult ApplyBlueStacksConfSettingsSync(EmulatorBrand brand,
+                                                     const std::wstring& instanceId,
+                                                     bool enableHighFps,
+                                                     int maxFps,
+                                                     int cpus,
+                                                     int ramMb,
+                                                     bool disablePromoKeys);
+    EmulatorOpResult RestoreBlueStacksConfOrigSync(EmulatorBrand brand,
+                                                   const std::wstring& instanceId);
 
 private:
     EmulatorProfile ProbeBrandProfile(EmulatorBrand brand) const;

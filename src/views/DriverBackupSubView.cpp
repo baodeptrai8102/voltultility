@@ -609,7 +609,7 @@ bool DriverBackupSubView::OnMouseWheel(float delta, const D2D1_RECT_F& contentBo
     const float vpH = (std::max)(1.0f, lo.listViewport.bottom - lo.listViewport.top);
     const float maxScroll = (std::max)(0.0f, lo.contentHeight - vpH);
     scroll_.SetMaxScroll(maxScroll);
-    scroll_.OnWheelNotches(delta);
+    scroll_.OnWheelDelta(delta);
     return true;
 }
 

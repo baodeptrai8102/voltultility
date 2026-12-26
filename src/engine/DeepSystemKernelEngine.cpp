@@ -78,12 +78,6 @@ constexpr GUID kGuidNvmeIdle = {
     0xd639518aUL, 0xe56dU, 0x4345U, {0x8a, 0xf2, 0xb9, 0xf3, 0x2f, 0xb2, 0x61, 0x09},
 };
 
-bool IsTamperProtectionActive() noexcept {
-    const auto v = WinRegistry::ReadDword(
-        HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows Defender\\Features", L"TamperProtection");
-    return v.has_value() && (*v == 5U || *v == 1U);
-}
-
 HyperCoreLevel DeepTierToLevel(DeepKernelTier t) noexcept {
     switch (t) {
         case DeepKernelTier::Basic:  return HyperCoreLevel::Basic;
@@ -177,7 +171,6 @@ DeepKernelStatus DeepSystemKernelEngine::QueryStatusSync() const {
     DeepKernelStatus st{};
     st.active = stack.hyperCoreActive;
     st.hasBackup = stack.hasOriginalBackup;
-    st.tamperProtectionActive = IsTamperProtectionActive();
     st.processCountCurrent = CountActiveProcesses();
     st.processCountBaseline = st.processCountCurrent;
     st.gpuVendorLabel = DetectGpuVendorLabel();
@@ -215,7 +208,6 @@ DeepKernelOpResult DeepSystemKernelEngine::ApplySelectedModulesSync(
 
     int applied = 0;
     bool needsReboot = false;
-    bool tamperNotice = false;
     std::vector<std::string> appliedIds;
 
     // 1. Deep Process, SvcHost (canonical RAM formula!), Services & Tasks Strip
@@ -298,12 +290,6 @@ DeepKernelOpResult DeepSystemKernelEngine::ApplySelectedModulesSync(
         }
         (void)orch.ApplyLayerRegDword(OwnershipLayer::HyperCore, HKEY_LOCAL_MACHINE, memMgmt, L"FeatureSettingsOverrideMask", 3U, "hc_sec_spectre_off");
 
-        if (sel.subDefenderPolicy) {
-            tamperNotice = IsTamperProtectionActive();
-            (void)orch.ApplyLayerRegDword(OwnershipLayer::HyperCore, HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Windows Defender", L"DisableAntiSpyware", 1U, "hc_sec_defender");
-            (void)orch.ApplyLayerRegDword(OwnershipLayer::HyperCore, HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Real-Time Protection", L"DisableRealtimeMonitoring", 1U, "hc_sec_defender");
-            ++applied;
-        }
         if (sel.subDisableHypervisor) {
             if (orch.ApplyHyperCoreBcdHypervisorOff("hc_sec_hyperv_off")) {
                 ++applied;
@@ -430,12 +416,10 @@ DeepKernelOpResult DeepSystemKernelEngine::ApplySelectedModulesSync(
     DeepKernelOpResult res{};
     res.ok = !IsCancelRequested() && (applied > 0);
     res.needsReboot = needsReboot;
-    res.tamperProtectionNotice = tamperNotice;
     res.summary = L"Đã áp dụng " + std::to_wstring(applied) + L" hạng mục HYPERCORE thông qua lõi điều phối thống nhất.";
     const LayerStackInfo stackAfter = orch.GetLayerStackInfo();
     res.status.active = stackAfter.hyperCoreActive;
     res.status.hasBackup = stackAfter.hasOriginalBackup;
-    res.status.tamperProtectionActive = IsTamperProtectionActive();
     res.status.processCountCurrent = CountActiveProcesses();
     res.status.gpuVendorLabel = DetectGpuVendorLabel();
     res.status.hardwareBadge = HardwareProfileDetector::ProfileDisplayBadge(hwProf.profile);
@@ -472,7 +456,6 @@ DeepKernelOpResult DeepSystemKernelEngine::RollbackAllSync(
     const LayerStackInfo stackAfter = HyperCoreOrchestrator::Instance().GetLayerStackInfo();
     res.status.active = stackAfter.hyperCoreActive;
     res.status.hasBackup = stackAfter.hasOriginalBackup;
-    res.status.tamperProtectionActive = IsTamperProtectionActive();
     res.status.processCountCurrent = CountActiveProcesses();
     res.status.gpuVendorLabel = DetectGpuVendorLabel();
     res.status.hardwareBadge = HardwareProfileDetector::ProfileDisplayBadge(hwProf.profile);

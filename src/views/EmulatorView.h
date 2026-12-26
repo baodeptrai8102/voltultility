@@ -64,43 +64,50 @@ public:
                                               std::vector<AndroidServiceEntry> scannedServices)> cb);
     void SetOnRestoreOriginals(std::function<void(EmulatorBrand brand, const std::wstring& instanceId, int port)> cb);
     void SetOnFixStartup(std::function<void(EmulatorBrand brand, const std::wstring& instanceId, int port)> cb);
+    void SetOnPurgeAndroidRam(std::function<void(EmulatorBrand brand, const std::wstring& instanceId, int port)> cb);
     void SetOnTogglePackage(std::function<void(EmulatorBrand brand,
                                                const std::wstring& instanceId,
                                                int port,
                                                const std::string& pkg,
                                                const std::wstring& friendlyName,
-                                               bool targetEnable)> cb);
+                                               bool targetEnable,
+                                               bool allowSensitiveOverride)> cb);
     void SetOnUninstallPackage(std::function<void(EmulatorBrand brand,
                                                   const std::wstring& instanceId,
                                                   int port,
                                                   const std::string& pkg,
                                                   const std::wstring& friendlyName,
-                                                  bool isSystem)> cb);
+                                                  bool isSystem,
+                                                  bool allowSensitiveOverride)> cb);
     void SetOnStopService(std::function<void(EmulatorBrand brand,
                                              const std::wstring& instanceId,
                                              int port,
                                              const std::string& pkg,
                                              const std::string& fullClass,
-                                             const std::wstring& displayLabel)> cb);
+                                             const std::wstring& displayLabel,
+                                             bool allowSensitiveOverride)> cb);
     void SetOnToggleService(std::function<void(EmulatorBrand brand,
                                                const std::wstring& instanceId,
                                                int port,
                                                const std::string& pkg,
                                                const std::string& fullClass,
                                                const std::wstring& displayLabel,
-                                               bool targetEnable)> cb);
+                                               bool targetEnable,
+                                               bool allowSensitiveOverride)> cb);
     void SetOnStopServiceGroup(std::function<void(EmulatorBrand brand,
                                                   const std::wstring& instanceId,
                                                   int port,
                                                   const std::string& pkg,
                                                   const std::wstring& appDisplayName,
-                                                  std::vector<AndroidServiceEntry> services)> cb);
+                                                  std::vector<AndroidServiceEntry> services,
+                                                  bool allowSensitiveOverride)> cb);
     void SetOnDisableServiceGroup(std::function<void(EmulatorBrand brand,
                                                      const std::wstring& instanceId,
                                                      int port,
                                                      const std::string& pkg,
                                                      const std::wstring& appDisplayName,
-                                                     std::vector<AndroidServiceEntry> services)> cb);
+                                                     std::vector<AndroidServiceEntry> services,
+                                                     bool allowSensitiveOverride)> cb);
     void SetOnToggleDeepTweak(std::function<void(EmulatorBrand brand,
                                                  const std::wstring& instanceId,
                                                  int port,
@@ -109,6 +116,40 @@ public:
                                                  bool targetEnable)> cb);
     void SetOnConfirmForceRestart(std::function<void(EmulatorBrand brand,
                                                      const std::wstring& exePath)> cb);
+    void SetOnRunRecommended(std::function<void(EmulatorBrand brand,
+                                                const std::wstring& instanceId,
+                                                int port,
+                                                std::vector<AndroidPackageEntry> scannedPkgs)> cb);
+    void SetOnRestoreRecommended(std::function<void(EmulatorBrand brand,
+                                                    const std::wstring& instanceId,
+                                                    int port)> cb);
+    void SetOnSetPointerSpeed(std::function<void(EmulatorBrand brand,
+                                                 const std::wstring& instanceId,
+                                                 int port,
+                                                 int speed)> cb);
+    void SetOnSetResDpiPreset(std::function<void(EmulatorBrand brand,
+                                                 const std::wstring& instanceId,
+                                                 int port,
+                                                 const std::wstring& sizeWxH,
+                                                 int densityDpi)> cb);
+    void SetOnRunMaintenance(std::function<void(EmulatorBrand brand,
+                                                const std::wstring& instanceId,
+                                                int port,
+                                                bool runBgDexopt)> cb);
+    void SetOnSetStrictBgCap(std::function<void(EmulatorBrand brand,
+                                                const std::wstring& instanceId,
+                                                int port,
+                                                int maxCachedProcs)> cb);
+    void SetOnReadConf(std::function<void(EmulatorBrand brand, const std::wstring& instanceId)> cb);
+    void SetOnApplyConf(std::function<void(EmulatorBrand brand,
+                                           const std::wstring& instanceId,
+                                           bool highFps,
+                                           int maxFps,
+                                           int cpus,
+                                           int ramMb,
+                                           bool disablePromo)> cb);
+    void SetOnRestoreConfOrig(std::function<void(EmulatorBrand brand, const std::wstring& instanceId)> cb);
+    void SetBlueStacksConfSettings(const BlueStacksConfSettings& s);
 
     // ViewBase overrides
     void Render(const UiResources& ui, const D2D1_RECT_F& bounds) override;
@@ -137,7 +178,18 @@ private:
         None = 0,
         ConfirmRestore,
         ConfirmUninstallUserApp,
-        ConfirmForceRestartHung
+        ConfirmForceRestartHung,
+        ConfirmSensitiveAction
+    };
+
+    enum class PendingSensitiveKind : int {
+        None = 0,
+        AppDisable,
+        AppUninstall,
+        SvcGroupStop,
+        SvcGroupDisable,
+        SvcStop,
+        SvcDisable
     };
 
     enum class HitKind : int {
@@ -146,38 +198,51 @@ private:
         BtnAutoOptimize,
         BtnRestore,
         BtnFixStartup,
+        BtnPurgeAndroidRam,
         DropBrand,
         PortInput,
         BtnScanPort,
         BtnConnectOrRescan,
         BtnDisconnect,
         BrandPopupItem,
-        // Management card controls (3-segment: Apps | Services | Deep Tweaks)
+        // Management card controls (3-segment: Ứng dụng | Dịch vụ nền | Tối ưu sâu)
         SegApps,
         SegServices,
         SegDeepTweaks,
         SearchBox,
         SearchClear,
         SubFilterPill,
-        // List row interactions
+        // List row interactions (ALL actionable — sensitive items trigger 1-time confirmation modal!)
         AppBtnDisable,
         AppBtnUninstall,
         AppBtnEnable,
-        AppCoreLockBadge,
         SvcGroupStop,
         SvcGroupDisable,
-        SvcGroupDisableLocked,
         SvcGroupToggleExpand,
         SvcChildStop,
         SvcChildDisable,
         SvcChildEnable,
-        SvcChildCoreLocked,
         SvcAdvStop,
         SvcAdvDisable,
         SvcAdvEnable,
-        SvcAdvCoreLocked,
-        // Deep Tweaks 2-column grid
+        // Deep Tweaks 2-column grid + interactive controls
         DeepTweakCard,
+        BtnRunRecommended,
+        BtnRestoreRecommended,
+        ResDpiPreset,
+        PointerSpeedPill,
+        StrictBgCapPill,
+        BtnMaintLogTrim,
+        BtnMaintDexopt,
+        ConfFpsPill,
+        ConfCpuMinus,
+        ConfCpuPlus,
+        ConfRamMinus,
+        ConfRamPlus,
+        ConfPromoToggle,
+        ConfBtnRead,
+        ConfBtnApply,
+        ConfBtnRestore,
         // Scrollbar
         ScrollbarThumb,
         ScrollbarTrack,
@@ -188,6 +253,12 @@ private:
     };
 
     struct HitResult {
+        HitKind kind = HitKind::None;
+        int index = -1;
+    };
+
+    struct HitRect {
+        D2D1_RECT_F rect{};       // Relative to listViewport top = 0 (unscrolled)
         HitKind kind = HitKind::None;
         int index = -1;
     };
@@ -221,6 +292,7 @@ private:
         D2D1_RECT_F autoOptBtn{};
         D2D1_RECT_F restoreBtn{};
         D2D1_RECT_F fixStartupBtn{};
+        D2D1_RECT_F purgeRamBtn{};
         D2D1_RECT_F brandDropRect{};
         D2D1_RECT_F portBoxRect{};
         D2D1_RECT_F scanPortBtn{};
@@ -262,6 +334,7 @@ private:
         // Deep Tweaks 2-column layout (valid when activeMgmtTab_ == 2)
         std::vector<DeepSectionHeader> deepHeaders;
         std::vector<DeepCardPlacement> deepCards;
+        float deepPanelsTopY = 0.0f;
 
         // Modal
         D2D1_RECT_F modalRect{};
@@ -287,6 +360,7 @@ private:
     void ReleaseCachedBrushes() noexcept;
 
     bool IsItemPending(const std::string& key) const noexcept;
+    void DispatchPendingSensitiveAction(const std::wstring& instId, int port);
     void PasteClipboardIntoActiveInput();
 
     void RenderHeader(const UiResources& ui, const LayoutMetrics& m) const;
@@ -299,7 +373,6 @@ private:
     void RenderBottomFade(const UiResources& ui, const LayoutMetrics& m) const;
     void RenderScrollbar(const UiResources& ui, const LayoutMetrics& m) const;
     void RenderBrandPopup(const UiResources& ui, const LayoutMetrics& m) const;
-    void RenderCoreLockTooltip(const UiResources& ui, const D2D1_RECT_F& bounds, const LayoutMetrics& m) const;
     void RenderConfirmModal(const UiResources& ui, const D2D1_RECT_F& bounds, const LayoutMetrics& m) const;
 
     EmulatorDiscovery discovery_{};
@@ -334,9 +407,9 @@ private:
     float basicSvcTotalHeight_ = 0.0f;
 
     // Management Card Tabs & Filters
-    int activeMgmtTab_ = 0; // 0 = Ứng dụng, 1 = Dịch vụ nền, 2 = Chuyên sâu
+    int activeMgmtTab_ = 0; // 0 = Ứng dụng, 1 = Dịch vụ nền, 2 = Tối ưu sâu
     int appFilterIdx_ = 0;  // 0=Tất cả, 1=Quảng cáo và rác, 2=Dịch vụ Google, 3=Hệ thống, 4=Đã tắt
-    int svcFilterIdx_ = 0;  // 0=Cơ bản, 1=Chi tiết
+    int svcFilterIdx_ = 0;  // 0=Theo ứng dụng, 1=Tất cả dịch vụ
     std::wstring searchQuery_;
     bool searchFocused_ = false;
 
@@ -367,6 +440,12 @@ private:
     bool modalUninstallIsSystem_ = false;
     std::wstring pendingRestartExePath_;
     std::wstring pendingRestartDetail_;
+    PendingSensitiveKind pendingSensKind_ = PendingSensitiveKind::None;
+    std::string pendingSensPkg_;
+    std::string pendingSensClass_;
+    std::wstring pendingSensLabel_;
+    bool pendingSensIsSystem_ = false;
+    std::vector<AndroidServiceEntry> pendingSensServices_;
 
     HitResult hover_{};
     HitResult pressed_{};
@@ -388,14 +467,28 @@ private:
     std::function<void(EmulatorBrand, const std::wstring&, int, std::vector<AndroidPackageEntry>, std::vector<AndroidServiceEntry>)> onAutoOptimize_;
     std::function<void(EmulatorBrand, const std::wstring&, int)> onRestoreOriginals_;
     std::function<void(EmulatorBrand, const std::wstring&, int)> onFixStartup_;
-    std::function<void(EmulatorBrand, const std::wstring&, int, const std::string&, const std::wstring&, bool)> onTogglePackage_;
-    std::function<void(EmulatorBrand, const std::wstring&, int, const std::string&, const std::wstring&, bool)> onUninstallPackage_;
-    std::function<void(EmulatorBrand, const std::wstring&, int, const std::string&, const std::string&, const std::wstring&)> onStopService_;
-    std::function<void(EmulatorBrand, const std::wstring&, int, const std::string&, const std::string&, const std::wstring&, bool)> onToggleService_;
-    std::function<void(EmulatorBrand, const std::wstring&, int, const std::string&, const std::wstring&, std::vector<AndroidServiceEntry>)> onStopServiceGroup_;
-    std::function<void(EmulatorBrand, const std::wstring&, int, const std::string&, const std::wstring&, std::vector<AndroidServiceEntry>)> onDisableServiceGroup_;
+    std::function<void(EmulatorBrand, const std::wstring&, int)> onPurgeAndroidRam_;
+    BlueStacksConfSettings confState_{};
+    bool confLoaded_ = false;
+    mutable std::vector<HitRect> deepPanelHits_;
+
+    std::function<void(EmulatorBrand, const std::wstring&, int, const std::string&, const std::wstring&, bool, bool)> onTogglePackage_;
+    std::function<void(EmulatorBrand, const std::wstring&, int, const std::string&, const std::wstring&, bool, bool)> onUninstallPackage_;
+    std::function<void(EmulatorBrand, const std::wstring&, int, const std::string&, const std::string&, const std::wstring&, bool)> onStopService_;
+    std::function<void(EmulatorBrand, const std::wstring&, int, const std::string&, const std::string&, const std::wstring&, bool, bool)> onToggleService_;
+    std::function<void(EmulatorBrand, const std::wstring&, int, const std::string&, const std::wstring&, std::vector<AndroidServiceEntry>, bool)> onStopServiceGroup_;
+    std::function<void(EmulatorBrand, const std::wstring&, int, const std::string&, const std::wstring&, std::vector<AndroidServiceEntry>, bool)> onDisableServiceGroup_;
     std::function<void(EmulatorBrand, const std::wstring&, int, const std::string&, const std::wstring&, bool)> onToggleDeepTweak_;
     std::function<void(EmulatorBrand, const std::wstring&)> onConfirmForceRestart_;
+    std::function<void(EmulatorBrand, const std::wstring&, int, std::vector<AndroidPackageEntry>)> onRunRecommended_;
+    std::function<void(EmulatorBrand, const std::wstring&, int)> onRestoreRecommended_;
+    std::function<void(EmulatorBrand, const std::wstring&, int, int)> onSetPointerSpeed_;
+    std::function<void(EmulatorBrand, const std::wstring&, int, const std::wstring&, int)> onSetResDpiPreset_;
+    std::function<void(EmulatorBrand, const std::wstring&, int, bool)> onRunMaintenance_;
+    std::function<void(EmulatorBrand, const std::wstring&, int, int)> onSetStrictBgCap_;
+    std::function<void(EmulatorBrand, const std::wstring&)> onReadConf_;
+    std::function<void(EmulatorBrand, const std::wstring&, bool, int, int, int, bool)> onApplyConf_;
+    std::function<void(EmulatorBrand, const std::wstring&)> onRestoreConfOrig_;
 };
 
 } // namespace volt

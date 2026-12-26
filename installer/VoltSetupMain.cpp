@@ -18,6 +18,7 @@
 #include <tlhelp32.h>
 #include <wincodec.h>
 #include <winver.h>
+#include "core/WinCompat.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1342,37 +1343,56 @@ int RunUninstallMode() {
         doneTitle.c_str(),
         MB_OK | MB_ICONINFORMATION);
 
-    // Schedule hidden self-cleanup of Uninstall.exe and <installDir>
+    // Schedule pure Win32 cleanup of remaining files, Uninstall.exe, and <installDir> (zero cmd.exe).
     if (IsSafeUninstallTargetDir(installDir)) {
-        wchar_t sysDir[MAX_PATH] = {};
-        std::wstring cmdExe = L"C:\\Windows\\System32\\cmd.exe";
-        if (::GetSystemDirectoryW(sysDir, MAX_PATH) > 0) {
-            cmdExe = TrimTrailingSlashes(sysDir) + L"\\cmd.exe";
+        const std::wstring selfExe = GetRunningExePath();
+        const std::wstring selfExeLow = ToLowerCopy(selfExe);
+        std::vector<std::wstring> subDirs;
+        std::error_code ec;
+        const std::filesystem::path rootPath(installDir);
+        for (std::filesystem::recursive_directory_iterator it(
+                 rootPath, std::filesystem::directory_options::skip_permission_denied, ec), end;
+             it != end;
+             it.increment(ec)) {
+            if (ec) {
+                ec.clear();
+                continue;
+            }
+            const std::filesystem::path entryPath = it->path();
+            const DWORD attrs = ::GetFileAttributesW(entryPath.c_str());
+            if (attrs == INVALID_FILE_ATTRIBUTES) {
+                continue;
+            }
+            if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+                if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                    it.disable_recursion_pending();
+                }
+                continue;
+            }
+            if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                subDirs.push_back(entryPath.wstring());
+            } else {
+                const std::wstring p = entryPath.wstring();
+                if (ToLowerCopy(p) != selfExeLow && !::DeleteFileW(p.c_str())) {
+                    ::MoveFileExW(p.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+                }
+            }
         }
-        std::wstring cmdLine =
-            L"\"" + cmdExe + L"\" /c ping 127.0.0.1 -n 2 >nul & rmdir /s /q \"" + installDir + L"\"";
 
-        STARTUPINFOW si{};
-        si.cb = sizeof(si);
-        si.dwFlags = STARTF_USESHOWWINDOW;
-        si.wShowWindow = SW_HIDE;
+        std::sort(subDirs.begin(), subDirs.end(),
+                  [](const std::wstring& a, const std::wstring& b) { return a.size() > b.size(); });
+        for (const std::wstring& d : subDirs) {
+            if (!::RemoveDirectoryW(d.c_str())) {
+                ::MoveFileExW(d.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+            }
+        }
 
-        PROCESS_INFORMATION pi{};
-        std::vector<wchar_t> mutableCmd(cmdLine.begin(), cmdLine.end());
-        mutableCmd.push_back(L'\0');
-        if (::CreateProcessW(
-                cmdExe.c_str(),
-                mutableCmd.data(),
-                nullptr,
-                nullptr,
-                FALSE,
-                CREATE_NO_WINDOW,
-                nullptr,
-                nullptr,
-                &si,
-                &pi)) {
-            ::CloseHandle(pi.hThread);
-            ::CloseHandle(pi.hProcess);
+        const std::wstring installDirLow = ToLowerCopy(installDir);
+        if (!selfExeLow.empty() && selfExeLow.rfind(installDirLow + L"\\", 0) == 0) {
+            ::MoveFileExW(selfExe.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+        }
+        if (!::RemoveDirectoryW(installDir.c_str())) {
+            ::MoveFileExW(installDir.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
         }
     }
 
@@ -1958,7 +1978,7 @@ private:
             return false;
         }
 
-        const UINT winDpi = ::GetDpiForWindow(hwnd_);
+        const UINT winDpi = volt::compat::GetWindowDpiSafe(hwnd_);
         if (winDpi > 0 && winDpi != dpi) {
             dpiScale_ = static_cast<float>(winDpi) / 96.0f;
             const int adjW = static_cast<int>(std::lround(SetupTheme::kWinW * dpiScale_));
@@ -3898,7 +3918,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
     (void)lpCmdLine;
     (void)nCmdShow;
 
-    ::SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    volt::compat::EnablePerMonitorDpiAwareSafe();
 
     // Parse CLI arguments cleanly
     int argc = 0;

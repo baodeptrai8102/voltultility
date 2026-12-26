@@ -864,15 +864,6 @@ bool EnableAndStartVssService(const std::string& actionId,
     return false;
 }
 
-std::wstring ResolvePowerShellExe() {
-    const std::wstring sysPs = GetSystem32Tool(L"WindowsPowerShell\\v1.0\\powershell.exe");
-    const DWORD attrs = ::GetFileAttributesW(sysPs.c_str());
-    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-        return sysPs;
-    }
-    return L"powershell.exe";
-}
-
 bool ConnectWmiNamespace(const std::string& actionId,
                          const wchar_t* namespaceName,
                          ComPtr<IWbemServices>& outServices,
@@ -1514,7 +1505,7 @@ VssRepairStepsReport RunVssRepairSteps1To4(const std::string& actionId) {
     }
 
     // Step 4a: Ensure Shadow Storage >= 10% on C: FIRST via ToolRunner::RunSilent(vssadmin),
-    // then enable System Protection on C:\ via PowerShell Enable-ComputerRestore + WMI SystemRestore::Enable.
+    // then enable System Protection on C:\ directly via WMI SystemRestore::Enable.
     std::string vssErr;
     report.shadowStorageOk = EnsureShadowStorage10Percent(actionId, vssErr);
     if (!report.shadowStorageOk) {
@@ -1525,28 +1516,12 @@ VssRepairStepsReport RunVssRepairSteps1To4(const std::string& actionId) {
         return report;
     }
 
-    // Step 4b: Enable System Protection on C:\ (PowerShell hidden + WMI SystemRestore::Enable).
-    bool enabledC = false;
-    {
-        std::string psOut;
-        DWORD psExit = 1u;
-        if (ToolRunner::RunSilent(
-                ResolvePowerShellExe(),
-                L"-NoProfile -NonInteractive -WindowStyle Hidden -Command \"Enable-ComputerRestore -Drive 'C:\\'\"",
-                30000u,
-                &psOut,
-                &psExit,
-                &gRestorePointCancel)) {
-            enabledC = true;
-        }
-    }
-    if (!enabledC && !RestorePointManager::IsCancelRequested()) {
-        HRESULT hrWmi = E_FAIL;
-        uint32_t wmiRet = 1;
-        enabledC = WmiEnableSystemRestoreC(actionId, hrWmi, wmiRet);
-        if (!enabledC) {
-            report.errorNotes += "EnableProtectionFailed; ";
-        }
+    // Step 4b: Enable System Protection on C:\ directly via WMI SystemRestore::Enable (zero PowerShell).
+    HRESULT hrWmi = E_FAIL;
+    uint32_t wmiRet = 1;
+    const bool enabledC = WmiEnableSystemRestoreC(actionId, hrWmi, wmiRet);
+    if (!enabledC) {
+        report.errorNotes += "EnableProtectionFailed; ";
     }
     report.enableProtectionOk = enabledC;
 
@@ -1764,6 +1739,12 @@ std::wstring RestorePointManager::GenerateDefaultBackupName() {
                   static_cast<unsigned>(st.wHour),
                   static_cast<unsigned>(st.wMinute));
     return std::wstring(buf);
+}
+
+bool RestorePointManager::EnableSystemRestoreCSync(const std::string& actionId) {
+    HRESULT hrWmi = E_FAIL;
+    uint32_t wmiRet = 1;
+    return WmiEnableSystemRestoreC(actionId, hrWmi, wmiRet);
 }
 
 RestorePointOpResult RestorePointManager::RepairVssPipelineSync() {

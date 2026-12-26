@@ -118,7 +118,7 @@ private:
     ID2D1StrokeStyle* roundStroke_ = nullptr;
     IDWriteFactory* cachedDw_ = nullptr;
     IDWriteTextFormat* fmtCountdown_ = nullptr;
-    ID2D1HwndRenderTarget* cachedRt_ = nullptr;
+    ID2D1RenderTarget* cachedRt_ = nullptr;
     ID2D1LinearGradientBrush* brPrimary_ = nullptr;
     ID2D1LinearGradientBrush* brPrimaryHover_ = nullptr;
 };

@@ -84,7 +84,7 @@ public:
     bool NeedsAnimation() const noexcept override;
 
 private:
-    static constexpr int kModuleCount = 20;
+    static constexpr int kModuleCount = 21;
     static constexpr int kGroupCount = 4;
     static constexpr int kProfileCount = 5;
     static constexpr int kIntensityCount = 3;
@@ -331,6 +331,7 @@ private:
     mutable bool lastReducedMotion_ = false;
 
     SmoothScrollController rightScroll_{};
+    bool secReliefConfirmArmed_ = false;
     bool draggingScrollbar_ = false;
     float scrollDragOffsetY_ = 0.0f;
     D2D1_RECT_F lastBounds_{};

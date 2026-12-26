@@ -10,9 +10,43 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 
 namespace volt {
+
+namespace {
+std::atomic<bool> g_bounceFilterEnabled{true};
+constexpr unsigned long long kBounceWindowMs = 45ull;
+} // namespace
+
+void SmoothScrollController::SetBounceFilterEnabled(bool enabled) noexcept {
+    g_bounceFilterEnabled.store(enabled, std::memory_order_release);
+}
+
+bool SmoothScrollController::IsBounceFilterEnabled() noexcept {
+    return g_bounceFilterEnabled.load(std::memory_order_acquire);
+}
+
+bool SmoothScrollController::AcceptWheelDirection(int dir) noexcept {
+    if (!g_bounceFilterEnabled.load(std::memory_order_acquire)) {
+        lastWheelDir_ = dir;
+        lastWheelTickMs_ = ::GetTickCount64();
+        pendingOppCount_ = 0;
+        return true;
+    }
+    const unsigned long long nowMs = ::GetTickCount64();
+    if (lastWheelDir_ != 0 && dir != lastWheelDir_ && (nowMs - lastWheelTickMs_) <= kBounceWindowMs) {
+        ++pendingOppCount_;
+        if (pendingOppCount_ < 2) {
+            return false;
+        }
+    }
+    lastWheelDir_ = dir;
+    lastWheelTickMs_ = nowMs;
+    pendingOppCount_ = 0;
+    return true;
+}
 
 float SmoothScrollController::SnapToDevicePixel(float dip, float dpiScale) noexcept {
     const float s = (dpiScale > 0.25f) ? dpiScale : 1.0f;
@@ -21,8 +55,12 @@ float SmoothScrollController::SnapToDevicePixel(float dip, float dpiScale) noexc
 
 float SmoothScrollController::SnappedY(float dpiScale) const noexcept {
     // Sub-pixel scroll while animating eliminates 1px/0px stair-step jitter at slow wheel speeds.
-    // Snap cleanly to physical pixel only once settled.
-    return animating_ ? currentY_ : SnapToDevicePixel(currentY_, dpiScale);
+    // On settle, avoid a visible 0.5px jump when targetY_ does not land near a physical pixel.
+    if (animating_) {
+        return currentY_;
+    }
+    const float snapped = SnapToDevicePixel(currentY_, dpiScale);
+    return (std::fabs(snapped - currentY_) <= 0.05f) ? snapped : currentY_;
 }
 
 bool SmoothScrollController::IsReducedMotionEnabled() noexcept {
@@ -67,19 +105,9 @@ void SmoothScrollController::OnWheelDelta(float rawDelta) noexcept {
         return;
     }
 
-    // Encoder bounce filter: ignore a single opposing tick within 55ms
-    // (real direction reversal passes after >55ms or 2 consecutive opposing ticks).
-    const unsigned long long nowMs = ::GetTickCount64();
-    const int dir = (rawDelta > 0.0f) ? 1 : -1;
-    if (lastWheelDir_ != 0 && dir != lastWheelDir_ && (nowMs - lastWheelTickMs_) <= 55ull) {
-        ++pendingOppCount_;
-        if (pendingOppCount_ < 2) {
-            return;
-        }
+    if (!AcceptWheelDirection((rawDelta > 0.0f) ? 1 : -1)) {
+        return;
     }
-    lastWheelDir_ = dir;
-    lastWheelTickMs_ = nowMs;
-    pendingOppCount_ = 0;
 
     // Clear fractional accumulator immediately on direction reversal so opposing motion has zero lag.
     if (wheelDeltaAccum_ * rawDelta < 0.0f) {
@@ -95,7 +123,7 @@ void SmoothScrollController::OnWheelDelta(float rawDelta) noexcept {
 
     const float notches = wheelDeltaAccum_ / 120.0f;
     wheelDeltaAccum_ = 0.0f;
-    OnWheelNotches(notches);
+    ApplyScrollNotches(notches);
 }
 
 void SmoothScrollController::OnWheelNotches(float notches) noexcept {
@@ -109,7 +137,13 @@ void SmoothScrollController::OnWheelNotches(float notches) noexcept {
     if (!std::isfinite(notches) || notches == 0.0f) {
         return;
     }
+    if (!AcceptWheelDirection((notches > 0.0f) ? 1 : -1)) {
+        return;
+    }
+    ApplyScrollNotches(notches);
+}
 
+void SmoothScrollController::ApplyScrollNotches(float notches) noexcept {
     const float deltaY = -notches * stepPerNotch_;
 
     // Instant direction-reversal cancellation: stop opposing momentum in 0ms

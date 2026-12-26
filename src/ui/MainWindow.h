@@ -67,6 +67,7 @@
 #include "engine/TweakEngine.h"
 #include "engine/VoltHybridVssEngine.h"
 #include "ui/AccountWidget.h"
+#include "ui/AssistantPopup.h"
 #include "ui/LegacyRiskyModal.h"
 #include "ui/BottomDock.h"
 #include "ui/BrandAssets.h"
@@ -171,6 +172,9 @@ public:
     static constexpr UINT kWmDownloadDone            = WM_APP + 32;
     static constexpr UINT kWmDriverBackupState       = WM_APP + 33;
     static constexpr UINT kWmDuplicateFinderState    = WM_APP + 34;
+    static constexpr UINT kWmAppOptToast             = WM_APP + 35;
+    static constexpr UINT kWmFeedbackDone            = WM_APP + 36;
+    static constexpr UINT kWmFileSafetyDone          = WM_APP + 37;
 
     enum class AppStage : int {
         Splash  = 0,
@@ -282,7 +286,17 @@ private:
         FixStartup          = 12,
         LoadDeepTweaks      = 13,
         ToggleDeepTweak     = 14,
-        ForceRestartHung    = 15
+        ForceRestartHung    = 15,
+        PurgeAndroidRam     = 16,
+        RunRecommended      = 22,
+        RestoreRecommended  = 23,
+        SetPointerSpeed     = 24,
+        SetResDpiPreset     = 25,
+        RunMaintenance      = 26,
+        SetStrictBgCap      = 27,
+        ReadConf            = 29,
+        ApplyConf           = 30,
+        RestoreConfOrig     = 31
     };
 
     struct EmuRequest {
@@ -302,6 +316,12 @@ private:
         std::wstring                     exePathOverride;
         bool                             adbConnected = false;
         EmulatorDeviceProfile            deviceProfile{};
+        std::wstring                     remotePath;
+        bool                             allowSensitiveOverride = false;
+        int                              intParam1    = 0;
+        int                              intParam2    = 0;
+        bool                             boolParam1   = false;
+        bool                             boolParam2   = false;
     };
 
     struct EmuProgressEvent {
@@ -330,6 +350,8 @@ private:
         bool                               hasDeepTweaks          = false;
         bool                               deepTweaksAdbConnected = false;
         bool                               deepTweaksHasRoot      = false;
+        BlueStacksConfSettings             confSettings{};
+        bool                               hasConfSettings        = false;
     };
 
     enum class TurboRequestKind : int {
@@ -804,6 +826,10 @@ private:
     bool IsActiveModalOpen() const noexcept;
     UiCursor ResolveCurrentCursor() const noexcept;
     int HitTestWinControl(float dipX, float dipY) const noexcept;
+    void RequestRestartElevated();
+    bool RequireAdminOrToast();
+    void EnqueueInspectFileSafety();
+    void EnqueueDefenderQuickScan(const std::wstring& filePath);
     float ToDip(int px) const noexcept;
 
     // Strictly-gated Home Live Telemetry timer (0.0000% CPU when hidden/unfocused/off Tab 0)
@@ -862,7 +888,19 @@ private:
         std::wstring displayLabel,
         bool targetEnable,
         bool isSystem,
-        std::vector<AndroidServiceEntry> groupServices = {});
+        std::vector<AndroidServiceEntry> groupServices = {},
+        bool allowSensitiveOverride = false);
+    void EnqueueEmuDeepExtraOp(
+        EmuRequestKind kind,
+        EmulatorBrand brand,
+        std::wstring instanceId,
+        int port,
+        int intParam1 = 0,
+        int intParam2 = 0,
+        bool boolParam1 = false,
+        bool boolParam2 = false,
+        std::wstring strParam = L"",
+        std::vector<AndroidPackageEntry> scannedPkgs = {});
     void EnqueueEmuDeepTweakToggle(
         EmulatorBrand brand,
         std::wstring instanceId,
@@ -1179,14 +1217,17 @@ private:
     float                             brandShortW_   = 40.0f;
     float                             brandAccentW_  = 48.0f;
     float                             brandVerPillW_ = 42.0f;
+    float                             adminBtnW_     = 156.0f;
 
-    // Navigation, custom 2-button titlebar controls (0=min, 1=close), crystal-white floating dock, and top-right spinner toast
+    // Navigation, custom titlebar controls (0=min, 1=close, 2=elevate pill when !isElevated_), dock, and toast
     int                        activeTab_        = 0;
-    int                        hoveredWinBtn_    = -1; // 0=min, 1=close
+    bool                       isElevated_       = false;
+    int                        hoveredWinBtn_    = -1; // 0=min, 1=close, 2=run as admin
     int                        pressedWinBtn_    = -1;
     float                      closeHoverT_      = 0.0f;
     float                      closeHoverTarget_ = 0.0f;
     std::array<D2D1_RECT_F, 2> winBtnRects_{};
+    D2D1_RECT_F                adminBtnRect_{};
     BottomDock                 bottomDock_;
     DeepCleanerModal           deepCleanerModal_;
     LegalModal                 legalModal_;
@@ -1397,9 +1438,12 @@ private:
     std::deque<AuthOpResult>        pendingOAuthResults_;
     bool                            authBusy_               = false;
     AccountWidget                   accountWidget_;
+    AssistantPopup                  assistantPopup_;
     LegacyRiskyModal                legacyRiskyModal_;
     bool                            sparkleTimerRunning_    = false;
+    bool                            lowSpecVisuals_         = false;
     float                           sparklePhase_           = 0.0f;
+    std::atomic<bool>               autoPilotEnabledAtomic_{false};
 
     // Phase 45 VOLT + VSS Hybrid Restore UI state
     std::vector<HybridRestorePoint> cachedHybridPoints_;
@@ -1513,6 +1557,8 @@ private:
     std::thread                     diagSpeakerThread_;
     std::thread                     diagDiskThread_;
     std::thread                     diagThermalThread_;
+    std::atomic<bool>               fileSafetyBusy_{false};
+    std::thread                     fileSafetyThread_;
 
     // Wave 53 Multi-View Visual Verification Capture Mode (--capture-wave53-views=<dir> ONLY)
     std::wstring                    wave53CaptureDir_;

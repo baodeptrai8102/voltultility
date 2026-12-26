@@ -46,6 +46,7 @@ struct HyperCoreSubViewCallbacks {
     std::function<void(const DeepKernelSelection& sel)> onApplySelection;
     std::function<void()> onRollbackAll;
     std::function<void(const std::wstring& reason)> onLockedNotice;
+    std::function<void(const std::wstring& msg)> onInfoNotice;
 };
 
 // Wave 54 (v3.2) HyperCore — Clean 3-Tier Redesign (Direct2D Aero-Tech Light UI):
@@ -132,7 +133,7 @@ public:
     bool NeedsAnimation() const noexcept override;
 
 private:
-    static constexpr int kPurposeOptionCount = 6;
+    static constexpr int kPurposeOptionCount = 7;
     static constexpr int kOverflowItemCount  = 3;
 
     enum class AlertKind : int {
@@ -180,6 +181,9 @@ private:
         ItemToggle,
         ItemHoldBtn,
         BiosRebootBtn,
+        SecOptInBatchBtn,
+        SecRestoreAllBtn,
+        SecOpenWinSecBtn,
         WipeDivider,
         BtnRunBenchmark,
         BtnRunFps30s,
@@ -265,6 +269,9 @@ private:
         D2D1_RECT_F listFadeRect{};
         D2D1_RECT_F contextCardRect{};
         D2D1_RECT_F biosBtnRect{};
+        D2D1_RECT_F secOptInBtnRect{};
+        D2D1_RECT_F secRestoreBtnRect{};
+        D2D1_RECT_F secOpenWinSecBtnRect{};
         std::vector<ItemRowLayout> itemRows;
 
         // Sub-tab 1: Kết quả & Đo (Full-width scrollable)
@@ -434,6 +441,8 @@ private:
     // Floating popups & 2-click safety confirm inside overflow menu
     PopupKind openPopup_ = PopupKind::None;
     int overflowConfirmArmedIdx_ = -1; // 1 = PeelHyperCore, 2 = RestoreAllOriginal
+    bool secBatchArmed_ = false;
+    bool secRestoreArmed_ = false;
 
     // Interaction state
     D2D1_RECT_F lastBounds_{};
@@ -495,7 +504,7 @@ private:
     IDWriteTextFormat* fmtBadge_ = nullptr;      // 11px SemiBold
 
     // Cached device-dependent brushes (ZERO per-frame brush creation!)
-    ID2D1HwndRenderTarget* cachedRt_ = nullptr;
+    ID2D1RenderTarget* cachedRt_ = nullptr;
     ID2D1LinearGradientBrush* brApplyPrimary_ = nullptr;
     ID2D1LinearGradientBrush* brApplyPrimaryHover_ = nullptr;
     ID2D1LinearGradientBrush* brToggleOn_ = nullptr;

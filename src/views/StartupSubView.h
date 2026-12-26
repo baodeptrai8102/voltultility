@@ -214,7 +214,7 @@ private:
 
     // Cached device-independent D2D / DWrite helpers (ZERO per-frame allocations)
     ID2D1Factory* cachedFactory_ = nullptr;
-    ID2D1HwndRenderTarget* cachedRt_ = nullptr;
+    ID2D1RenderTarget* cachedRt_ = nullptr;
     ID2D1StrokeStyle* cachedRoundStroke_ = nullptr;
     IDWriteFactory* cachedDw_ = nullptr;
     IDWriteInlineObject* cachedEllipsisSign_ = nullptr;

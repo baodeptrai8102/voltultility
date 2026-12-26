@@ -3,7 +3,7 @@
 #include "SetupResource.h"
 #include "core/AppVersion.h"
 
-1 24 "../resources/app.manifest"
+1 24 "setup.manifest"
 IDI_SETUP_ICON ICON "../assets/volt.ico"
 IDR_VOLT_EXE_PAYLOAD RCDATA "../release/SoraUtility.exe"
 IDR_AUTH_CONFIG_JSON RCDATA "default_auth_config.json"
@@ -27,12 +27,12 @@ BEGIN
         BLOCK "040904b0"
         BEGIN
             VALUE "CompanyName", "Sora Utility\0"
-            VALUE "FileDescription", "Sora Utility v3.3 Setup — Native C++20 Installer\0"
+            VALUE "FileDescription", "Sora Utility v3.3.5 Setup — Native C++20 Installer\0"
             VALUE "FileVersion", VOLT_VERSION_FULL_RC_STR
             VALUE "InternalName", "SoraUtility_Setup\0"
             VALUE "LegalCopyright", "Copyright (C) 2026 Sora Utility\0"
             VALUE "OriginalFilename", "SoraUtility_Setup.exe\0"
-            VALUE "ProductName", "Sora Utility v3.3\0"
+            VALUE "ProductName", "Sora Utility\0"
             VALUE "ProductVersion", VOLT_VERSION_FULL_RC_STR
         END
     END

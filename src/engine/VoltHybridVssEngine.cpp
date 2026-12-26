@@ -28,6 +28,7 @@
 #include "core/HardwareProfileDetector.h"
 #include "core/SafetyWhitelist.h"
 #include "core/Win32Guards.h"
+#include "core/WinCompat.h"
 #include "engine/RestorePointManager.h"
 #include "engine/ToolRunner.h"
 
@@ -2535,13 +2536,15 @@ bool CaptureSubsystem8KernelMisc(const std::wstring& outPath) {
     ToolRunner::RunSilent(fsutil, L"behavior query MftZone", 5000, &fsMftZone, nullptr, &gHybridCancel);
 
     std::string mmAgentOut;
-    ToolRunner::RunSilent(
-        GetSystem32Tool(L"WindowsPowerShell\\v1.0\\powershell.exe"),
-        L"-NoProfile -NonInteractive -WindowStyle Hidden -Command \"$m=Get-MMAgent; Write-Output ('MC='+$m.MemoryCompression+';PC='+$m.PageCombining)\"",
-        7000,
-        &mmAgentOut,
-        nullptr,
-        &gHybridCancel);
+    if (compat::GetWindowsVersionQuick().major >= 10u) {
+        ToolRunner::RunSilent(
+            GetSystem32Tool(L"WindowsPowerShell\\v1.0\\powershell.exe"),
+            L"-NoProfile -NonInteractive -WindowStyle Hidden -Command \"$m=Get-MMAgent; Write-Output ('MC='+$m.MemoryCompression+';PC='+$m.PageCombining)\"",
+            7000,
+            &mmAgentOut,
+            nullptr,
+            &gHybridCancel);
+    }
 
     std::wstring cfgDir = BackupManager::Instance().GetConfigDir();
     if (!cfgDir.empty() && cfgDir.back() != L'\\') {
@@ -2959,13 +2962,7 @@ std::string EnsureRestorePrerequisitesHealed() {
     DWORD shadowExit = 1;
     ToolRunner::RunSilent(vssadmin, L"list shadowstorage /for=C:", 8000, &shadowOut, &shadowExit, &gHybridCancel);
     if (shadowExit != 0 || shadowOut.empty()) {
-        ToolRunner::RunSilent(
-            GetSystem32Tool(L"WindowsPowerShell\\v1.0\\powershell.exe"),
-            L"-NoProfile -NonInteractive -WindowStyle Hidden -Command \"Enable-ComputerRestore -Drive 'C:\\' -ErrorAction SilentlyContinue\"",
-            12000,
-            nullptr,
-            nullptr,
-            &gHybridCancel);
+        (void)RestorePointManager::EnableSystemRestoreCSync("hybrid_vss_self_heal");
         ToolRunner::RunSilent(
             vssadmin,
             L"resize shadowstorage /for=C: /on=C: /maxsize=5%",
@@ -2999,9 +2996,9 @@ bool TryCreateWindowsVssLayer2Once(const std::wstring& customName, uint32_t& out
 
     std::wstring cleanName = RestorePointManager::SanitizeNoDiacritics(customName, 48);
     if (cleanName.empty()) {
-        cleanName = L"VOLT_Backup";
+        cleanName = L"Sora_Backup";
     }
-    const std::wstring desc = L"[VOLT] " + cleanName;
+    const std::wstring desc = L"[Sora] " + cleanName;
 
     LocalRestorePointInfoW rpInfo{};
     rpInfo.dwEventType = kSrBeginSystemChange;

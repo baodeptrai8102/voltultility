@@ -160,7 +160,7 @@ private:
     HitResult pressed_{};
 
     // Cached D2D / DWrite device resources (ZERO per-frame allocations)
-    ID2D1HwndRenderTarget* cachedRt_ = nullptr;
+    ID2D1RenderTarget* cachedRt_ = nullptr;
     ID2D1StrokeStyle* roundStroke_ = nullptr;
     ID2D1PathGeometry* refreshArrowGeo_ = nullptr;
     ID2D1PathGeometry* folderIconGeo_ = nullptr;

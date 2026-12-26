@@ -25,7 +25,6 @@ struct DeepKernelSelection {
     bool subDisableSpooler = false;          // Default OFF (opt-in)
     bool subDisableWindowsUpdate = false;    // Default OFF (opt-in)
     bool mod3SecurityStrip = false;          // Default OFF in Basic/Medium; enabled in High or manually
-    bool subDefenderPolicy = false;          // Default OFF (honest TamperProtection check!)
     bool subDisableHypervisor = false;       // Default OFF (opt-in; warns if Hyper-V/WSL/Docker detected)
     bool mod4MaxCpu = true;
     bool mod5MaxGpu = true;
@@ -37,11 +36,10 @@ struct DeepKernelSelection {
     static DeepKernelSelection ForTier(DeepKernelTier t) noexcept {
         DeepKernelSelection s{};
         s.tier = t;
-        // All 7 risky/opt-in sub-options stay strictly FALSE by default across every tier
+        // All 6 risky/opt-in sub-options stay strictly FALSE by default across every tier
         s.subRemoveOneDrive = false;
         s.subDisableSpooler = false;
         s.subDisableWindowsUpdate = false;
-        s.subDefenderPolicy = false;
         s.subDisableHypervisor = false;
         s.subDisableHibernation = false;
         s.subDesktopLanNicTuning = false;
@@ -69,7 +67,6 @@ struct DeepKernelSelection {
 struct DeepKernelStatus {
     bool active = false;
     bool hasBackup = false;
-    bool tamperProtectionActive = false;
     uint32_t processCountBaseline = 0;
     uint32_t processCountCurrent = 0;
     std::wstring gpuVendorLabel;             // e.g. L"Intel UHD / Iris", L"NVIDIA GeForce", L"AMD Radeon"
@@ -88,7 +85,6 @@ struct DeepKernelStatus {
 struct DeepKernelOpResult {
     bool ok = false;
     bool needsReboot = false;
-    bool tamperProtectionNotice = false;
     DeepKernelStatus status{};
     std::wstring summary;
     std::wstring errorDetail;

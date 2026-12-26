@@ -71,6 +71,18 @@ struct UpdateDownloadProgress {
     std::wstring errorDetail;
 };
 
+struct FileSafetyEntry {
+    std::wstring displayName;
+    std::wstring filePath;
+    bool exists = false;
+    std::wstring versionStr;
+    uint64_t sizeBytes = 0;
+    std::wstring modifiedTimeStr;
+    std::string sha256Hex;
+    bool isSigned = false;
+    std::wstring signatureStatusText;
+};
+
 struct SemVer {
     int major = 0;
     int minor = 0;
@@ -96,6 +108,14 @@ public:
     static int CompareSemVer(const std::string& a, const std::string& b) noexcept;
     static bool IsAllowedDownloadUrl(const std::string& url) noexcept;
 
+    static std::string ComputeFileSha256Hex(const std::wstring& filePath);
+    static FileSafetyEntry InspectBinarySafetySync(const std::wstring& filePath,
+                                                   const std::wstring& displayName);
+    static std::vector<FileSafetyEntry> InspectAppBinariesSafetySync();
+    static bool RunDefenderQuickScanSync(const std::wstring& filePath,
+                                         std::wstring& outSummary,
+                                         const std::atomic<bool>* cancelFlag = nullptr);
+
     static std::vector<std::wstring> ParseChangelogFromMarkdown(const std::string& body);
     static std::wstring SanitizeChangelogLine(const std::wstring& line);
 
@@ -109,11 +129,13 @@ public:
     void CancelActive() noexcept;
     void JoinAll() noexcept;
 
-    static std::string BuildApplyBatchScript(const std::wstring& curExePath,
-                                             const std::wstring& downloadedPath,
-                                             const std::wstring& updateDir,
-                                             uint32_t curPid,
-                                             const std::string& newVersion);
+    static bool PerformNativeApplyUpdateSync(const std::wstring& newExePath,
+                                             const std::wstring& targetExePath,
+                                             const std::string& newVersion,
+                                             uint32_t parentPid = 0,
+                                             std::wstring* outError = nullptr);
+
+    static void CleanupOldUpdateFilesBestEffort() noexcept;
 
     static bool ApplyUpdateAndRestart(const UpdateReleaseInfo& info,
                                       const std::wstring& downloadedPath,

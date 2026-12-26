@@ -74,7 +74,7 @@ public:
     ToastManager(const ToastManager&) = delete;
     ToastManager& operator=(const ToastManager&) = delete;
 
-    bool EnsureResources(ID2D1Factory* factory, ID2D1HwndRenderTarget* rt) noexcept;
+    bool EnsureResources(ID2D1Factory* factory, ID2D1RenderTarget* rt) noexcept;
     void DiscardResources() noexcept;
 
     void ShowLoading(uint64_t reqId, std::wstring title, std::wstring subtitle = L"");
@@ -204,7 +204,7 @@ private:
 
     // Cached device-independent D2D / DWrite resources (ZERO per-frame Create* calls during Render!)
     ID2D1Factory*          cachedFactory_       = nullptr;
-    ID2D1HwndRenderTarget* cachedRt_            = nullptr;
+    ID2D1RenderTarget* cachedRt_            = nullptr;
     ID2D1StrokeStyle*      cachedRoundStroke_   = nullptr;
     ID2D1PathGeometry*     cachedSpinnerArcGeo_ = nullptr;
     ID2D1PathGeometry*     cachedCheckGeo_      = nullptr;

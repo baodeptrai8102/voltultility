@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <winhttp.h>
 #include <shlobj.h>
+#include "core/WinCompat.h"
 
 #include <algorithm>
 #include <array>
@@ -434,7 +435,16 @@ HINTERNET OpenDownloadSession() {
         WINHTTP_NO_PROXY_NAME,
         WINHTTP_NO_PROXY_BYPASS,
         0);
+    if (!hSession) {
+        hSession = ::WinHttpOpen(
+            kBrowserUserAgent,
+            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+            WINHTTP_NO_PROXY_NAME,
+            WINHTTP_NO_PROXY_BYPASS,
+            0);
+    }
     if (!hSession) return nullptr;
+    (void)compat::EnableWinHttpTls12Safe(hSession);
     DWORD http2 = WINHTTP_PROTOCOL_FLAG_HTTP2;
     ::WinHttpSetOption(hSession, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, &http2, sizeof(http2));
     DWORD maxConns = 16;

@@ -57,6 +57,7 @@ enum class HyperCorePreset : int {
     WorkStream = 4,
     Office = 5,
     DesktopPc = 6,
+    LowSpecLegacy = 7,
 };
 
 enum class HyperCoreItemLiveState : int {
@@ -215,7 +216,6 @@ struct HyperCoreApplyResult {
     int driftedTotal = 0;
     int driftedRestored = 0;
     bool needsReboot = false;
-    bool tamperProtectionNotice = false;
     std::wstring summary;
     std::wstring errorDetail;
     std::vector<std::string> itemLogs;

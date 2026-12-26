@@ -202,8 +202,8 @@ static constexpr std::array<std::string_view, 20> kPopularGameRules = {
     "com.vng.speedvn",
 };
 
-// Tier 1 SafeBloatAd packages (14 verified boot-safe non-whitelist bloatware — ZERO overlap with IsEmulatorBootProtected!)
-static constexpr std::array<std::string_view, 14> kSafeBloatAdRules = {
+// Tier 1 SafeBloatAd packages (verified boot-safe non-whitelist bloat/telemetry/unused apps — ZERO overlap with boot-critical packages!)
+static constexpr std::array<std::string_view, 40> kSafeBloatAdRules = {
     "com.android.printspooler",
     "com.android.bips",
     "com.android.dreams.basic",
@@ -212,12 +212,38 @@ static constexpr std::array<std::string_view, 14> kSafeBloatAdRules = {
     "com.android.bookmarkprovider",
     "com.google.android.feedback",
     "com.android.providers.partnerbookmarks",
+    "com.android.providers.calendar",
     "com.android.stk",
     "com.android.egg",
     "com.android.calllogbackup",
     "com.android.htmlviewer",
     "com.android.wallpaperbackup",
     "com.android.printservice.recommendation",
+    "com.google.android.printservice.recommendation",
+    "com.android.carrierconfig",
+    "com.android.cellbroadcastreceiver",
+    "com.android.contacts",
+    "com.google.android.syncadapters.contacts",
+    "com.google.android.syncadapters.calendar",
+    "com.android.gallery3d",
+    "com.android.camera2",
+    "com.android.music",
+    "com.android.traceur",
+    "com.android.managedprovisioning",
+    "com.android.onetimeinitializer",
+    "com.google.android.onetimeinitializer",
+    "com.android.simappdialog",
+    "com.android.companiondevicemanager",
+    "com.android.soundrecorder",
+    "com.android.backupconfirm",
+    "com.android.sharedstoragebackup",
+    "com.android.cts.priv.ctsshim",
+    "com.android.cts.ctsshim",
+    "com.android.pacprocessor",
+    "com.google.android.partnersetup",
+    "com.google.android.backuptransport",
+    "com.google.android.marvin.talkback",
+    "com.google.android.tts",
 };
 
 bool EnsureDirRecursive(const std::wstring& dirPath) {
@@ -781,8 +807,9 @@ bool EmulatorSafetyGuard::IsEmulatorBootProtected(const std::string& pkg) noexce
     if (sv.empty()) {
         return true; // Fail closed on empty package name
     }
-    // Explicit non-boot browser partner bookmarks carve-out (verified boot-safe bloatware; zero overlap)
-    if (EqualsIgnoreCaseAscii(sv, "com.android.providers.partnerbookmarks")) {
+    // Explicit non-boot carve-outs (verified boot-safe bloatware; keeps settings/media/downloads locked)
+    if (EqualsIgnoreCaseAscii(sv, "com.android.providers.partnerbookmarks") ||
+        EqualsIgnoreCaseAscii(sv, "com.android.providers.calendar")) {
         return false;
     }
     for (const auto rule : kCoreLockedRules) {
@@ -927,23 +954,49 @@ bool EmulatorSafetyGuard::IsServiceCoreProtected(const std::string& pkg,
 
 bool EmulatorSafetyGuard::IsServiceSafeAutoDisable(const std::string& pkg,
                                                    const std::string& fullServiceClass) noexcept {
-    if (IsServiceCoreProtected(pkg, fullServiceClass)) {
+    const std::string_view pkgView = TrimAscii(pkg);
+    const std::string_view svcView = TrimAscii(fullServiceClass);
+    if (pkgView.empty() || svcView.empty()) {
+        return false;
+    }
+    if (IsPopularGamePackage(pkg)) {
         return false;
     }
 
-    const std::string_view svcView = TrimAscii(fullServiceClass);
-    static constexpr std::array<std::string_view, 11> kSafeAutoDisableKeywords = {
+    // Never auto-disable auth/login/push/Play/security services
+    static constexpr std::array<std::string_view, 12> kProtectedServiceKeywords = {
+        "auth", "login", "signin", "account", "gcm", "fcm",
+        "playgames", "games", "droidguard", "credential", "security", "fido",
+    };
+    for (const auto kw : kProtectedServiceKeywords) {
+        if (ContainsIgnoreCaseAscii(svcView, kw)) {
+            return false;
+        }
+    }
+
+    // Safe debug/telemetry/sync services (including inside system packages such as TelephonyDebugService, ClearcutDebugDumpService, SyncJobService)
+    static constexpr std::array<std::string_view, 21> kSafeAutoDisableKeywords = {
         "clearcut",
         "analytics",
         "feedback",
         "wearable",
-        "cast",
+        "googlecast",
+        "castservice",
+        "cast_service",
+        "mediarouter",
         "nearby",
         "adid",
         "measurement",
         "reporting",
         "herrevad",
         "instantapps",
+        "telephonydebug",
+        "debugdump",
+        "syncjob",
+        "bugreport",
+        "crashreport",
+        "diagnostic",
+        "statsd",
     };
 
     for (const auto kw : kSafeAutoDisableKeywords) {
@@ -1387,8 +1440,9 @@ bool BlueStacksConfEditor::SavePortBackupAtomic(const EmulatorPortBackup& backup
     json.reserve(512 +
                  (backup.disabledPackages.size() + backup.restrictedPackages.size() +
                   backup.uninstalledPackages.size() + backup.disabledServices.size() +
-                  backup.enabledDeepTweaks.size()) * 48);
-    json.append("{\n  \"version\": 2,\n  \"brand\": ");
+                  backup.enabledDeepTweaks.size() + backup.origSettingsKv.size() +
+                  backup.manualDisabledPackages.size() + backup.lastRecommendedApplied.size()) * 48);
+    json.append("{\n  \"version\": 3,\n  \"brand\": ");
     AppendJsonStringEscaped(json, backup.brand.empty() ? "bluestacks5" : backup.brand);
     json.append(",\n  \"port\": ");
     json.append(std::to_string(backup.port));
@@ -1406,6 +1460,12 @@ bool BlueStacksConfEditor::SavePortBackupAtomic(const EmulatorPortBackup& backup
     AppendJsonStringArray(json, backup.disabledServices);
     json.append(",\n  \"enabledDeepTweaks\": ");
     AppendJsonStringArray(json, backup.enabledDeepTweaks);
+    json.append(",\n  \"origSettingsKv\": ");
+    AppendJsonStringArray(json, backup.origSettingsKv);
+    json.append(",\n  \"manualDisabledPackages\": ");
+    AppendJsonStringArray(json, backup.manualDisabledPackages);
+    json.append(",\n  \"lastRecommendedApplied\": ");
+    AppendJsonStringArray(json, backup.lastRecommendedApplied);
     json.append("\n}\n");
 
     const std::wstring path = GetPortBackupPath(backup.port);
@@ -1451,6 +1511,9 @@ bool BlueStacksConfEditor::LoadPortBackup(int port, EmulatorPortBackup& outBacku
     outBackup.uninstalledPackages = ParseStringArrayFromJsonContent(content, "uninstalledPackages");
     outBackup.disabledServices = ParseStringArrayFromJsonContent(content, "disabledServices");
     outBackup.enabledDeepTweaks = ParseStringArrayFromJsonContent(content, "enabledDeepTweaks");
+    outBackup.origSettingsKv = ParseStringArrayFromJsonContent(content, "origSettingsKv");
+    outBackup.manualDisabledPackages = ParseStringArrayFromJsonContent(content, "manualDisabledPackages");
+    outBackup.lastRecommendedApplied = ParseStringArrayFromJsonContent(content, "lastRecommendedApplied");
     return true;
 }
 

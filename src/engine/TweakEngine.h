@@ -50,6 +50,7 @@ public:
     bool WriteAuditLog() const;
     std::vector<PowerCfgGuidAuditEntry> AuditAllPowerCfgGuidsSync() const;
     static const std::vector<std::string>& GetBaseline267TweakIds();
+    static bool RunSecurityHelpersSelfTest(std::string& outError);
 
 private:
     void RegisterAllCatalogTweaksLocked();

@@ -286,7 +286,7 @@ private:
     std::function<void(const std::string& id, const std::wstring& title)> onRunRepair_;
 
     // Cached device-dependent D2D brushes (released in OnDiscardDeviceResources)
-    ID2D1HwndRenderTarget* cachedRt_ = nullptr;
+    ID2D1RenderTarget* cachedRt_ = nullptr;
     ID2D1LinearGradientBrush* brCardBg_ = nullptr;
     ID2D1LinearGradientBrush* brBtnIce_ = nullptr;
     ID2D1LinearGradientBrush* brBtnIceHover_ = nullptr;

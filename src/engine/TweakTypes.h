@@ -143,7 +143,6 @@ enum class ActionKind : int {
     GpuInterruptAffinity,
     LanAdvancedNicOff,
     AppHwAccelOff,
-    DefenderRealtimeOptIn,
     UsbHidEpmOff,
     AudioEnhancementsOff,
     OemBloatStrip,
@@ -168,6 +167,8 @@ enum class ActionKind : int {
     IntelBloatServicesSafe,
     ServiceDelayedAutoStart,
     BrowserMemorySaver,
+    IfeoGameCfgOff,
+    AuditPolicyMin,
 };
 
 struct TweakAction {
@@ -212,6 +213,10 @@ struct TweakDef {
     bool requiresConfirmRevert = false;
     bool requiresNetProbe = false;
     std::string addedInVersion = "baseline";
+    uint32_t minOsBuild = 0;
+    uint32_t maxOsBuild = 0;
+    int maxRamGbForAuto = 0;
+    bool lowSpecRecommended = false;
     std::vector<TweakAction> actions;
 };
 
@@ -233,6 +238,10 @@ struct TweakViewItem {
     bool requiresConfirmRevert = false;
     bool requiresNetProbe = false;
     std::string addedInVersion = "baseline";
+    uint32_t minOsBuild = 0;
+    uint32_t maxOsBuild = 0;
+    int maxRamGbForAuto = 0;
+    bool lowSpecRecommended = false;
     bool activeOutsideGate = false;
     bool warnLowRam = false;
     bool applicable = true;
@@ -258,10 +267,10 @@ struct TweakOpSummary {
     std::wstring toastMessage;
 };
 
-std::vector<TweakDef> BuildOverviewTweaks(); // 93 (88 baseline + 5 v3.1)
-std::vector<TweakDef> BuildHardwareTweaks(); // 75 (73 baseline + 2 v3.1)
+std::vector<TweakDef> BuildOverviewTweaks(); // 120
+std::vector<TweakDef> BuildHardwareTweaks(); // 90
 std::vector<TweakDef> BuildNetworkTweaks();  // 33
-std::vector<TweakDef> BuildAdvancedTweaks(); // 73
+std::vector<TweakDef> BuildAdvancedTweaks(); // 97
 
 void ApplyWave53ClassificationToList(std::vector<TweakDef>& list);
 

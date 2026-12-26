@@ -80,7 +80,7 @@ struct ModuleMeta {
 
 // All 20 reversible modules indexed 0..19 matching TurboOptions::GetModuleEnabled(idx)
 // Plain natural Vietnamese ONLY — ZERO exposed raw paths, Registry keys, GUIDs, or abbreviations!
-constexpr std::array<ModuleMeta, 20> kModuleMeta = {{
+constexpr std::array<ModuleMeta, 21> kModuleMeta = {{
     {"od_mod_01",
      L"Xả bộ nhớ RAM",
      L"Giải phóng bộ nhớ đệm đang chờ để trò chơi có thêm RAM trống.",
@@ -181,6 +181,11 @@ constexpr std::array<ModuleMeta, 20> kModuleMeta = {{
      L"Tự hạ mức điện năng khi laptop chuyển sang chạy bằng pin.",
      L"Khi phát hiện rút nguồn sạc, tự động giảm mức tiêu thụ điện để bảo vệ pin và giữ máy mát mẻ ổn định.",
      ModRisk::Safe},
+    {"od_mod_21",
+     L"Tạm giảm tải bảo mật trong phiên",
+     L"Mặc định TẮT (Opt-in). Tạm tắt kiểm tra web SmartScreen (HKCU) & dừng nhẹ wscsvc; tự hoàn tác 100% khi tắt.",
+     L"Chỉ dùng khi hiểu rõ rủi ro bảo mật và mạng công cộng. Tự sao lưu & hoàn tác 100% khi tắt Overdrive hoặc mất điện. Không can thiệp Windows Defender, lịch quét hay SecurityHealthService.",
+     ModRisk::High},
 }};
 
 struct ModuleGroupDef {
@@ -193,7 +198,7 @@ struct ModuleGroupDef {
 constexpr int kGroupMemCpuIndices[]  = {0, 15, 7, 2, 3, 12};
 constexpr int kGroupSysSvcIndices[]  = {1, 4, 10, 11, 13, 9};
 constexpr int kGroupNetGpuIndices[]  = {5, 17, 6, 14};
-constexpr int kGroupGuardIndices[]   = {16, 19, 8, 18};
+constexpr int kGroupGuardIndices[]   = {16, 19, 8, 18, 20};
 
 constexpr std::array<ModuleGroupDef, 4> kModuleGroups = {{
     {L"Bộ nhớ & CPU",         kGroupMemCpuIndices, std::size(kGroupMemCpuIndices)},
@@ -679,6 +684,15 @@ ID2D1PathGeometry* BuildModuleIconGeometry(ID2D1Factory* factory, int modIdx) no
         AddLine(sink.ptr, -3.6f, -1.4f, -3.6f, 1.4f);
         AddLine(sink.ptr, -0.8f, -1.4f, -0.8f, 1.4f);
         AddLine(sink.ptr, 2.0f, -1.4f, 2.0f, 1.4f);
+        break;
+    case 20:
+        sink.ptr->BeginFigure(D2D1::Point2F(0.0f, -6.0f), D2D1_FIGURE_BEGIN_HOLLOW);
+        sink.ptr->AddLine(D2D1::Point2F(5.0f, -3.6f));
+        sink.ptr->AddLine(D2D1::Point2F(4.6f, 1.6f));
+        sink.ptr->AddLine(D2D1::Point2F(0.0f, 6.0f));
+        sink.ptr->AddLine(D2D1::Point2F(-4.6f, 1.6f));
+        sink.ptr->AddLine(D2D1::Point2F(-5.0f, -3.6f));
+        sink.ptr->EndFigure(D2D1_FIGURE_END_CLOSED);
         break;
     case 1:
         AddRect(sink.ptr, -4.4f, -5.2f, -1.2f, 5.2f);
@@ -1237,6 +1251,8 @@ std::wstring TurboView::BuildModuleMetricChip(int modIdx) const {
     case 19:
         if (metrics_.batterySaverStepped) return L"Bảo vệ pin";
         return isLaptop_ ? L"Laptop" : L"Sẵn sàng";
+    case 20:
+        return secReliefConfirmArmed_ ? L"Bấm lại để xác nhận" : L"Opt-in • Rủi ro";
     default:
         return L"";
     }
@@ -1286,6 +1302,9 @@ void TurboView::ToggleGroupExpanded(int groupIdx) noexcept {
 void TurboView::ToggleExpandModule(int modIdx) noexcept {
     if (modIdx < 0 || modIdx >= kModuleCount) {
         return;
+    }
+    if (modIdx != 20) {
+        secReliefConfirmArmed_ = false;
     }
     const bool instant = lastReducedMotion_ || SmoothScrollController::IsReducedMotionEnabled();
     if (expandedModIdx_ == modIdx) {
@@ -1390,7 +1409,9 @@ float TurboView::TargetReadyHoverBlend() const noexcept {
 }
 
 bool TurboView::HasContinuousRotation() const noexcept {
-    return status_.active || busy_ ||
+    // Only spin while actively transitioning (busy_). Once active, settle cleanly to static
+    // active ring so 2C/4T laptops & Intel UHD stay 100% stutter-free (0% GPU spin)!
+    return busy_ ||
            std::fabs(curOuterVelDeg_) > kVelSnapEps ||
            std::fabs(curInnerVelDeg_) > kVelSnapEps;
 }
@@ -3299,6 +3320,7 @@ bool TurboView::OnMouseUp(float x, float y, const D2D1_RECT_F& bounds) {
         break;
     case HitKind::ProfileSegment:
         if (!busy_ && wasPressed.index >= 0 && wasPressed.index < kProfileCount) {
+            secReliefConfirmArmed_ = false;
             const auto prof = static_cast<TurboProfile>(wasPressed.index);
             if (prof == TurboProfile::Custom) {
                 options_.profile = TurboProfile::Custom;
@@ -3320,6 +3342,12 @@ bool TurboView::OnMouseUp(float x, float y, const D2D1_RECT_F& bounds) {
         if (!busy_ && wasPressed.index >= 0 && wasPressed.index < kModuleCount && !IsModuleLocked(wasPressed.index)) {
             MarkModuleSeenIfNew(wasPressed.index);
             const bool nextOn = !options_.GetModuleEnabled(wasPressed.index);
+            if (wasPressed.index == 20 && nextOn && !secReliefConfirmArmed_) {
+                secReliefConfirmArmed_ = true;
+                expandedModIdx_ = 20;
+                break;
+            }
+            secReliefConfirmArmed_ = false;
             options_.SetModuleEnabled(wasPressed.index, nextOn);
             options_.profile = TurboProfile::Custom;
             SyncOptionToggleTargets(true);
@@ -3403,6 +3431,7 @@ bool TurboView::OnKeyDown(WPARAM vk) {
 void TurboView::OnDeactivate() {
     hover_ = {};
     pressed_ = {};
+    secReliefConfirmArmed_ = false;
     draggingScrollbar_ = false;
     rightScroll_.JumpTo(rightScroll_.CurrentY());
 }
@@ -3450,8 +3479,8 @@ bool TurboView::UpdateAnimation(float dtSeconds) {
         any = true;
     }
 
-    const float targetOuterVel = busy_ ? kBusyOuterVelDeg : (status_.active ? kActiveOuterVelDeg : 0.0f);
-    const float targetInnerVel = busy_ ? kBusyInnerVelDeg : (status_.active ? kActiveInnerVelDeg : 0.0f);
+    const float targetOuterVel = busy_ ? kBusyOuterVelDeg : 0.0f;
+    const float targetInnerVel = busy_ ? kBusyInnerVelDeg : 0.0f;
     const float blendK = 1.0f - std::exp(-kExpStateRate * dt);
     const float scaleK = 1.0f - std::exp(-kExpScaleRate * dt);
 

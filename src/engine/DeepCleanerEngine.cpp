@@ -483,8 +483,7 @@ std::vector<CleanTarget> BuildTargetsForItem(const std::string& id, const System
             AddUniqueDirTarget(targets, seenDirs, r.localAppData + L"\\Intel\\ShaderCache");
         }
     } else if (id == "app_browsers") {
-        // STRICT SAFETY: ONLY Cache / Cache\Cache_Data / Code Cache / GPUCache / Firefox cache2.
-        // NEVER touch Login Data, Bookmarks, Cookies, History, or Passwords here!
+        // Only clean regenerable browser cache folders.
         if (!r.localAppData.empty()) {
             const std::array<std::wstring, 4> chromiumUserDataRoots = {
                 r.localAppData + L"\\Google\\Chrome\\User Data",
@@ -567,7 +566,7 @@ std::vector<CleanTarget> BuildTargetsForItem(const std::string& id, const System
         AddWildcardTarget(targets, r.osDriveRoot + L"NVIDIA", L"*.log");
         AddWildcardTarget(targets, r.osDriveRoot + L"AMD", L"*.log");
     } else if (id == "acct_sessions") {
-        // Explicit opt-in ONLY: Browser Session Storage & Cookies + Discord Local Storage\leveldb.
+        // Safe regenerable Crashpad reports & Dawn/Shader GPU caches for browsers, Discord, and OBS.
         if (!r.localAppData.empty()) {
             const std::array<std::wstring, 4> chromiumUserDataRoots = {
                 r.localAppData + L"\\Google\\Chrome\\User Data",
@@ -576,21 +575,27 @@ std::vector<CleanTarget> BuildTargetsForItem(const std::string& id, const System
                 r.localAppData + L"\\CocCoc\\Browser\\User Data",
             };
             for (const std::wstring& root : chromiumUserDataRoots) {
+                AddUniqueDirTarget(targets, seenDirs, root + L"\\ShaderCache");
+                AddUniqueDirTarget(targets, seenDirs, root + L"\\GrShaderCache");
+                AddUniqueDirTarget(targets, seenDirs, root + L"\\Crashpad\\reports");
                 for (const std::wstring& prof : EnumChromiumProfileDirs(root)) {
-                    AddUniqueDirTarget(targets, seenDirs, prof + L"\\Session Storage");
-                    AddSingleFileTarget(targets, prof + L"\\Network\\Cookies");
-                    AddSingleFileTarget(targets, prof + L"\\Network\\Cookies-journal");
-                    AddSingleFileTarget(targets, prof + L"\\Cookies");
+                    AddUniqueDirTarget(targets, seenDirs, prof + L"\\DawnCache");
+                    AddUniqueDirTarget(targets, seenDirs, prof + L"\\DawnWebGPUCache");
+                    AddUniqueDirTarget(targets, seenDirs, prof + L"\\DawnGraphiteCache");
                 }
             }
         }
         if (!r.roamingAppData.empty()) {
-            const std::wstring ffProfiles = r.roamingAppData + L"\\Mozilla\\Firefox\\Profiles";
-            for (const std::wstring& prof : EnumImmediateSubDirs(ffProfiles)) {
-                AddSingleFileTarget(targets, prof + L"\\cookies.sqlite");
-                AddSingleFileTarget(targets, prof + L"\\cookies.sqlite-wal");
+            AddUniqueDirTarget(targets, seenDirs, r.roamingAppData + L"\\Mozilla\\Firefox\\Crash Reports\\pending");
+            const std::array<const wchar_t*, 3> discordDirs = {L"discord", L"discordptb", L"discordcanary"};
+            for (const wchar_t* d : discordDirs) {
+                const std::wstring base = r.roamingAppData + L"\\" + d;
+                AddUniqueDirTarget(targets, seenDirs, base + L"\\Crashpad\\reports");
+                AddUniqueDirTarget(targets, seenDirs, base + L"\\DawnCache");
+                AddUniqueDirTarget(targets, seenDirs, base + L"\\DawnWebGPUCache");
+                AddUniqueDirTarget(targets, seenDirs, base + L"\\DawnGraphiteCache");
             }
-            AddUniqueDirTarget(targets, seenDirs, r.roamingAppData + L"\\discord\\Local Storage\\leveldb");
+            AddUniqueDirTarget(targets, seenDirs, r.roamingAppData + L"\\obs-studio\\crashes");
         }
     }
 
@@ -967,13 +972,13 @@ std::vector<CleanItemSpec> DeepCleanerEngine::GetDefaultItems() {
         true, false, L"", 0, 0, true
     });
 
-    // Group 2: Dữ liệu tài khoản (1 item, defaultSelected = false, caution badge)
+    // Group 2: Bộ nhớ đệm & sự cố ứng dụng (1 item, defaultSelected = false)
     items.push_back({
         "acct_sessions",
-        L"Nhật ký và phiên tài khoản",
-        L"Cookie, phiên trình duyệt và dữ liệu phiên Discord (chỉ dọn khi bạn tự chọn).",
-        CleanCategoryGroup::AccountData,
-        false, true, L"Có thể đăng xuất ứng dụng", 0, 0, false
+        L"Báo cáo sự cố & đệm GPU ứng dụng",
+        L"Xóa báo cáo lỗi Crashpad và đệm đồ họa tạm của trình duyệt, Discord và OBS (không đụng tài khoản hay cookie).",
+        CleanCategoryGroup::AppCache,
+        false, false, L"", 0, 0, false
     });
 
     return items;

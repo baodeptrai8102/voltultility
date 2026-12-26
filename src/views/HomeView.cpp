@@ -22,24 +22,24 @@ void SafeRelease(T*& ptr) noexcept {
     }
 }
 
-// Restored Sora Utility Aero-Tech (Porcelain White x Ice Sky Blue x Electric Blue-Cyan)
-constexpr D2D1_COLOR_F kCardGradTop   = {1.0f, 1.0f, 1.0f, 1.0f};            // #FFFFFF
-constexpr D2D1_COLOR_F kCardGradBot   = {0.969f, 0.984f, 1.0f, 1.0f};        // #F7FBFF
-constexpr D2D1_COLOR_F kCardBorder    = {0.831f, 0.902f, 0.980f, 1.0f};      // #D4E6FA
-constexpr D2D1_COLOR_F kAccentBlue    = {0.145f, 0.388f, 0.922f, 1.0f};      // #2563EB
-constexpr D2D1_COLOR_F kAccentCyan    = {0.024f, 0.714f, 0.831f, 1.0f};      // #06B6D4
-constexpr D2D1_COLOR_F kAccentSky     = {0.055f, 0.647f, 0.914f, 1.0f};      // #0EA5E9
-constexpr D2D1_COLOR_F kAccentRoyal   = {0.231f, 0.510f, 0.965f, 1.0f};      // #3B82F6
-constexpr D2D1_COLOR_F kTextMain      = {0.059f, 0.090f, 0.165f, 1.0f};      // #0F172A
-constexpr D2D1_COLOR_F kTextSub       = {0.278f, 0.333f, 0.412f, 1.0f};      // #475569
-constexpr D2D1_COLOR_F kTextMuted     = {0.392f, 0.455f, 0.545f, 1.0f};      // #64748B
-constexpr D2D1_COLOR_F kSoftIceBg     = {0.937f, 0.965f, 1.0f, 1.0f};        // #EFF6FF
-constexpr D2D1_COLOR_F kSoftIceHover  = {0.878f, 0.941f, 1.0f, 1.0f};        // #E0F0FF
-constexpr D2D1_COLOR_F kSoftIceBorder = {0.749f, 0.859f, 0.996f, 1.0f};      // #BFDBFE
-constexpr D2D1_COLOR_F kTrackBg       = {0.886f, 0.933f, 0.976f, 1.0f};      // #E2EEF9
-constexpr D2D1_COLOR_F kWarnAmber     = {0.851f, 0.467f, 0.024f, 1.0f};      // #D97706
-constexpr D2D1_COLOR_F kCritRed       = {0.863f, 0.149f, 0.149f, 1.0f};      // #DC2626
-constexpr D2D1_COLOR_F kOkGreen       = {0.086f, 0.639f, 0.290f, 1.0f};      // #16A34A
+// Dynamic Theme aliases (zero hardcoded colors — follows Full App Theme Engine incl. Midnight Black)
+#define kCardGradTop   (Theme::BG_CARD_TOP)
+#define kCardGradBot   (Theme::BG_CARD_BOTTOM)
+#define kCardBorder    (Theme::BORDER_DEFAULT)
+#define kAccentBlue    (Theme::ACCENT_PRIMARY)
+#define kAccentCyan    (Theme::GetActiveTheme().isDark ? Theme::ACCENT_TEXT : Theme::HexColor(0x06B6D4))
+#define kAccentSky     (Theme::ACCENT_PRIMARY)
+#define kAccentRoyal   (Theme::ACCENT_PRIMARY)
+#define kTextMain      (Theme::TEXT_PRIMARY)
+#define kTextSub       (Theme::TEXT_SECONDARY)
+#define kTextMuted     (Theme::TEXT_MUTED)
+#define kSoftIceBg     (Theme::ACCENT_SOFT_BG)
+#define kSoftIceHover  (Theme::BG_SURFACE_HOVER)
+#define kSoftIceBorder (Theme::BORDER_ACTIVE)
+#define kTrackBg       (Theme::BG_SURFACE_SUBTLE)
+#define kWarnAmber     (Theme::STATUS_WARN)
+#define kCritRed       (Theme::STATUS_ERROR)
+#define kOkGreen       (Theme::STATUS_OK)
 
 constexpr float kPadX = 24.0f;
 constexpr float kPadTop = 14.0f;
@@ -424,10 +424,10 @@ void HomeView::EnsureCachedResources(const UiResources& ui) const noexcept {
         accentBrushes_[0] = makeLinBrush(kAccentBlue, kAccentCyan);
     }
     if (!accentBrushes_[1]) {
-        accentBrushes_[1] = makeLinBrush(Theme::HexColor(0x1E40AF), Theme::HexColor(0x0284C7));
+        accentBrushes_[1] = makeLinBrush(Theme::ACCENT_PRIMARY, Theme::ACCENT_HOVER);
     }
     if (!accentBrushes_[2]) {
-        accentBrushes_[2] = makeLinBrush(Theme::HexColor(0x1D4ED8), Theme::HexColor(0x0891B2));
+        accentBrushes_[2] = makeLinBrush(Theme::ACCENT_PRIMARY, Theme::DOCK_CIRCLE_TOP);
     }
     if (!roundStroke_ && ui.factory) {
         D2D1_STROKE_STYLE_PROPERTIES props = D2D1::StrokeStyleProperties();
@@ -686,7 +686,7 @@ void HomeView::DrawPrimaryGradBtn(const UiResources& ui,
         br->SetEndPoint(D2D1::Point2F(rect.right, rect.bottom));
         ui.rt->FillRoundedRectangle(D2D1::RoundedRect(rect, radius, radius), br);
     } else {
-        draw::FillRoundRect(ui, rect, radius, pressed ? Theme::HexColor(0x1D4ED8) : (hover ? Theme::HexColor(0x1E40AF) : kAccentBlue));
+        draw::FillRoundRect(ui, rect, radius, pressed ? Theme::ACCENT_HOVER : (hover ? Theme::ACCENT_HOVER : kAccentBlue));
     }
 }
 
@@ -881,7 +881,7 @@ void HomeView::RenderHeader(const UiResources& ui, const LayoutMetrics& m) const
     // Live telemetry toggle pill
     const bool hov = (hover_.kind == HitKind::LiveTogglePill);
     draw::FillRoundRect(ui, m.liveToggleRect, 13.0f,
-                        liveEnabled_ ? (hov ? kSoftIceHover : kSoftIceBg) : (hov ? Theme::HexColor(0xF1F5F9) : kCardGradTop));
+                        liveEnabled_ ? (hov ? kSoftIceHover : kSoftIceBg) : (hov ? Theme::BG_SURFACE_HOVER : kCardGradTop));
     draw::DrawRoundRect(ui, m.liveToggleRect, 13.0f,
                         liveEnabled_ ? kSoftIceBorder : kCardBorder, 1.0f);
     const float cy = (m.liveToggleRect.top + m.liveToggleRect.bottom) * 0.5f;
@@ -1089,7 +1089,7 @@ void HomeView::RenderTier2DrivesCard(const UiResources& ui, const LayoutMetrics&
         const bool selected = (towupper(info.letter) == towupper(selectedDrive_));
         const bool rowHov   = (hover_.kind == HitKind::DriveRow && hover_.index == i);
 
-        draw::FillRoundRect(ui, rr, 10.0f, selected ? kSoftIceBg : (rowHov ? Theme::HexColor(0xF8FBFF) : Theme::HexColor(0xF6FAFE)));
+        draw::FillRoundRect(ui, rr, 10.0f, selected ? kSoftIceBg : (rowHov ? Theme::BG_SURFACE_HOVER : Theme::BG_CARD_TINT));
         draw::DrawRoundRect(ui, rr, 10.0f, selected ? kSoftIceBorder : Theme::WithAlpha(kCardBorder, 0.85f), 1.0f);
 
         DrawDriveMiniIcon(ui, rr.left + 20.0f, rr.top + 21.0f, selected ? kAccentBlue : kTextSub, roundStroke_);
@@ -1147,7 +1147,7 @@ void HomeView::RenderTier2PowerCard(const UiResources& ui, const LayoutMetrics& 
         const bool isActive = (activeIdx == i);
         const bool hov = (hover_.kind == HitKind::PowerPlanRow && hover_.index == i);
 
-        draw::FillRoundRect(ui, rr, 10.0f, isActive ? kSoftIceBg : (hov ? Theme::HexColor(0xF6FAFE) : kCardGradTop));
+        draw::FillRoundRect(ui, rr, 10.0f, isActive ? kSoftIceBg : (hov ? Theme::BG_SURFACE_HOVER : kCardGradTop));
         draw::DrawRoundRect(ui, rr, 10.0f, isActive ? kAccentBlue : Theme::WithAlpha(kCardBorder, 0.90f), isActive ? 1.55f : 1.0f);
 
         if (isActive) {
@@ -1184,7 +1184,7 @@ void HomeView::RenderTier3Strip(const UiResources& ui, const LayoutMetrics& m) c
         const auto& btn = m.quickBtns[static_cast<size_t>(i)];
         const bool hov = (hover_.kind == HitKind::QuickActionBtn && hover_.index == i);
         const bool prs = (pressed_.kind == HitKind::QuickActionBtn && pressed_.index == i);
-        draw::FillRoundRect(ui, btn, 9.0f, prs ? kSoftIceHover : (hov ? kSoftIceBg : Theme::HexColor(0xF6FAFE)));
+        draw::FillRoundRect(ui, btn, 9.0f, prs ? kSoftIceHover : (hov ? kSoftIceBg : Theme::BG_CARD_TINT));
         draw::DrawRoundRect(ui, btn, 9.0f, hov ? kSoftIceBorder : Theme::WithAlpha(kCardBorder, 0.90f), 1.0f);
         const float cy = (btn.top + btn.bottom) * 0.5f;
         DrawMiniVectorIcon(ui, i, btn.left + 20.0f, cy, 7.5f, hov ? kAccentBlue : kTextSub, roundStroke_);
@@ -1267,7 +1267,7 @@ void HomeView::RenderTier3Strip(const UiResources& ui, const LayoutMetrics& m) c
     // 2. Discord
     {
         const bool hov = (hover_.kind == HitKind::LinkDiscord);
-        if (hov) draw::FillRoundRect(ui, m.linkDiscord, 7.0f, Theme::HexColor(0xEEF2FF));
+        if (hov) draw::FillRoundRect(ui, m.linkDiscord, 7.0f, Theme::BG_SURFACE_HOVER);
         const D2D1_COLOR_F iconCol = hov ? Theme::HexColor(0x4752C4) : Theme::HexColor(0x5865F2);
         drawDiscordClyde(m.linkDiscord.left + 14.0f, stripCy, iconCol);
         draw::DrawTextEllipsis(

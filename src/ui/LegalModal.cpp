@@ -43,8 +43,8 @@ const std::array<LegalSectionDef, 6>& GetTermsSections() {
         },
         {
             L"05",
-            L"Quyền chủ động với mô-đun gỡ lớp bảo mật (VBS / Spectre / Defender)",
-            L"Các tùy chọn giảm tải lớp bảo mật hệ thống trong HYPERCORE EXTREME (VBS/HVCI, Spectre/Meltdown, SmartScreen và chính sách Windows Defender) mặc định luôn ở trạng thái TẮT ở mức Cơ bản và Trung bình. Việc bật các mô-đun này hoàn toàn do người dùng tự quyết định (tôn trọng cơ chế Windows Tamper Protection, không vô hiệu hóa tường lửa BFE/MpsSvc) và có thể hoàn tác về nguyên bản bất cứ lúc nào."
+            L"Quyền chủ động với mô-đun gỡ lớp bảo mật (VBS / Spectre / SmartScreen)",
+            L"Các tùy chọn giảm tải lớp bảo mật hệ thống trong HYPERCORE EXTREME (VBS/HVCI, Spectre/Meltdown và SmartScreen) mặc định luôn ở trạng thái TẮT ở mức Cơ bản và Trung bình. Việc bật các mô-đun này hoàn toàn do người dùng tự quyết định (ứng dụng không can thiệp Windows Defender hay vô hiệu hóa tường lửa BFE/MpsSvc) và có thể hoàn tác về nguyên bản bất cứ lúc nào."
         },
         {
             L"06",

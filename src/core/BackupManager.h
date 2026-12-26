@@ -60,8 +60,9 @@ struct TurboPrefsRecord {
     bool gameQosDscp           = true;  // 18: Ưu tiên gói tin Game QoS DSCP 46
     bool etwFpsMonitor         = false; // 19: Đo FPS & Frametime ETW (chỉ khi game foreground)
     bool batteryUnplugGuard    = true;  // 20: Tự hạ mức điện năng khi rút sạc pin
+    bool tempSecurityRelief    = false; // 21: Tạm giảm tải bảo mật trong phiên (ALWAYS opt-in)
     int profile                = 3;     // 0=Game, 1=Emulator, 2=Livestream, 3=WorkStudy, 4=Custom
-    std::array<int, 20> intensities = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    std::array<int, 21> intensities = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     std::vector<std::wstring> freezeTargetExes;
 };
 
@@ -108,6 +109,10 @@ struct TurboSessionRecord {
     uint32_t origWifiPowerAc = 0;
     uint32_t origWifiPowerDc = 0;
     bool batteryGuardActive = false;
+    bool hasOrigSmartScreenWeb = false;
+    bool origSmartScreenWebExisted = false;
+    uint32_t origSmartScreenWebVal = 1;
+    std::vector<std::string> pausedSecurityServices;
     std::vector<std::string> pausedServices;
     std::vector<TurboFrozenPidEntry> frozenPids;
     std::vector<std::string> createdQosKeyNames;
@@ -123,9 +128,16 @@ struct AppSettingsRecord {
     bool warnRestorePointBeforeRisky = true;
     bool cleanReminderEnabled = true;
     uint64_t lastCleanedEpochSec = 0;
-    int themePresetId = 0;             // 0=IceSky,1=Mint,2=Lavender,3=Sakura,4=Cobalt,5=Amber,6=Custom
+    int themePresetId = 0;             // 0=SoraIce,1=MidnightBlack,2=ObsidianCarbon,3=DeepNavy,4=EmeraldDark,5=SakuraSoft,6=LavenderMist,7=Custom
+    uint32_t customBgHex = 0xF2F8FFu;
+    uint32_t customCardHex = 0xFFFFFFu;
     uint32_t customAccentRgb = 0x2563EBu;
+    uint32_t customTextHex = 0x16263Au;
     bool sparkleEnabled = false;
+    int ambientEffect = 0;             // 0=Off, 1=TwinkleStars, 2=IceDust, 3=SoftAurora, 4=LightWave
+    int ambientIntensity = 0;          // 0=Light, 1=Medium
+    bool scrollBounceFilter = true;    // 140ms encoder bounce filter on wheel
+    bool autoPilotEnabled = false;     // Opt-in event-driven SetWinEventHook game auto-pilot
 };
 
 std::string WideToUtf8(const std::wstring& wide);
@@ -189,6 +201,10 @@ public:
 
     bool RecordCustomOriginalOnce(const std::string& keyId, const std::string& value);
     std::optional<std::string> GetCustomOriginal(const std::string& keyId) const;
+
+    // Mutable runtime state (e.g. dynamic exclusion lists); never overwrites immutable originals.
+    bool SetCustomState(const std::string& keyId, const std::string& value);
+    std::optional<std::string> GetCustomState(const std::string& keyId) const;
 
     bool WriteTweakAuditLog(const std::string& report) const;
     bool WritePerfAuditLog(const std::string& report) const;
@@ -369,6 +385,7 @@ private:
     std::map<std::string, RegOrigRecord> regOriginals_;
     std::map<std::string, ServiceOrigRecord> serviceOriginals_;
     std::map<std::string, std::string> customOriginals_;
+    std::map<std::string, std::string> customState_;
     std::map<std::string, UserEnabledTweakRecord> userEnabledTweaks_;
     std::vector<ChangeRecord> history_;
 };

@@ -10,6 +10,7 @@
 #include "core/BackupManager.h"
 #include "core/CommandRunner.h"
 #include "core/Win32Guards.h"
+#include "core/WinCompat.h"
 
 #include <windows.h>
 #include <shellapi.h>
@@ -2497,12 +2498,20 @@ PartitionOpExecResult PartitionEngine::RunCleanAndTrimSync(wchar_t driveLetter, 
         return out;
     }
 
+    const bool isWin8Plus = (compat::GetWindowsVersionQuick().build >= 9200u);
+    if (isSsd && !isWin8Plus) {
+        out.success = false;
+        out.message = L"Lệnh TRIM SSD (defrag /L) chỉ hỗ trợ từ Windows 8 trở lên.";
+        out.detail = out.message;
+        return out;
+    }
     // SSD: strictly /L (Retrim / SSD TRIM ONLY — NEVER defragments SSD!)
-    // HDD: /O (proper media-type optimization for HDD)
+    // HDD: /O on Win8+, /U /V on Win7
     const std::wstring defragExe = GetSystem32Tool(L"defrag.exe");
     const std::wstring defragArgs = isSsd
                                         ? (std::wstring(1, drive) + L": /L /V")
-                                        : (std::wstring(1, drive) + L": /O /V");
+                                        : (isWin8Plus ? (std::wstring(1, drive) + L": /O /V")
+                                                      : (std::wstring(1, drive) + L": /U /V"));
     const DWORD timeoutMs = isSsd ? kTrimTimeoutMs : kHddOptimizeTimeoutMs;
 
     const CommandResult defragRes = RunHidden(defragExe, defragArgs, timeoutMs);
@@ -2638,7 +2647,9 @@ PartitionAdvancedCaps PartitionEngine::QueryPartitionAdvancedCaps(
     }
 
     // 5. TRIM SSD (/L)
-    if (seg.isPendingPreview) {
+    if (compat::GetWindowsVersionQuick().build < 9200u) {
+        caps.canTrimSsd = {false, L"Lệnh TRIM (defrag /L) chỉ hỗ trợ từ Windows 8 trở lên."};
+    } else if (seg.isPendingPreview) {
         caps.canTrimSsd = {false, L"Phân vùng đang chờ áp dụng thay đổi."};
     } else if (!isMounted || (!isOs && !isData)) {
         caps.canTrimSsd = {false, L"Cần phân vùng OS/Data đã gắn ký tự ổ đĩa."};

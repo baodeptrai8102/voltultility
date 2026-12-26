@@ -14,6 +14,7 @@
 #include "core/AtomicFile.h"
 #include "core/CommandRunner.h"
 #include "core/Win32Guards.h"
+#include "core/WinCompat.h"
 
 #pragma comment(lib, "bcrypt.lib")
 
@@ -481,6 +482,19 @@ void DriverBackupEngine::StartScanInstalled() {
 }
 
 void DriverBackupEngine::RunScanInstalledWorker() {
+    // pnputil /export-driver requires Windows 10 1607 (build 14393+).
+    if (compat::GetWindowsVersionQuick().build < 14393u) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            snap_.exporting = false;
+            snap_.progress = 0.0f;
+            snap_.statusText = L"Sao lưu driver chỉ hỗ trợ Windows 10 (1607) trở lên.";
+            EmitToastLocked(L"Sao lưu gói driver (pnputil /export-driver) chỉ hỗ trợ từ Windows 10 1607 trở lên.", true);
+        }
+        Notify();
+        return;
+    }
+
     const std::wstring pnputil = GetSystem32Tool(L"pnputil.exe");
     const CommandResult res = RunHidden(pnputil, L"/enum-drivers", 30000);
     std::vector<InstalledDriverEntry> parsed;
@@ -561,6 +575,19 @@ void DriverBackupEngine::RunExportWorker(std::vector<InstalledDriverEntry> targe
             snap_.progress = 0.0f;
             snap_.statusText = L"Không tạo được thư mục sao lưu.";
             EmitToastLocked(L"Không tạo được thư mục sao lưu: " + destDir, true);
+        }
+        Notify();
+        return;
+    }
+
+    // pnputil /export-driver requires Windows 10 1607 (build 14393+).
+    if (compat::GetWindowsVersionQuick().build < 14393u) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            snap_.exporting = false;
+            snap_.progress = 0.0f;
+            snap_.statusText = L"Sao lưu driver chỉ hỗ trợ Windows 10 (1607) trở lên.";
+            EmitToastLocked(L"Sao lưu gói driver (pnputil /export-driver) chỉ hỗ trợ từ Windows 10 1607 trở lên.", true);
         }
         Notify();
         return;
@@ -813,6 +840,19 @@ void DriverBackupEngine::StartApplySelectedBackupDrivers() {
 
 void DriverBackupEngine::RunApplyBackupWorker(std::vector<size_t> selectedIndices,
                                               std::vector<BackupDriverEntry> entries) {
+    // pnputil /export-driver requires Windows 10 1607 (build 14393+).
+    if (compat::GetWindowsVersionQuick().build < 14393u) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            snap_.exporting = false;
+            snap_.progress = 0.0f;
+            snap_.statusText = L"Sao lưu driver chỉ hỗ trợ Windows 10 (1607) trở lên.";
+            EmitToastLocked(L"Sao lưu gói driver (pnputil /export-driver) chỉ hỗ trợ từ Windows 10 1607 trở lên.", true);
+        }
+        Notify();
+        return;
+    }
+
     const std::wstring pnputil = GetSystem32Tool(L"pnputil.exe");
     int okCount = 0, rebootCount = 0, failCount = 0;
     bool cancelled = false;

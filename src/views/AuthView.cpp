@@ -1759,11 +1759,22 @@ void AuthView::RenderLeftColumn(const UiResources& ui, const LayoutMetrics& m) c
     const D2D1_RECT_F& r = m.leftColRect;
     ui.rt->PushAxisAlignedClip(r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
-    // 1. Deep obsidian gradient background
-    FillVertGradientRect(ui, brLeftBg_, r, Theme::AUTH36_LEFT_TOP);
+    const auto& pal = Theme::GetActiveTheme();
+    // 1. Bright sky-blue hero gradient background (theme-aware, ZERO dark navy slab!)
+    const D2D1_COLOR_F heroTop = Theme::LerpColor(Theme::HexColor(0xF3F9FF), pal.accent, 0.08f);
+    const D2D1_COLOR_F heroBot = Theme::LerpColor(Theme::HexColor(0xCFE6FF), pal.accent, 0.16f);
+    draw::FillRoundRect(ui, r, 0.0f, heroTop);
+    ui.brush->SetColor(draw::ApplyContentAlpha(ui, Theme::WithAlpha(heroBot, 0.55f)));
+    ui.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(r.left + (r.right - r.left) * 0.5f, r.bottom - 40.0f),
+                                     (r.right - r.left) * 0.95f, (r.bottom - r.top) * 0.58f), ui.brush);
+    // Soft diagonal tint ellipse (0 PushLayer!)
+    ui.brush->SetColor(draw::ApplyContentAlpha(ui, Theme::WithAlpha(pal.accent, 0.10f)));
+    ui.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(r.left + 84.0f, r.top + 110.0f), 250.0f, 200.0f), ui.brush);
+    ui.brush->SetColor(draw::ApplyContentAlpha(ui, Theme::WithAlpha(pal.dockCircleTop, 0.13f)));
+    ui.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(r.right - 70.0f, r.bottom - 90.0f), 240.0f, 190.0f), ui.brush);
 
     // 2. Subtle 24px technical dot grid
-    const D2D1_COLOR_F dotCol = draw::ApplyContentAlpha(ui, Theme::AUTH36_LEFT_DOT);
+    const D2D1_COLOR_F dotCol = draw::ApplyContentAlpha(ui, Theme::WithAlpha(pal.accent, 0.12f));
     if (dotCol.a > 0.0005f) {
         ui.brush->SetColor(dotCol);
         for (float y = r.top + 24.0f; y < r.bottom - 12.0f; y += 24.0f) {
@@ -1773,149 +1784,90 @@ void AuthView::RenderLeftColumn(const UiResources& ui, const LayoutMetrics& m) c
         }
     }
 
-    // 3. Dual subtle radial ambient glows (top-left electric-blue + bottom-right cyan-slate, ZERO PushLayer!)
-    const float op = (std::clamp)(ui.contentAlpha, 0.0f, 1.0f);
-    if (brLeftGlowTop_) {
-        const float gx = r.left + 86.0f;
-        const float gy = r.top + 96.0f;
-        constexpr float gRad = 260.0f;
-        brLeftGlowTop_->SetCenter(D2D1::Point2F(gx, gy));
-        brLeftGlowTop_->SetRadiusX(gRad);
-        brLeftGlowTop_->SetRadiusY(gRad);
-        brLeftGlowTop_->SetOpacity(op);
-        ui.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(gx, gy), gRad, gRad), brLeftGlowTop_);
-    }
-    if (brLeftGlowBot_) {
-        const float gx = r.right - 72.0f;
-        const float gy = r.bottom - 92.0f;
-        constexpr float gRad = 240.0f;
-        brLeftGlowBot_->SetCenter(D2D1::Point2F(gx, gy));
-        brLeftGlowBot_->SetRadiusX(gRad);
-        brLeftGlowBot_->SetRadiusY(gRad);
-        brLeftGlowBot_->SetOpacity(op);
-        ui.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(gx, gy), gRad, gRad), brLeftGlowBot_);
-    }
-    if (brLeftHalo_) {
-        const float hx = r.left + 76.0f;
-        const float hy = r.bottom - 70.0f;
-        constexpr float hRad = 220.0f;
-        brLeftHalo_->SetCenter(D2D1::Point2F(hx, hy));
-        brLeftHalo_->SetRadiusX(hRad);
-        brLeftHalo_->SetRadiusY(hRad);
-        brLeftHalo_->SetOpacity(op * 0.7f);
-        ui.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(hx, hy), hRad, hRad), brLeftHalo_);
-    }
+    // 3. Soft corner divider line on right edge of hero panel
+    draw::DrawLine(ui, r.right - 0.5f, r.top, r.right - 0.5f, r.bottom, pal.cardBorder, 1.0f);
 
-    // 4. Four 12px cyan technical L-brackets
-    constexpr float kBi = 18.0f;
-    constexpr float kBl = 12.0f;
-    DrawLBracket(ui, r.left + kBi, r.top + kBi, kBl, kBl, Theme::AUTH36_LEFT_BRACKET, roundStrokeStyle_);
-    DrawLBracket(ui, r.right - kBi, r.top + kBi, -kBl, kBl, Theme::AUTH36_LEFT_BRACKET, roundStrokeStyle_);
-    DrawLBracket(ui, r.left + kBi, r.bottom - kBi, kBl, -kBl, Theme::AUTH36_LEFT_BRACKET, roundStrokeStyle_);
-    DrawLBracket(ui, r.right - kBi, r.bottom - kBi, -kBl, -kBl, Theme::AUTH36_LEFT_BRACKET, roundStrokeStyle_);
-
-    // 5. Top Brand Row (34x34 Taskbar logo + "VOLT Engine" + "v3.0" pill)
+    // 5. Top Brand Row (logo on bright rounded pedestal + "Sora Utility" + "v3.3.5" pill)
+    const D2D1_RECT_F pedestal = D2D1::RectF(
+        m.leftLogoRect.left - 5.0f, m.leftLogoRect.top - 5.0f,
+        m.leftLogoRect.right + 5.0f, m.leftLogoRect.bottom + 5.0f);
+    draw::FillRoundRect(ui, pedestal, 12.0f, Theme::HexColor(0xFFFFFF, 0.92f));
+    draw::DrawRoundRect(ui, pedestal, 12.0f, pal.cardBorder, 1.0f);
     BrandAssets::DrawLogo(ui, m.leftLogoRect, 8.0f);
     draw::DrawTextEllipsis(
         ui,
         kAppBrandName,
         fontBrand18Bold_ ? fontBrand18Bold_ : ui.fontHeading,
         m.leftBrandTextRect,
-        Theme::TEXT_ON_ACCENT,
+        Theme::TEXT_PRIMARY,
         DWRITE_TEXT_ALIGNMENT_LEADING,
         DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     draw::DrawPastelBadge(
         ui,
         m.leftVerPillRect,
-        kAppVersion,
-        Theme::AUTH36_LEFT_CARD_BG,
-        Theme::AUTH36_LEFT_CARD_BORDER,
-        Theme::HC32_CORNER_CYAN,
+        kVoltVersionDisplay,
+        Theme::HexColor(0xFFFFFF, 0.88f),
+        pal.cardBorder,
+        pal.accentText,
         11.0f);
 
-    // 6. Mid 2-Line Hero Headline + Gradient Accent Line + Description
+    // 6. Mid 2-Line Hero Headline
     draw::DrawTextEllipsis(
         ui,
-        L"Tối ưu hiệu năng.",
+        L"Tối ưu mượt mà.",
         fontHero30Bold_ ? fontHero30Bold_ : ui.fontTitle,
         m.leftHeadline1Rect,
-        Theme::TEXT_ON_ACCENT,
+        Theme::TEXT_PRIMARY,
         DWRITE_TEXT_ALIGNMENT_LEADING,
         DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    if (brHeroGrad_ && (fontHero30Bold_ || ui.fontTitle)) {
-        IDWriteTextFormat* heroFmt = fontHero30Bold_ ? fontHero30Bold_ : ui.fontTitle;
-        heroFmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-        heroFmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        brHeroGrad_->SetStartPoint(D2D1::Point2F(m.leftHeadline2Rect.left, m.leftHeadline2Rect.top));
-        brHeroGrad_->SetEndPoint(D2D1::Point2F(m.leftHeadline2Rect.left + 320.0f, m.leftHeadline2Rect.top));
-        brHeroGrad_->SetOpacity((std::clamp)(ui.contentAlpha, 0.0f, 1.0f));
-        constexpr std::wstring_view kHero2 = L"Chạm ngưỡng cực đại.";
-        ui.rt->DrawTextW(
-            kHero2.data(),
-            static_cast<UINT32>(kHero2.size()),
-            heroFmt,
-            m.leftHeadline2Rect,
-            brHeroGrad_,
-            D2D1_DRAW_TEXT_OPTIONS_CLIP);
-    } else {
-        draw::DrawTextEllipsis(
-            ui,
-            L"Chạm ngưỡng cực đại.",
-            fontHero30Bold_ ? fontHero30Bold_ : ui.fontTitle,
-            m.leftHeadline2Rect,
-            Theme::AUTH44_HERO_GRAD_START,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    }
+    draw::DrawTextEllipsis(
+        ui,
+        L"Khởi đầu nhẹ tênh.",
+        fontHero30Bold_ ? fontHero30Bold_ : ui.fontTitle,
+        m.leftHeadline2Rect,
+        pal.accentText,
+        DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     draw::DrawTextClipped(
         ui,
-        L"Nền tảng tối ưu Windows chuyên sâu chuẩn kỹ thuật — giảm độ trễ nhân, giải phóng tài nguyên và bảo vệ phần cứng tuyệt đối.",
+        L"Nền tảng tối ưu Windows sáng nhẹ, minh bạch — giảm độ trễ, giải phóng tài nguyên và bảo vệ phần cứng an toàn.",
         ui.fontBody,
         m.leftSubRect,
-        Theme::HC32_BANNER_SUB,
+        Theme::TEXT_SECONDARY,
         DWRITE_TEXT_ALIGNMENT_LEADING,
         DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
         true);
 
-    // 7. Three Technical Feature Cards (ZERO lightning icons!)
+    // 7. Three Light Glass Feature Cards (ZERO lightning icons!)
     struct FeatureCardSpec {
         const wchar_t* title;
         const wchar_t* desc;
         int iconIdx;
     };
     static constexpr std::array<FeatureCardSpec, 3> kCards = {{
-        {L"HYPERCORE 54–70 Tiến trình", L"3 hồ sơ tự động Laptop / PC LAN / PC Wi-Fi.", 0},
-        {L"Bộ trợ lực tools/ tự đồng bộ", L"ADB, RAMMap64, Sync64 & Autorunsc64 chạy ngầm.", 1},
-        {L"Khóa bảo vệ Wi-Fi & VSS 100%", L"Hoàn tác nguyên trạng, 0.0% CPU Idle.", 2}
+        {L"Overdrive & HYPERCORE", L"Tăng tốc theo phiên & tối ưu sâu có hoàn tác.", 0},
+        {L"MDM Tải nhanh & Tiện ích", L"Tải đa luồng HTTP Range, Đổi phím & Sao lưu Driver.", 1},
+        {L"Bảo vệ Wi-Fi & Khôi phục", L"An toàn tuyệt đối với Sora + VSS, 0.0% CPU Idle.", 2}
     }};
 
     for (size_t i = 0; i < 3u; ++i) {
         const D2D1_RECT_F& cr = m.featureCardRects[i];
-        draw::FillRoundRect(ui, cr, 12.0f, Theme::AUTH36_LEFT_CARD_BG);
-        draw::DrawRoundRect(ui, cr, 12.0f, Theme::AUTH44_CARD_GLASS_BORDER, 1.0f);
-        // Crisp 1px top inner glass specular highlight
-        draw::DrawLine(
-            ui,
-            cr.left + 12.0f,
-            cr.top + 1.0f,
-            cr.right - 12.0f,
-            cr.top + 1.0f,
-            Theme::AUTH44_CARD_SPECULAR,
-            1.0f);
+        draw::FillRoundRect(ui, cr, 14.0f, Theme::HexColor(0xFFFFFF, 0.80f));
+        draw::DrawRoundRect(ui, cr, 14.0f, pal.cardBorder, 1.0f);
 
         const float iconTop = std::round((cr.top + cr.bottom - 38.0f) * 0.5f);
         const D2D1_RECT_F iconBox = D2D1::RectF(cr.left + 14.0f, iconTop, cr.left + 52.0f, iconTop + 38.0f);
-        draw::FillRoundRect(ui, iconBox, 10.0f, Theme::SPLASH36_CORE_BG);
-        draw::DrawRoundRect(ui, iconBox, 10.0f, Theme::AUTH36_LEFT_CARD_BORDER, 1.0f);
+        draw::FillRoundRect(ui, iconBox, 10.0f, pal.accentSoftBg);
+        draw::DrawRoundRect(ui, iconBox, 10.0f, pal.cardBorder, 1.0f);
 
         const D2D1_RECT_F glyphR = D2D1::RectF(
             iconBox.left + 9.0f, iconBox.top + 9.0f, iconBox.right - 9.0f, iconBox.bottom - 9.0f);
         if (kCards[i].iconIdx == 0) {
-            icons::DrawTweakIcon(ui, IconType::Cpu, glyphR, Theme::HC32_CORNER_CYAN, 1.65f);
+            icons::DrawTweakIcon(ui, IconType::Cpu, glyphR, pal.accent, 1.65f);
         } else if (kCards[i].iconIdx == 1) {
-            icons::DrawTweakIcon(ui, IconType::Wrench, glyphR, Theme::HC32_CORNER_CYAN, 1.65f);
+            icons::DrawTweakIcon(ui, IconType::Wrench, glyphR, pal.accent, 1.65f);
         } else {
-            icons::DrawShieldCheckMini(ui, glyphR, Theme::HC32_CORNER_CYAN);
+            icons::DrawShieldCheckMini(ui, glyphR, pal.accent);
         }
 
         const float tx0 = iconBox.right + 12.0f;
@@ -1926,7 +1878,7 @@ void AuthView::RenderLeftColumn(const UiResources& ui, const LayoutMetrics& m) c
             kCards[i].title,
             fontCardTitle135Semi_ ? fontCardTitle135Semi_ : ui.fontCardTitle,
             D2D1::RectF(tx0, midY - 19.0f, tx1, midY + 1.0f),
-            Theme::TEXT_ON_ACCENT,
+            Theme::TEXT_PRIMARY,
             DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         draw::DrawTextEllipsis(
@@ -1934,7 +1886,7 @@ void AuthView::RenderLeftColumn(const UiResources& ui, const LayoutMetrics& m) c
             kCards[i].desc,
             ui.fontSmall,
             D2D1::RectF(tx0, midY + 1.0f, tx1, midY + 20.0f),
-            Theme::HC32_BANNER_SUB,
+            Theme::TEXT_SECONDARY,
             DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     }
@@ -1947,7 +1899,7 @@ void AuthView::RenderLeftColumn(const UiResources& ui, const LayoutMetrics& m) c
         m.leftFooterRect.left + 5.0f,
         dotCy,
         4.0f,
-        allToolsOk ? Theme::HC36_PROC_GREEN : Theme::SPLASH36_PILL_WARN);
+        allToolsOk ? Theme::STATUS_OK : Theme::STATUS_WARN);
 
     const std::wstring footerTxt =
         L"Sẵn sàng " + std::to_wstring(toolsReady_) + L"/" + std::to_wstring(toolsTotal_) +
@@ -1958,7 +1910,7 @@ void AuthView::RenderLeftColumn(const UiResources& ui, const LayoutMetrics& m) c
         fontMicro11_ ? fontMicro11_ : ui.fontBadge,
         D2D1::RectF(m.leftFooterRect.left + 16.0f, m.leftFooterRect.top,
                     m.leftFooterRect.right, m.leftFooterRect.bottom),
-        Theme::HC32_BANNER_SUB,
+        Theme::TEXT_SECONDARY,
         DWRITE_TEXT_ALIGNMENT_LEADING,
         DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
@@ -2184,19 +2136,21 @@ void AuthView::RenderRightColumn(const UiResources& ui, const LayoutMetrics& m) 
         DWRITE_TEXT_ALIGNMENT_LEADING,
         DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
-    // 3. Segmented Control ("Đăng nhập" | "Tạo tài khoản")
-    draw::FillRoundRect(ui, m.segWrapRect, 10.0f, Theme::AUTH36_SEG_BG);
-    draw::DrawRoundRect(ui, m.segWrapRect, 10.0f, Theme::DIVIDER_SOFT, 1.0f);
+    // 3. Light Segmented Control ("Đăng nhập" | "Tạo tài khoản") with crisp white active pill
+    const auto& pal = Theme::GetActiveTheme();
+    draw::FillRoundRect(ui, m.segWrapRect, 10.0f, Theme::BG_SURFACE_SUBTLE);
+    draw::DrawRoundRect(ui, m.segWrapRect, 10.0f, pal.cardBorder, 1.0f);
 
     const D2D1_RECT_F& activeSegR = isLogin ? m.tabLoginRect : m.tabRegisterRect;
-    draw::FillRoundRect(ui, activeSegR, 8.0f, Theme::SPLASH36_CORE_BG);
+    draw::FillRoundRect(ui, activeSegR, 8.0f, Theme::HexColor(0xFFFFFF));
+    draw::DrawRoundRect(ui, activeSegR, 8.0f, pal.cardBorder, 0.9f);
 
     draw::DrawTextClipped(
         ui,
         L"Đăng nhập",
         fontBtn13Semi_ ? fontBtn13Semi_ : ui.fontBody,
         m.tabLoginRect,
-        isLogin ? Theme::TEXT_ON_ACCENT : (hover_ == HitKind::TabLogin ? Theme::BRAND34_TITLE_PRIMARY : Theme::TEXT_SECONDARY),
+        isLogin ? pal.accentText : (hover_ == HitKind::TabLogin ? Theme::TEXT_PRIMARY : Theme::TEXT_SECONDARY),
         DWRITE_TEXT_ALIGNMENT_CENTER,
         DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     draw::DrawTextClipped(
@@ -2204,7 +2158,7 @@ void AuthView::RenderRightColumn(const UiResources& ui, const LayoutMetrics& m) 
         L"Tạo tài khoản",
         fontBtn13Semi_ ? fontBtn13Semi_ : ui.fontBody,
         m.tabRegisterRect,
-        !isLogin ? Theme::TEXT_ON_ACCENT : (hover_ == HitKind::TabRegister ? Theme::BRAND34_TITLE_PRIMARY : Theme::TEXT_SECONDARY),
+        !isLogin ? pal.accentText : (hover_ == HitKind::TabRegister ? Theme::TEXT_PRIMARY : Theme::TEXT_SECONDARY),
         DWRITE_TEXT_ALIGNMENT_CENTER,
         DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 

@@ -20,6 +20,7 @@
 #include "core/CommandRunner.h"
 #include "core/SafetyWhitelist.h"
 #include "core/Win32Guards.h"
+#include "core/WinCompat.h"
 #include "engine/ToolBootstrapEngine.h"
 #include "engine/WinRegistry.h"
 
@@ -28,6 +29,8 @@
 #include <cstdio>
 #include <cstring>
 #include <cwctype>
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <set>
 #include <sstream>
@@ -295,19 +298,6 @@ std::string ExtractShortServiceName(const std::string& fullClass) {
     return fullClass;
 }
 
-std::wstring SanitizePowerShellSingleQuoted(const std::wstring& input) {
-    std::wstring out;
-    out.reserve(input.size() + 8);
-    for (wchar_t ch : input) {
-        if (ch == L'\'') {
-            out.append(L"''");
-        } else if (ch >= 0x20) {
-            out.push_back(ch);
-        }
-    }
-    return out;
-}
-
 std::optional<std::wstring> ReadRegStringWithView(HKEY root,
                                                   const std::wstring& subKey,
                                                   const std::wstring& valueName,
@@ -533,14 +523,7 @@ std::vector<RunningProcessInfo> FindRunningHdProcesses(EmulatorBrand brand,
 }
 
 void SetProcessEcoQosDisabled(HANDLE hProc) noexcept {
-    if (!hProc || hProc == INVALID_HANDLE_VALUE) {
-        return;
-    }
-    PROCESS_POWER_THROTTLING_STATE pts{};
-    pts.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
-    pts.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
-    pts.StateMask = 0; // Explicitly turn OFF EcoQoS throttling
-    (void)::SetProcessInformation(hProc, ProcessPowerThrottling, &pts, sizeof(pts));
+    (void)compat::SetProcessPowerThrottlingSafe(hProc, 0);
 }
 
 void SetProcessIoPrioritySafe(HANDLE hProc, ULONG ioPrio) noexcept {
@@ -1387,8 +1370,12 @@ PkgDisableOutcome DisablePackageSafe3Step(const std::wstring& adbPath,
                                           const std::wstring& serial,
                                           const std::string& safePkg,
                                           const EmulatorDeviceProfile& devProfile,
-                                          CommandResult& outCmd) {
-    if (safePkg.empty() || EmulatorSafetyGuard::IsEmulatorBootProtected(safePkg)) {
+                                          CommandResult& outCmd,
+                                          bool allowSensitiveOverride = false) {
+    if (safePkg.empty()) {
+        return PkgDisableOutcome::SkippedProtected;
+    }
+    if (!allowSensitiveOverride && EmulatorSafetyGuard::IsEmulatorBootProtected(safePkg)) {
         return PkgDisableOutcome::SkippedProtected;
     }
     if (!devProfile.installedPackages.empty() &&
@@ -1980,6 +1967,37 @@ EmulatorDeviceProfile EmulatorManager::ProbeDeviceProfileLockedFree(
         return dp;
     }
 
+    // Probe VM RAM, display override, pointer speed, and Root sysfs capabilities
+    const CommandResult memCmd = RunAdbTargeted(adbPath, serial, L"shell cat /proc/meminfo", 2500, &cancelRequested_);
+    if (memCmd.launched && !memCmd.timedOut) {
+        std::istringstream miss(memCmd.stdoutText);
+        std::string ml;
+        while (std::getline(miss, ml)) {
+            unsigned long long kb = 0;
+            if (::sscanf_s(ml.c_str(), "MemTotal: %llu", &kb) == 1) {
+                dp.vmTotalRamMb = static_cast<int>(kb / 1024ULL);
+                break;
+            }
+        }
+    }
+    const CommandResult szCmd = RunAdbTargeted(adbPath, serial, L"shell wm size", 2500, &cancelRequested_);
+    dp.currentResLabel = ParseResolutionLine(szCmd.stdoutText);
+    const CommandResult dpCmd = RunAdbTargeted(adbPath, serial, L"shell wm density", 2500, &cancelRequested_);
+    dp.currentDpiLabel = ParseDensityLine(dpCmd.stdoutText);
+    const CommandResult psCmd = RunAdbTargeted(adbPath, serial, L"shell settings get system pointer_speed", 2000, &cancelRequested_);
+    dp.pointerSpeed = (std::clamp)(ParseIntOrDefault(TrimAscii(psCmd.stdoutText), 0), 0, 7);
+    if (dp.hasRoot) {
+        const CommandResult govCmd = RunAdbTargeted(
+            adbPath, serial, L"shell \"su -c 'cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_available_governors 2>/dev/null'\"", 2000, &cancelRequested_);
+        dp.hasCpuFreqPerfGov = (govCmd.stdoutText.find("performance") != std::string::npos);
+        const CommandResult zramCmd = RunAdbTargeted(
+            adbPath, serial, L"shell \"su -c 'test -e /sys/block/zram0 && echo YES'\"", 1500, &cancelRequested_);
+        dp.hasZram0 = (zramCmd.stdoutText.find("YES") != std::string::npos);
+    }
+    if (IsCancelRequested()) {
+        return dp;
+    }
+
     if (preScannedPkgs && !preScannedPkgs->empty()) {
         dp.installedPackages = *preScannedPkgs;
     } else {
@@ -2429,7 +2447,8 @@ EmulatorOpResult EmulatorManager::SetAndroidPackageEnabled(EmulatorBrand brand,
                                                            const std::wstring& instanceId,
                                                            int port,
                                                            const std::string& pkg,
-                                                           bool enable) {
+                                                           bool enable,
+                                                           bool allowSensitiveOverride) {
     EmulatorOpResult res{};
     const std::string safePkg = SanitizePackageId(pkg);
     if (safePkg.empty()) {
@@ -2440,11 +2459,11 @@ EmulatorOpResult EmulatorManager::SetAndroidPackageEnabled(EmulatorBrand brand,
 
     const std::wstring friendly = EmulatorSafetyGuard::GetFriendlyPackageLabel(safePkg);
 
-    if (!enable && EmulatorSafetyGuard::IsEmulatorBootProtected(safePkg)) {
+    if (!enable && !allowSensitiveOverride && EmulatorSafetyGuard::IsEmulatorBootProtected(safePkg)) {
         BackupManager::Instance().LogError("emu_pkg_core_lock", "IsEmulatorBootProtected", ERROR_ACCESS_DENIED, safePkg);
         res.ok = false;
-        res.title = L"Đã khóa bảo vệ thành phần cốt lõi / Game";
-        res.detail = friendly + L" được bảo vệ cứng để tránh treo khởi động 99% hoặc ảnh hưởng game.";
+        res.title = L"Cần xác nhận cho gói hệ thống / Game";
+        res.detail = friendly + L" có thể ảnh hưởng khởi động hoặc đăng nhập — hãy xác nhận trong hộp thoại cảnh báo.";
         return res;
     }
 
@@ -2485,21 +2504,39 @@ EmulatorOpResult EmulatorManager::SetAndroidPackageEnabled(EmulatorBrand brand,
             succeeded = IsPmCommandSuccess(cmd) || IsPmCommandSuccess(reInst);
         }
         // Also clear non-root background restriction fallback if previously applied
+        bool unrestrictOk = true;
         if (devProfile.sdkVersion >= 24) {
-            RunAdbTargeted(adbPath, serial, L"shell cmd appops set " + wPkg + L" RUN_IN_BACKGROUND allow", 6000);
+            const CommandResult aoCmd = RunAdbTargeted(
+                adbPath, serial, L"shell cmd appops set " + wPkg + L" RUN_IN_BACKGROUND allow", 6000);
+            unrestrictOk = aoCmd.launched && !aoCmd.timedOut && aoCmd.exitCode == 0;
         }
-        RunAdbTargeted(adbPath, serial, L"shell am set-inactive " + wPkg + L" false", 6000);
-        if (ContainsString(backup.restrictedPackages, safePkg)) {
+        const CommandResult siCmd = RunAdbTargeted(
+            adbPath, serial, L"shell am set-inactive " + wPkg + L" false", 6000);
+        const bool inactiveCleared = siCmd.launched && !siCmd.timedOut && siCmd.exitCode == 0;
+        if (ContainsString(backup.restrictedPackages, safePkg) && unrestrictOk && inactiveCleared) {
             succeeded = true;
         }
     } else {
-        const PkgDisableOutcome out = DisablePackageSafe3Step(adbPath, serial, safePkg, devProfile, cmd);
+        // Save package into backup BEFORE running disable so Khôi phục / Sửa lỗi khởi động always recover it
+        AddUniqueString(backup.disabledPackages, safePkg);
+        if (allowSensitiveOverride) {
+            AddUniqueString(backup.manualDisabledPackages, safePkg);
+        }
+        SaveMergedPortBackup(brand, instKey, port, backup);
+
+        const PkgDisableOutcome out = DisablePackageSafe3Step(
+            adbPath, serial, safePkg, devProfile, cmd, allowSensitiveOverride);
         if (out == PkgDisableOutcome::DisabledPm) {
             succeeded = true;
         } else if (out == PkgDisableOutcome::RestrictedFallback) {
             succeeded = true;
             restrictedFallback = true;
         } else if (out == PkgDisableOutcome::SkippedNotInstalled) {
+            RemoveString(backup.disabledPackages, safePkg);
+            if (allowSensitiveOverride) {
+                RemoveString(backup.manualDisabledPackages, safePkg);
+            }
+            SaveMergedPortBackup(brand, instKey, port, backup);
             res.ok = true;
             res.changedCount = 0;
             res.title = L"Đã bỏ qua gói chưa cài đặt";
@@ -2509,6 +2546,13 @@ EmulatorOpResult EmulatorManager::SetAndroidPackageEnabled(EmulatorBrand brand,
     }
 
     if (!succeeded) {
+        if (!enable) {
+            RemoveString(backup.disabledPackages, safePkg);
+            if (allowSensitiveOverride) {
+                RemoveString(backup.manualDisabledPackages, safePkg);
+            }
+            SaveMergedPortBackup(brand, instKey, port, backup);
+        }
         BackupManager::Instance().LogError(
             "emu_toggle_pkg",
             enable ? "pm enable" : "DisablePackageSafe3Step",
@@ -2522,14 +2566,19 @@ EmulatorOpResult EmulatorManager::SetAndroidPackageEnabled(EmulatorBrand brand,
 
     if (!enable) {
         if (restrictedFallback) {
+            RemoveString(backup.disabledPackages, safePkg);
             AddUniqueString(backup.restrictedPackages, safePkg);
         } else {
             AddUniqueString(backup.disabledPackages, safePkg);
+        }
+        if (allowSensitiveOverride) {
+            AddUniqueString(backup.manualDisabledPackages, safePkg);
         }
     } else {
         RemoveString(backup.disabledPackages, safePkg);
         RemoveString(backup.restrictedPackages, safePkg);
         RemoveString(backup.uninstalledPackages, safePkg);
+        RemoveString(backup.manualDisabledPackages, safePkg);
     }
     SaveMergedPortBackup(brand, instKey, port, backup);
 
@@ -2558,7 +2607,8 @@ EmulatorOpResult EmulatorManager::UninstallAndroidPackage(EmulatorBrand brand,
                                                           const std::wstring& instanceId,
                                                           int port,
                                                           const std::string& pkg,
-                                                          bool isSystem) {
+                                                          bool isSystem,
+                                                          bool allowSensitiveOverride) {
     EmulatorOpResult res{};
     const std::string safePkg = SanitizePackageId(pkg);
     if (safePkg.empty()) {
@@ -2568,12 +2618,13 @@ EmulatorOpResult EmulatorManager::UninstallAndroidPackage(EmulatorBrand brand,
     }
 
     const std::wstring friendly = EmulatorSafetyGuard::GetFriendlyPackageLabel(safePkg);
+    const bool isSensitive = EmulatorSafetyGuard::IsPackageCoreLocked(safePkg);
 
-    if (EmulatorSafetyGuard::IsPackageCoreLocked(safePkg)) {
+    if (!allowSensitiveOverride && isSensitive) {
         BackupManager::Instance().LogError("emu_pkg_uninstall_lock", "IsPackageCoreLocked", ERROR_ACCESS_DENIED, safePkg);
         res.ok = false;
-        res.title = L"Đã khóa bảo vệ ứng dụng cốt lõi";
-        res.detail = friendly + L" là thành phần cốt lõi, không được phép gỡ để bảo vệ giả lập.";
+        res.title = L"Cần xác nhận cho ứng dụng nhạy cảm";
+        res.detail = friendly + L" có thể ảnh hưởng khởi động hoặc đăng nhập — hãy xác nhận trong hộp thoại cảnh báo.";
         return res;
     }
 
@@ -2587,17 +2638,34 @@ EmulatorOpResult EmulatorManager::UninstallAndroidPackage(EmulatorBrand brand,
         return res;
     }
 
+    const std::string instKey = instanceId.empty()
+        ? (profile.instances.empty() ? "default" : WideToUtf8(profile.instances.front().id))
+        : WideToUtf8(instanceId);
+
+    // Save package into backup BEFORE uninstalling so Khôi phục / Sửa lỗi khởi động can always install-existing
+    EmulatorPortBackup preBackup = LoadMergedPortBackup(brand, instKey, port);
+    const bool wasAlreadyUninst = ContainsString(preBackup.uninstalledPackages, safePkg);
+    AddUniqueString(preBackup.uninstalledPackages, safePkg);
+    SaveMergedPortBackup(brand, instKey, port, preBackup);
+
     const std::wstring wPkg = Utf8ToWide(safePkg);
-    const std::wstring args = isSystem
+    const bool keepForRestore = isSystem || isSensitive;
+    const std::wstring args = keepForRestore
         ? (L"shell pm uninstall -k --user 0 " + wPkg)
         : (L"shell pm uninstall --user 0 " + wPkg);
 
-    const CommandResult cmd = RunAdbTargeted(adbPath, serial, args, 15000);
+    const CommandResult cmd = RunAdbTargeted(adbPath, serial, args, 15000, &cancelRequested_);
     const std::string outLow = ToLowerAscii(cmd.stdoutText + " " + cmd.stderrText);
-    const bool ok = cmd.launched && cmd.exitCode == 0 &&
-                    (outLow.find("success") != std::string::npos || outLow.find("failure") == std::string::npos);
+    const bool ok = cmd.launched && !cmd.timedOut && cmd.exitCode == 0 &&
+                    outLow.find("success") != std::string::npos &&
+                    outLow.find("exception") == std::string::npos &&
+                    outLow.find("error") == std::string::npos;
 
     if (!ok) {
+        if (!wasAlreadyUninst) {
+            RemoveString(preBackup.uninstalledPackages, safePkg);
+            SaveMergedPortBackup(brand, instKey, port, preBackup);
+        }
         BackupManager::Instance().LogError(
             "emu_uninstall_pkg",
             "pm uninstall",
@@ -2608,10 +2676,6 @@ EmulatorOpResult EmulatorManager::UninstallAndroidPackage(EmulatorBrand brand,
         res.detail = L"Hệ thống từ chối gỡ bỏ gói này hoặc ứng dụng đã bị gỡ trước đó.";
         return res;
     }
-
-    const std::string instKey = instanceId.empty()
-        ? (profile.instances.empty() ? "default" : WideToUtf8(profile.instances.front().id))
-        : WideToUtf8(instanceId);
 
     EmulatorPortBackup backup = LoadMergedPortBackup(brand, instKey, port);
     AddUniqueString(backup.uninstalledPackages, safePkg);
@@ -2628,8 +2692,8 @@ EmulatorOpResult EmulatorManager::UninstallAndroidPackage(EmulatorBrand brand,
     res.ok = true;
     res.changedCount = 1;
     res.title = L"Đã gỡ ứng dụng: " + friendly;
-    res.detail = isSystem
-        ? L"Đã gỡ khỏi người dùng hiện tại — bạn có thể bấm Bật lại hoặc Khôi phục bất kỳ lúc nào."
+    res.detail = keepForRestore
+        ? L"Đã gỡ khỏi người dùng hiện tại — bạn có thể bấm Bật lại, Khôi phục hoặc Sửa lỗi khởi động bất kỳ lúc nào."
         : L"Ứng dụng đã được gỡ sạch khỏi máy ảo Android.";
     return res;
 }
@@ -2638,7 +2702,8 @@ EmulatorOpResult EmulatorManager::StopService(EmulatorBrand brand,
                                               const std::wstring& instanceId,
                                               int port,
                                               const std::string& pkg,
-                                              const std::string& fullClass) {
+                                              const std::string& fullClass,
+                                              bool allowSensitiveOverride) {
     (void)instanceId;
     EmulatorOpResult res{};
     const std::string safePkg = SanitizePackageId(pkg);
@@ -2649,11 +2714,11 @@ EmulatorOpResult EmulatorManager::StopService(EmulatorBrand brand,
     }
 
     const std::wstring shortLabel = Utf8ToWide(ExtractShortServiceName(safeCls));
-    if (EmulatorSafetyGuard::IsServiceCoreProtected(safePkg, safeCls)) {
+    if (!allowSensitiveOverride && EmulatorSafetyGuard::IsServiceCoreProtected(safePkg, safeCls)) {
         BackupManager::Instance().LogError("emu_svc_stop_lock", "IsServiceCoreProtected", ERROR_ACCESS_DENIED, safePkg + "/" + safeCls);
         res.ok = false;
-        res.title = L"Dịch vụ lõi đã được bảo vệ";
-        res.detail = shortLabel + L" là dịch vụ hệ thống/đăng nhập cốt lõi, không được phép dừng.";
+        res.title = L"Cần xác nhận cho dịch vụ nhạy cảm";
+        res.detail = shortLabel + L" có thể ảnh hưởng đăng nhập hoặc giao diện — hãy xác nhận trong hộp thoại cảnh báo.";
         return res;
     }
 
@@ -2668,8 +2733,8 @@ EmulatorOpResult EmulatorManager::StopService(EmulatorBrand brand,
     }
 
     const std::string comp = safePkg + "/" + safeCls;
-    const CommandResult cmd = RunAdbTargeted(adbPath, serial, L"shell am stopservice " + Utf8ToWide(comp), 8000);
-    if (!cmd.launched || cmd.timedOut) {
+    const CommandResult cmd = RunAdbTargeted(adbPath, serial, L"shell am stopservice " + Utf8ToWide(comp), 8000, &cancelRequested_);
+    if (!cmd.launched || cmd.timedOut || cmd.exitCode != 0) {
         BackupManager::Instance().LogError("emu_svc_stop", "am stopservice", cmd.timedOut ? ERROR_TIMEOUT : cmd.exitCode, comp);
         res.ok = false;
         res.title = L"Không thể dừng dịch vụ " + shortLabel;
@@ -2689,7 +2754,8 @@ EmulatorOpResult EmulatorManager::SetServiceEnabled(EmulatorBrand brand,
                                                     int port,
                                                     const std::string& pkg,
                                                     const std::string& fullClass,
-                                                    bool enable) {
+                                                    bool enable,
+                                                    bool allowSensitiveOverride) {
     EmulatorOpResult res{};
     const std::string safePkg = SanitizePackageId(pkg);
     const std::string safeCls = ExpandServiceClassName(safePkg, SanitizeServiceClass(fullClass));
@@ -2699,11 +2765,11 @@ EmulatorOpResult EmulatorManager::SetServiceEnabled(EmulatorBrand brand,
     }
 
     const std::wstring shortLabel = Utf8ToWide(ExtractShortServiceName(safeCls));
-    if (!enable && EmulatorSafetyGuard::IsServiceCoreProtected(safePkg, safeCls)) {
+    if (!enable && !allowSensitiveOverride && EmulatorSafetyGuard::IsServiceCoreProtected(safePkg, safeCls)) {
         BackupManager::Instance().LogError("emu_svc_disable_lock", "IsServiceCoreProtected", ERROR_ACCESS_DENIED, safePkg + "/" + safeCls);
         res.ok = false;
-        res.title = L"Dịch vụ lõi đã được bảo vệ";
-        res.detail = shortLabel + L" là dịch vụ cốt lõi, không được phép tắt để tránh lỗi đăng nhập hoặc treo giả lập.";
+        res.title = L"Cần xác nhận cho dịch vụ nhạy cảm";
+        res.detail = shortLabel + L" có thể ảnh hưởng đăng nhập hoặc giao diện — hãy xác nhận trong hộp thoại cảnh báo.";
         return res;
     }
 
@@ -2717,20 +2783,36 @@ EmulatorOpResult EmulatorManager::SetServiceEnabled(EmulatorBrand brand,
         return res;
     }
 
+    const std::string instKey = instanceId.empty()
+        ? (profile.instances.empty() ? "default" : WideToUtf8(profile.instances.front().id))
+        : WideToUtf8(instanceId);
     const std::string comp = safePkg + "/" + safeCls;
+
+    EmulatorPortBackup backup = LoadMergedPortBackup(brand, instKey, port);
+    const bool wasDisabled = ContainsString(backup.disabledServices, comp);
+    if (!enable) {
+        // Save service BEFORE disabling so Khôi phục / Sửa lỗi khởi động can always re-enable it
+        AddUniqueString(backup.disabledServices, comp);
+        SaveMergedPortBackup(brand, instKey, port, backup);
+    }
+
     CommandResult cmd{};
     bool ok = false;
     if (enable) {
-        cmd = RunAdbTargeted(adbPath, serial, L"shell pm enable " + Utf8ToWide(comp), 8000);
+        cmd = RunAdbTargeted(adbPath, serial, L"shell pm enable " + Utf8ToWide(comp), 8000, &cancelRequested_);
         ok = IsPmCommandSuccess(cmd);
     } else {
         ok = DisableServiceComponentCmd(adbPath, serial, comp, cmd);
         if (ok) {
-            RunAdbTargeted(adbPath, serial, L"shell am stopservice " + Utf8ToWide(comp), 5000);
+            RunAdbTargeted(adbPath, serial, L"shell am stopservice " + Utf8ToWide(comp), 5000, &cancelRequested_);
         }
     }
 
     if (!ok) {
+        if (!enable && !wasDisabled) {
+            RemoveString(backup.disabledServices, comp);
+            SaveMergedPortBackup(brand, instKey, port, backup);
+        }
         BackupManager::Instance().LogError(
             "emu_svc_toggle",
             enable ? "pm enable component" : "pm disable component",
@@ -2742,11 +2824,6 @@ EmulatorOpResult EmulatorManager::SetServiceEnabled(EmulatorBrand brand,
         return res;
     }
 
-    const std::string instKey = instanceId.empty()
-        ? (profile.instances.empty() ? "default" : WideToUtf8(profile.instances.front().id))
-        : WideToUtf8(instanceId);
-
-    EmulatorPortBackup backup = LoadMergedPortBackup(brand, instKey, port);
     if (!enable) {
         AddUniqueString(backup.disabledServices, comp);
     } else {
@@ -2773,7 +2850,8 @@ EmulatorOpResult EmulatorManager::StopServiceGroup(EmulatorBrand brand,
                                                    const std::wstring& instanceId,
                                                    int port,
                                                    const std::string& pkg,
-                                                   const std::vector<AndroidServiceEntry>& services) {
+                                                   const std::vector<AndroidServiceEntry>& services,
+                                                   bool allowSensitiveOverride) {
     (void)instanceId;
     EmulatorOpResult res{};
     const std::string safePkg = SanitizePackageId(pkg);
@@ -2793,7 +2871,7 @@ EmulatorOpResult EmulatorManager::StopServiceGroup(EmulatorBrand brand,
         return res;
     }
 
-    if (EmulatorSafetyGuard::IsForceStopBlockedPackage(safePkg)) {
+    if (!allowSensitiveOverride && EmulatorSafetyGuard::IsForceStopBlockedPackage(safePkg)) {
         int stoppedChildren = 0;
         for (const auto& svc : services) {
             if (IsCancelRequested()) {
@@ -2809,7 +2887,7 @@ EmulatorOpResult EmulatorManager::StopServiceGroup(EmulatorBrand brand,
                 L"shell am stopservice " + Utf8ToWide(safePkg + "/" + safeCls),
                 5000,
                 &cancelRequested_);
-            if (c.launched && !c.timedOut) {
+            if (c.launched && !c.timedOut && c.exitCode == 0) {
                 ++stoppedChildren;
             }
         }
@@ -2821,13 +2899,13 @@ EmulatorOpResult EmulatorManager::StopServiceGroup(EmulatorBrand brand,
             res.detail = L"Đã tự động giữ lại các tiến trình cốt lõi của " + appLabel + L" để đảm bảo ổn định.";
         } else {
             res.ok = false;
-            res.title = L"Đã bảo vệ tiến trình cốt lõi";
-            res.detail = appLabel + L" chỉ còn các dịch vụ lõi bắt buộc, không được phép ép dừng toàn bộ.";
+            res.title = L"Cần xác nhận dừng nhóm nhạy cảm";
+            res.detail = appLabel + L" là nhóm lõi — hãy xác nhận trong hộp thoại cảnh báo nếu vẫn muốn dừng.";
         }
         return res;
     }
 
-    const CommandResult cmd = RunAdbTargeted(adbPath, serial, L"shell am force-stop " + Utf8ToWide(safePkg), 8000);
+    const CommandResult cmd = RunAdbTargeted(adbPath, serial, L"shell am force-stop " + Utf8ToWide(safePkg), 8000, &cancelRequested_);
     if (!cmd.launched || cmd.timedOut || cmd.exitCode != 0) {
         BackupManager::Instance().LogError("emu_grp_force_stop", "am force-stop", cmd.timedOut ? ERROR_TIMEOUT : cmd.exitCode, safePkg);
         res.ok = false;
@@ -2847,7 +2925,8 @@ EmulatorOpResult EmulatorManager::DisableServiceGroup(EmulatorBrand brand,
                                                       const std::wstring& instanceId,
                                                       int port,
                                                       const std::string& pkg,
-                                                      const std::vector<AndroidServiceEntry>& services) {
+                                                      const std::vector<AndroidServiceEntry>& services,
+                                                      bool allowSensitiveOverride) {
     EmulatorOpResult res{};
     const std::string safePkg = SanitizePackageId(pkg);
     if (safePkg.empty()) {
@@ -2857,11 +2936,11 @@ EmulatorOpResult EmulatorManager::DisableServiceGroup(EmulatorBrand brand,
 
     const std::wstring appLabel = EmulatorSafetyGuard::GetFriendlyPackageLabel(safePkg);
 
-    if (EmulatorSafetyGuard::IsPackageCoreLocked(safePkg)) {
+    if (!allowSensitiveOverride && EmulatorSafetyGuard::IsPackageCoreLocked(safePkg)) {
         BackupManager::Instance().LogError("emu_grp_disable_lock", "IsPackageCoreLocked", ERROR_ACCESS_DENIED, safePkg);
         res.ok = false;
-        res.title = L"Nhóm lõi đã được khóa bảo vệ";
-        res.detail = appLabel + L" thuộc nhóm cốt lõi. Hãy bấm mũi tên mở rộng để chỉ tắt các dịch vụ phụ không quan trọng (nếu có).";
+        res.title = L"Cần xác nhận tắt nhóm nhạy cảm";
+        res.detail = appLabel + L" thuộc nhóm nhạy cảm — hãy xác nhận trong hộp thoại cảnh báo nếu vẫn muốn tắt.";
         return res;
     }
 
@@ -2887,15 +2966,24 @@ EmulatorOpResult EmulatorManager::DisableServiceGroup(EmulatorBrand brand,
             break;
         }
         const std::string safeCls = ExpandServiceClassName(safePkg, SanitizeServiceClass(svc.fullClassName));
-        if (safeCls.empty() || EmulatorSafetyGuard::IsServiceCoreProtected(safePkg, safeCls)) {
+        if (safeCls.empty()) {
+            continue;
+        }
+        if (!allowSensitiveOverride && EmulatorSafetyGuard::IsServiceCoreProtected(safePkg, safeCls)) {
             continue;
         }
         const std::string comp = safePkg + "/" + safeCls;
+        const bool wasDis = ContainsString(backup.disabledServices, comp);
+        AddUniqueString(backup.disabledServices, comp);
+        SaveMergedPortBackup(brand, instKey, port, backup);
+
         CommandResult c{};
         if (DisableServiceComponentCmd(adbPath, serial, comp, c)) {
-            RunAdbTargeted(adbPath, serial, L"shell am stopservice " + Utf8ToWide(comp), 4000);
+            RunAdbTargeted(adbPath, serial, L"shell am stopservice " + Utf8ToWide(comp), 4000, &cancelRequested_);
             ++disabledNow;
-            AddUniqueString(backup.disabledServices, comp);
+        } else if (!wasDis) {
+            RemoveString(backup.disabledServices, comp);
+            SaveMergedPortBackup(brand, instKey, port, backup);
         }
     }
 
@@ -2909,11 +2997,11 @@ EmulatorOpResult EmulatorManager::DisableServiceGroup(EmulatorBrand brand,
         res.ok = true;
         res.changedCount = disabledNow;
         res.title = L"Đã tắt " + std::to_wstring(disabledNow) + L" dịch vụ nền của " + appLabel;
-        res.detail = L"Mọi dịch vụ cốt lõi vẫn được bảo vệ nguyên vẹn.";
+        res.detail = L"Đã sao lưu đầy đủ — có thể bật lại bằng Khôi phục hoặc Sửa lỗi khởi động.";
     } else {
         res.ok = false;
-        res.title = L"Không có dịch vụ phụ nào tắt được";
-        res.detail = L"Các dịch vụ của " + appLabel + L" đều đang được bảo vệ hoặc đã tắt.";
+        res.title = L"Không có dịch vụ nào tắt được";
+        res.detail = L"Các dịch vụ của " + appLabel + L" không thể tắt trên ROM này hoặc đã tắt.";
     }
     return res;
 }
@@ -3195,12 +3283,178 @@ std::vector<EmulatorDeepTweakItem> EmulatorManager::BuildDeepTweaksSnapshot(
         "adb_root_render",
         L"Tối ưu Render SurfaceFlinger nâng cao",
         L"Bật tăng tốc phần cứng UI & giảm trễ khung hình SurfaceFlinger (yêu cầu ROM đã Root).",
-        EmuTweakLayer::AndroidAdb,
+        EmuTweakLayer::RootDeep,
         rootRenderOn,
         true,
         devProfile.hasRoot,
-        devProfile.hasRoot ? (rootRenderOn ? L"Đang bật" : L"Sẵn sàng Root") : L"Cần Root"
+        devProfile.hasRoot ? (rootRenderOn ? L"Đang bật" : L"Sẵn sàng Root") : L"Cần Root",
+        EmuTweakBadgeLevel::DeepRisk
     });
+
+    // --- Part 2: New ADB Deep No-Root Tweaks (ZERO duplicates!) ---
+    const bool hasGames = !devProfile.detectedGames.empty();
+    const bool sdk31Ok = (devProfile.sdkVersion >= 31);
+    const bool sdk30Ok = (devProfile.sdkVersion >= 30);
+
+    items.push_back({
+        "adb_game_mode_perf",
+        L"Chế độ Game hiệu năng cao (Android 12+)",
+        L"Gọi cmd game mode performance cho game phát hiện & bật fixed-performance-mode nếu ROM hỗ trợ.",
+        EmuTweakLayer::AndroidAdb,
+        ContainsString(backup.enabledDeepTweaks, "adb_game_mode_perf"),
+        false,
+        sdk31Ok && hasGames,
+        !sdk31Ok ? L"Cần Android 12+" : (hasGames ? L"Khuyến nghị" : L"Chưa thấy game"),
+        EmuTweakBadgeLevel::Recommended
+    });
+
+    items.push_back({
+        "adb_game_doze_whitelist",
+        L"Chống ngủ & bóp nền Game (Doze Whitelist)",
+        L"Thêm các game phát hiện được vào deviceidle whitelist & đặt am set-inactive false.",
+        EmuTweakLayer::AndroidAdb,
+        ContainsString(backup.enabledDeepTweaks, "adb_game_doze_whitelist"),
+        false,
+        hasGames,
+        hasGames ? (std::to_wstring(devProfile.detectedGames.size()) + L" game") : L"Chưa thấy game",
+        EmuTweakBadgeLevel::Recommended
+    });
+
+    items.push_back({
+        "adb_scan_diag_off",
+        L"Tắt quét nền Wi-Fi/BLE & báo lỗi chẩn đoán",
+        L"Tắt quét Wi-Fi/BLE ngầm, send_action_app_error, netstats và anr_show_background. Lưu gốc 100%.",
+        EmuTweakLayer::AndroidAdb,
+        ContainsString(backup.enabledDeepTweaks, "adb_scan_diag_off"),
+        false,
+        true,
+        L"Khuyến nghị",
+        EmuTweakBadgeLevel::Recommended
+    });
+
+    items.push_back({
+        "adb_cached_freezer",
+        L"Đóng băng tiến trình nền rảnh (Android 11+)",
+        L"Bật cached_apps_freezer & giới hạn max_cached_processes hợp lý theo RAM VM (8/12/16).",
+        EmuTweakLayer::AndroidAdb,
+        ContainsString(backup.enabledDeepTweaks, "adb_cached_freezer"),
+        false,
+        sdk30Ok,
+        sdk30Ok ? L"Khuyến nghị" : L"Cần Android 11+",
+        EmuTweakBadgeLevel::Recommended
+    });
+
+    items.push_back({
+        "adb_stay_awake",
+        L"Chống ngủ màn hình giả lập khi treo game",
+        L"Đặt stay_on_while_plugged_in = 3 để giả lập không tự tối màn khi cắm sạc/treo máy.",
+        EmuTweakLayer::AndroidAdb,
+        ContainsString(backup.enabledDeepTweaks, "adb_stay_awake"),
+        false,
+        true,
+        L"Khuyến nghị",
+        EmuTweakBadgeLevel::Recommended
+    });
+
+    items.push_back({
+        "adb_touch_pointer",
+        L"Tắt chế độ đọc màn chạm (Touch Exploration)",
+        L"Đảm bảo touch_exploration_enabled = 0 (độ nhạy trỏ chuột chỉnh bằng preset ngay bên dưới).",
+        EmuTweakLayer::AndroidAdb,
+        ContainsString(backup.enabledDeepTweaks, "adb_touch_pointer"),
+        false,
+        true,
+        L"Tùy chỉnh",
+        EmuTweakBadgeLevel::Custom
+    });
+
+    // --- Part 3: User Manual Opt-In Deep Tweaks (Default OFF, Sâu / Rủi ro) ---
+    items.push_back({
+        "adb_appops_strict_bg",
+        L"Chặn cứng chạy nền (RUN_ANY_IN_BACKGROUND)",
+        L"Đặt RUN_ANY_IN_BACKGROUND ignore cho gói rác/nền không bảo vệ (bỏ qua game & lõi boot). Có thể làm trễ thông báo.",
+        EmuTweakLayer::ManualDeep,
+        ContainsString(backup.enabledDeepTweaks, "adb_appops_strict_bg"),
+        false,
+        true,
+        L"Sâu / Rủi ro",
+        EmuTweakBadgeLevel::DeepRisk
+    });
+
+    items.push_back({
+        "adb_disable_auto_sync_misc",
+        L"Tắt định vị, upload APK & xác minh nền",
+        L"Đặt location_mode=0, upload_apk_enable=0, package_verifier_enable=0. Cảnh báo: tắt quét an toàn APK.",
+        EmuTweakLayer::ManualDeep,
+        ContainsString(backup.enabledDeepTweaks, "adb_disable_auto_sync_misc"),
+        false,
+        true,
+        L"Sâu / Rủi ro",
+        EmuTweakBadgeLevel::DeepRisk
+    });
+
+    items.push_back({
+        "adb_force_gpu_2d_hwui",
+        L"Ép render 2D bằng GPU (force_gpu_rendering)",
+        L"Bật force_gpu_rendering=1 giảm tải CPU vẽ UI Android (không trùng animator_duration_scale).",
+        EmuTweakLayer::ManualDeep,
+        ContainsString(backup.enabledDeepTweaks, "adb_force_gpu_2d_hwui"),
+        false,
+        true,
+        L"Sâu / Rủi ro",
+        EmuTweakBadgeLevel::DeepRisk
+    });
+
+    // --- Part 4: Root-Only Ultra-Deep Tweaks ---
+    items.push_back({
+        "adb_root_vm_sysctl",
+        L"Tinh chỉnh VM nhân Linux (sysctl)",
+        L"Ghi swappiness (10/20), dirty_background_ratio=5, dirty_ratio=15, vfs_cache_pressure=50 (sao lưu gốc).",
+        EmuTweakLayer::RootDeep,
+        devProfile.hasRoot && ContainsString(backup.enabledDeepTweaks, "adb_root_vm_sysctl"),
+        true,
+        devProfile.hasRoot,
+        devProfile.hasRoot ? L"Sẵn sàng Root" : L"Cần Root",
+        EmuTweakBadgeLevel::Recommended
+    });
+
+    items.push_back({
+        "adb_root_cpu_governor",
+        L"Khóa CPU governor hiệu năng (performance)",
+        L"Đặt scaling_governor=performance nếu kernel máy ảo hỗ trợ (lưu & khôi phục governor gốc từng core).",
+        EmuTweakLayer::RootDeep,
+        devProfile.hasRoot && ContainsString(backup.enabledDeepTweaks, "adb_root_cpu_governor"),
+        true,
+        devProfile.hasRoot && devProfile.hasCpuFreqPerfGov,
+        !devProfile.hasRoot ? L"Cần Root" : (devProfile.hasCpuFreqPerfGov ? L"Sẵn sàng Root" : L"Kernel không hỗ trợ"),
+        EmuTweakBadgeLevel::DeepRisk
+    });
+
+    items.push_back({
+        "adb_root_hwui_sf_extra",
+        L"HWUI skiagl & tắt SF backpressure",
+        L"Đặt debug.sf.disable_backpressure=1 và debug.hwui.renderer=skiagl (không trùng latch_unsignaled).",
+        EmuTweakLayer::RootDeep,
+        devProfile.hasRoot && ContainsString(backup.enabledDeepTweaks, "adb_root_hwui_sf_extra"),
+        true,
+        devProfile.hasRoot,
+        devProfile.hasRoot ? L"Sẵn sàng Root" : L"Cần Root",
+        EmuTweakBadgeLevel::DeepRisk
+    });
+
+    if (devProfile.hasRoot && devProfile.hasZram0) {
+        items.push_back({
+            "adb_root_zram_tune",
+            L"Tinh chỉnh zRAM / page-cluster nội bộ",
+            L"Giảm page-cluster=0 trên /proc/sys/vm/page-cluster tối ưu zRAM máy ảo (sao lưu gốc).",
+            EmuTweakLayer::RootDeep,
+            ContainsString(backup.enabledDeepTweaks, "adb_root_zram_tune"),
+            true,
+            true,
+            L"zRAM khả dụng",
+            EmuTweakBadgeLevel::DeepRisk
+        });
+    }
 
     return items;
 }
@@ -3549,24 +3803,32 @@ EmulatorOpResult EmulatorManager::SetDeepTweakEnabled(EmulatorBrand brand,
 
     if (tweakId == "adb_root_render") {
         if (!devProfile.hasRoot) {
-            res.ok = true;
+            res.ok = false;
             res.changedCount = 0;
             res.title = L"Yêu cầu quyền Root trong giả lập";
-            res.detail = L"ROM hiện tại chưa bật Root — mục tối ưu SurfaceFlinger đã được bỏ qua an toàn.";
+            res.detail = L"ROM hiện tại chưa bật Root — mục tối ưu SurfaceFlinger không được áp dụng.";
             return res;
         }
-        if (enable) {
-            RunAdbTargeted(
-                adbPath,
-                serial,
-                L"shell \"su -c 'setprop debug.sf.latch_unsignaled 1; setprop persist.sys.ui.hw 1'\"",
-                6000);
-        } else {
-            RunAdbTargeted(
-                adbPath,
-                serial,
-                L"shell \"su -c 'setprop debug.sf.latch_unsignaled 0'\"",
-                6000);
+        const CommandResult rr = RunAdbTargeted(
+            adbPath,
+            serial,
+            enable
+                ? L"shell \"su -c 'setprop debug.sf.latch_unsignaled 1; setprop persist.sys.ui.hw 1'\""
+                : L"shell \"su -c 'setprop debug.sf.latch_unsignaled 0'\"",
+            6000, &cancelRequested_);
+        if (!rr.launched || rr.timedOut || rr.exitCode != 0) {
+            BackupManager::Instance().LogError(
+                "emu_root_render",
+                "su setprop",
+                rr.timedOut ? ERROR_TIMEOUT : rr.exitCode,
+                TrimAscii(rr.stderrText.empty() ? rr.stdoutText : rr.stderrText));
+            res.ok = false;
+            res.changedCount = 0;
+            res.title = enable ? L"Không thể bật tối ưu SurfaceFlinger (Root)" : L"Không thể tắt tối ưu SurfaceFlinger";
+            res.detail = rr.timedOut
+                ? L"Lệnh su setprop hết thời gian chờ."
+                : L"Lệnh Root thất bại — giữ nguyên trạng thái cũ.";
+            return res;
         }
         markTweakFlag(tweakId, enable);
         SaveMergedPortBackup(brand, instKey, port, backup);
@@ -3578,6 +3840,429 @@ EmulatorOpResult EmulatorManager::SetDeepTweakEnabled(EmulatorBrand brand,
             ? L"Đã kích hoạt tăng tốc phần cứng UI và giảm trễ khung hình SurfaceFlinger."
             : L"Đã đưa thông số SurfaceFlinger về mặc định.";
         return res;
+    }
+
+    // Helper lambdas for Zero-Stub validation and saving/restoring original Android settings/props/sysctl
+    auto isCmdOk = [](const CommandResult& c) noexcept {
+        return c.launched && !c.timedOut && c.exitCode == 0;
+    };
+    auto isDigitsOnly = [](const std::string& s) noexcept {
+        if (s.empty() || s.size() > 10) return false;
+        for (char ch : s) {
+            if (ch < '0' || ch > '9') return false;
+        }
+        return true;
+    };
+    auto isSafeToken = [](const std::string& s) noexcept {
+        if (s.empty() || s.size() > 48) return false;
+        for (char ch : s) {
+            const bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                            (ch >= '0' && ch <= '9') || ch == '.' || ch == '_' || ch == '-';
+            if (!ok) return false;
+        }
+        return true;
+    };
+    auto lastErrDetail = [](const CommandResult& c) -> std::wstring {
+        if (c.timedOut) return L"Lệnh ADB hết thời gian chờ.";
+        const std::string msg = TrimAscii(c.stderrText.empty() ? c.stdoutText : c.stderrText);
+        return msg.empty() ? L"Lệnh ADB thất bại (exitCode != 0)." : Utf8ToWide(msg);
+    };
+    auto saveOrigKvOnce = [&](const std::string& key, const std::string& val) {
+        const std::string prefix = key + "=";
+        for (const auto& kv : backup.origSettingsKv) {
+            if (kv.rfind(prefix, 0) == 0) return;
+        }
+        backup.origSettingsKv.push_back(prefix + val);
+    };
+    auto getOrigKv = [&](const std::string& key, const std::string& fallback) -> std::string {
+        const std::string prefix = key + "=";
+        for (const auto& kv : backup.origSettingsKv) {
+            if (kv.rfind(prefix, 0) == 0) return kv.substr(prefix.size());
+        }
+        return fallback;
+    };
+    auto setSettingTracked = [&](const wchar_t* ns, const wchar_t* key, const wchar_t* newVal, const char* backupKey,
+                                 std::wstring& errOut) -> bool {
+        if (enable) {
+            const CommandResult q = RunAdbTargeted(adbPath, serial,
+                std::wstring(L"shell settings get ") + ns + L" " + key, 3000, &cancelRequested_);
+            const std::string cur = TrimAscii(q.stdoutText);
+            if (isCmdOk(q) && !cur.empty() && cur != "null" &&
+                cur.find('\n') == std::string::npos && cur.find(' ') == std::string::npos) {
+                saveOrigKvOnce(backupKey, cur);
+            }
+            const CommandResult wr = RunAdbTargeted(adbPath, serial,
+                std::wstring(L"shell settings put ") + ns + L" " + key + L" " + newVal, 4000, &cancelRequested_);
+            if (!isCmdOk(wr)) {
+                if (errOut.empty()) errOut = lastErrDetail(wr);
+                return false;
+            }
+            return true;
+        }
+        const std::string orig = getOrigKv(backupKey, "");
+        CommandResult wr{};
+        if (orig.empty()) {
+            wr = RunAdbTargeted(adbPath, serial,
+                std::wstring(L"shell settings delete ") + ns + L" " + key, 4000, &cancelRequested_);
+        } else if (isSafeToken(orig)) {
+            wr = RunAdbTargeted(adbPath, serial,
+                std::wstring(L"shell settings put ") + ns + L" " + key + L" " + Utf8ToWide(orig), 4000, &cancelRequested_);
+        } else {
+            if (errOut.empty()) errOut = L"Giá trị gốc trong sao lưu không hợp lệ.";
+            return false;
+        }
+        if (!isCmdOk(wr)) {
+            if (errOut.empty()) errOut = lastErrDetail(wr);
+            return false;
+        }
+        return true;
+    };
+    auto finishTweak = [&](int okCount, const wchar_t* titleOn, const wchar_t* titleOff,
+                           const std::wstring& okDetail, const std::wstring& errDetail) -> EmulatorOpResult {
+        EmulatorOpResult r{};
+        if (okCount <= 0) {
+            r.ok = false;
+            r.changedCount = 0;
+            r.title = enable ? L"Không thể bật tinh chỉnh (ADB báo lỗi)" : L"Không thể khôi phục tinh chỉnh";
+            r.detail = errDetail.empty() ? L"ROM không hỗ trợ hoặc đã mất kết nối ADB." : errDetail;
+            return r;
+        }
+        markTweakFlag(tweakId, enable);
+        SaveMergedPortBackup(brand, instKey, port, backup);
+        r.ok = true;
+        r.changedCount = okCount;
+        r.title = enable ? titleOn : titleOff;
+        r.detail = okDetail;
+        return r;
+    };
+
+    if (tweakId == "adb_game_mode_perf") {
+        if (devProfile.sdkVersion < 31) {
+            res.ok = false;
+            res.title = L"Cần Android 12+ (SDK ≥ 31)";
+            res.detail = L"ROM hiện tại không hỗ trợ cmd game mode.";
+            return res;
+        }
+        int touched = 0;
+        std::wstring firstErr;
+        for (const auto& g : devProfile.detectedGames) {
+            const std::string safePkg = SanitizePackageId(g);
+            if (safePkg.empty()) continue;
+            const std::wstring wMode = enable ? L"performance " : L"standard ";
+            const CommandResult c = RunAdbTargeted(adbPath, serial, L"shell cmd game mode " + wMode + Utf8ToWide(safePkg), 5000, &cancelRequested_);
+            if (isCmdOk(c)) ++touched;
+            else if (firstErr.empty()) firstErr = lastErrDetail(c);
+        }
+        const CommandResult cp = RunAdbTargeted(adbPath, serial,
+            std::wstring(L"shell cmd power set-fixed-performance-mode-enabled ") + (enable ? L"true" : L"false"),
+            4000, &cancelRequested_);
+        if (isCmdOk(cp)) ++touched;
+        else if (firstErr.empty()) firstErr = lastErrDetail(cp);
+        return finishTweak(touched,
+            L"Đã bật chế độ Game hiệu năng cao",
+            L"Đã đưa Game Mode về chuẩn",
+            L"Đã ghi thành công " + std::to_wstring(touched) + L" lệnh Game Mode / Power.",
+            firstErr);
+    }
+
+    if (tweakId == "adb_game_doze_whitelist") {
+        int touched = 0;
+        std::wstring firstErr;
+        for (const auto& g : devProfile.detectedGames) {
+            const std::string safePkg = SanitizePackageId(g);
+            if (safePkg.empty()) continue;
+            const std::wstring wPkg = Utf8ToWide(safePkg);
+            const CommandResult cw = RunAdbTargeted(adbPath, serial,
+                std::wstring(L"shell dumpsys deviceidle whitelist ") + (enable ? L"+" : L"-") + wPkg,
+                4000, &cancelRequested_);
+            bool ok = isCmdOk(cw);
+            if (!ok && firstErr.empty()) firstErr = lastErrDetail(cw);
+            if (enable) {
+                (void)RunAdbTargeted(adbPath, serial, L"shell am set-inactive " + wPkg + L" false", 4000, &cancelRequested_);
+            }
+            if (ok) ++touched;
+        }
+        return finishTweak(touched,
+            L"Đã chống ngủ & bóp nền Game",
+            L"Đã gỡ game khỏi Doze whitelist",
+            L"Áp dụng thành công trên " + std::to_wstring(touched) + L" game.",
+            firstErr);
+    }
+
+    if (tweakId == "adb_scan_diag_off") {
+        std::wstring firstErr;
+        int okCount = 0;
+        okCount += setSettingTracked(L"global", L"wifi_scan_always_enabled", L"0", "g.wifi_scan", firstErr) ? 1 : 0;
+        okCount += setSettingTracked(L"global", L"ble_scan_always_enabled", L"0", "g.ble_scan", firstErr) ? 1 : 0;
+        okCount += setSettingTracked(L"global", L"send_action_app_error", L"0", "g.send_err", firstErr) ? 1 : 0;
+        okCount += setSettingTracked(L"global", L"netstats_enabled", L"0", "g.netstats", firstErr) ? 1 : 0;
+        okCount += setSettingTracked(L"secure", L"anr_show_background", L"0", "s.anr_bg", firstErr) ? 1 : 0;
+        return finishTweak(okCount,
+            L"Đã tắt quét nền Wi-Fi/BLE & báo lỗi",
+            L"Đã khôi phục quét nền & chẩn đoán",
+            enable ? (L"Đã ghi " + std::to_wstring(okCount) + L"/5 thiết lập và lưu bản gốc.") : L"Đã trả lại đúng thông số ban đầu.",
+            firstErr);
+    }
+
+    if (tweakId == "adb_cached_freezer") {
+        if (devProfile.sdkVersion < 30) {
+            res.ok = false;
+            res.title = L"Cần Android 11+ (SDK ≥ 30)";
+            return res;
+        }
+        int okCount = 0;
+        std::wstring firstErr;
+        if (enable) {
+            const int cap = (devProfile.vmTotalRamMb > 0 && devProfile.vmTotalRamMb <= 2048) ? 8
+                          : ((devProfile.vmTotalRamMb > 0 && devProfile.vmTotalRamMb <= 4096) ? 12 : 16);
+            const CommandResult c1 = RunAdbTargeted(adbPath, serial, L"shell settings put global cached_apps_freezer enabled", 4000, &cancelRequested_);
+            const CommandResult c2 = RunAdbTargeted(adbPath, serial, L"shell device_config put activity_manager_native_boot use_freezer true", 4000, &cancelRequested_);
+            const CommandResult c3 = RunAdbTargeted(adbPath, serial, L"shell device_config put activity_manager max_cached_processes " + std::to_wstring(cap), 4000, &cancelRequested_);
+            okCount = (isCmdOk(c1) ? 1 : 0) + (isCmdOk(c2) ? 1 : 0) + (isCmdOk(c3) ? 1 : 0);
+            if (!isCmdOk(c1)) firstErr = lastErrDetail(c1);
+            else if (!isCmdOk(c2)) firstErr = lastErrDetail(c2);
+            else if (!isCmdOk(c3)) firstErr = lastErrDetail(c3);
+        } else {
+            const CommandResult c1 = RunAdbTargeted(adbPath, serial, L"shell settings put global cached_apps_freezer device_default", 4000, &cancelRequested_);
+            const CommandResult c2 = RunAdbTargeted(adbPath, serial, L"shell device_config delete activity_manager_native_boot use_freezer", 4000, &cancelRequested_);
+            const CommandResult c3 = RunAdbTargeted(adbPath, serial, L"shell device_config delete activity_manager max_cached_processes", 4000, &cancelRequested_);
+            okCount = (isCmdOk(c1) ? 1 : 0) + (isCmdOk(c2) ? 1 : 0) + (isCmdOk(c3) ? 1 : 0);
+            if (!isCmdOk(c1)) firstErr = lastErrDetail(c1);
+        }
+        return finishTweak(okCount,
+            L"Đã bật đóng băng tiến trình nền rảnh",
+            L"Đã khôi phục cấu hình freezer mặc định",
+            L"Đã áp dụng " + std::to_wstring(okCount) + L"/3 lệnh freezer.",
+            firstErr);
+    }
+
+    if (tweakId == "adb_stay_awake") {
+        std::wstring firstErr;
+        const int okCount = setSettingTracked(L"global", L"stay_on_while_plugged_in", L"3", "g.stay_awake", firstErr) ? 1 : 0;
+        return finishTweak(okCount,
+            L"Đã bật chống ngủ màn hình giả lập",
+            L"Đã khôi phục thời gian ngủ màn hình",
+            L"",
+            firstErr);
+    }
+
+    if (tweakId == "adb_touch_pointer") {
+        std::wstring firstErr;
+        const int okCount = setSettingTracked(L"secure", L"touch_exploration_enabled", L"0", "s.touch_expl", firstErr) ? 1 : 0;
+        return finishTweak(okCount,
+            L"Đã tắt touch_exploration_enabled",
+            L"Đã khôi phục touch_exploration_enabled",
+            L"",
+            firstErr);
+    }
+
+    if (tweakId == "adb_appops_strict_bg") {
+        int touched = 0;
+        std::wstring firstErr;
+        for (const auto& rawPkg : EmulatorSafetyGuard::GetSafeBloatAdPackageList()) {
+            const std::string safePkg = SanitizePackageId(rawPkg);
+            if (safePkg.empty() || EmulatorSafetyGuard::IsEmulatorBootProtected(safePkg) ||
+                EmulatorSafetyGuard::IsPopularGamePackage(safePkg)) {
+                continue;
+            }
+            const std::wstring wPkg = Utf8ToWide(safePkg);
+            const CommandResult c = RunAdbTargeted(adbPath, serial,
+                L"shell cmd appops set " + wPkg + L" RUN_ANY_IN_BACKGROUND " + (enable ? L"ignore" : L"allow"),
+                4000, &cancelRequested_);
+            if (isCmdOk(c)) ++touched;
+            else if (firstErr.empty()) firstErr = lastErrDetail(c);
+        }
+        return finishTweak(touched,
+            L"Đã chặn cứng chạy nền gói rác",
+            L"Đã mở lại RUN_ANY_IN_BACKGROUND",
+            L"Áp dụng trên " + std::to_wstring(touched) + L" gói không bảo vệ (giữ nguyên game & lõi boot).",
+            firstErr);
+    }
+
+    if (tweakId == "adb_disable_auto_sync_misc") {
+        std::wstring firstErr;
+        int okCount = 0;
+        okCount += setSettingTracked(L"secure", L"location_mode", L"0", "s.loc_mode", firstErr) ? 1 : 0;
+        okCount += setSettingTracked(L"global", L"upload_apk_enable", L"0", "g.upload_apk", firstErr) ? 1 : 0;
+        okCount += setSettingTracked(L"global", L"package_verifier_enable", L"0", "g.pkg_verif", firstErr) ? 1 : 0;
+        return finishTweak(okCount,
+            L"Đã tắt định vị, upload APK & xác minh nền",
+            L"Đã khôi phục định vị & bảo mật APK",
+            L"Đã cập nhật " + std::to_wstring(okCount) + L"/3 thiết lập.",
+            firstErr);
+    }
+
+    if (tweakId == "adb_force_gpu_2d_hwui") {
+        std::wstring firstErr;
+        const int okCount = setSettingTracked(L"global", L"force_gpu_rendering", L"1", "g.force_gpu_2d", firstErr) ? 1 : 0;
+        return finishTweak(okCount,
+            L"Đã bật force_gpu_rendering",
+            L"Đã khôi phục force_gpu_rendering",
+            L"",
+            firstErr);
+    }
+
+    if (tweakId == "adb_root_vm_sysctl") {
+        if (!devProfile.hasRoot) {
+            res.ok = false;
+            res.title = L"Yêu cầu quyền Root trong giả lập";
+            return res;
+        }
+        const int targetSwap = (devProfile.vmTotalRamMb > 0 && devProfile.vmTotalRamMb <= 3072) ? 20 : 10;
+        int okCount = 0;
+        std::wstring firstErr;
+        auto applySysctl = [&](const char* key, const char* path, int newVal) {
+            if (enable) {
+                const CommandResult q = RunAdbTargeted(adbPath, serial,
+                    L"shell \"su -c 'cat " + Utf8ToWide(path) + L" 2>/dev/null'\"", 3000, &cancelRequested_);
+                const std::string cur = TrimAscii(q.stdoutText);
+                if (isCmdOk(q) && isDigitsOnly(cur)) saveOrigKvOnce(key, cur);
+                const CommandResult wr = RunAdbTargeted(adbPath, serial,
+                    L"shell \"su -c 'echo " + std::to_wstring(newVal) + L" > " + Utf8ToWide(path) + L"'\"", 3000, &cancelRequested_);
+                if (isCmdOk(wr)) ++okCount;
+                else if (firstErr.empty()) firstErr = lastErrDetail(wr);
+            } else {
+                const std::string orig = getOrigKv(key, "");
+                if (!orig.empty()) {
+                    if (!isDigitsOnly(orig)) {
+                        if (firstErr.empty()) firstErr = L"Giá trị sysctl gốc không hợp lệ (đã chặn lệnh shell).";
+                        return;
+                    }
+                    const CommandResult wr = RunAdbTargeted(adbPath, serial,
+                        L"shell \"su -c 'echo " + Utf8ToWide(orig) + L" > " + Utf8ToWide(path) + L"'\"", 3000, &cancelRequested_);
+                    if (isCmdOk(wr)) ++okCount;
+                    else if (firstErr.empty()) firstErr = lastErrDetail(wr);
+                }
+            }
+        };
+        applySysctl("vm.swap", "/proc/sys/vm/swappiness", targetSwap);
+        applySysctl("vm.dbg", "/proc/sys/vm/dirty_background_ratio", 5);
+        applySysctl("vm.dr", "/proc/sys/vm/dirty_ratio", 15);
+        applySysctl("vm.vfs", "/proc/sys/vm/vfs_cache_pressure", 50);
+        if (!enable && okCount == 0 && firstErr.empty()) {
+            markTweakFlag(tweakId, false);
+            SaveMergedPortBackup(brand, instKey, port, backup);
+            res.ok = true;
+            res.changedCount = 0;
+            res.title = L"Không có giá trị VM gốc để khôi phục";
+            res.detail = L"Đã gỡ cờ tối ưu VM để công tắc không bị kẹt ở trạng thái BẬT.";
+            return res;
+        }
+        return finishTweak(okCount,
+            L"Đã tinh chỉnh VM nhân Linux (Root)",
+            L"Đã khôi phục thông số VM gốc",
+            L"Đã cập nhật " + std::to_wstring(okCount) + L"/4 thông số VM.",
+            firstErr);
+    }
+
+    if (tweakId == "adb_root_cpu_governor") {
+        if (!devProfile.hasRoot || !devProfile.hasCpuFreqPerfGov) {
+            res.ok = false;
+            res.title = L"Kernel không hỗ trợ governor performance";
+            return res;
+        }
+        int okCount = 0;
+        std::wstring firstErr;
+        if (enable) {
+            const CommandResult q = RunAdbTargeted(adbPath, serial,
+                L"shell \"su -c 'cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null'\"", 2500, &cancelRequested_);
+            const std::string cur = TrimAscii(q.stdoutText);
+            if (isCmdOk(q) && isSafeToken(cur)) saveOrigKvOnce("cpu.gov", cur);
+            const CommandResult wr = RunAdbTargeted(adbPath, serial,
+                L"shell \"su -c 'for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do echo performance > $g; done'\"", 4000, &cancelRequested_);
+            if (isCmdOk(wr)) okCount = 1;
+            else firstErr = lastErrDetail(wr);
+        } else {
+            const std::string orig = getOrigKv("cpu.gov", "schedutil");
+            if (!isSafeToken(orig)) {
+                res.ok = false;
+                res.title = L"Giá trị governor gốc không hợp lệ";
+                res.detail = L"Đã chặn nội suy vào shell Root để đảm bảo an toàn.";
+                return res;
+            }
+            const CommandResult wr = RunAdbTargeted(adbPath, serial,
+                L"shell \"su -c 'for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do echo " + Utf8ToWide(orig) + L" > $g; done'\"", 4000, &cancelRequested_);
+            if (isCmdOk(wr)) okCount = 1;
+            else firstErr = lastErrDetail(wr);
+        }
+        return finishTweak(okCount,
+            L"Đã khóa CPU governor performance (Root)",
+            L"Đã khôi phục CPU governor gốc",
+            L"",
+            firstErr);
+    }
+
+    if (tweakId == "adb_root_hwui_sf_extra") {
+        if (!devProfile.hasRoot) {
+            res.ok = false;
+            res.title = L"Yêu cầu quyền Root trong giả lập";
+            return res;
+        }
+        int okCount = 0;
+        std::wstring firstErr;
+        if (enable) {
+            const CommandResult q = RunAdbTargeted(adbPath, serial,
+                L"shell \"su -c 'getprop debug.hwui.renderer'\"", 2500, &cancelRequested_);
+            const std::string cur = TrimAscii(q.stdoutText);
+            if (isCmdOk(q) && isSafeToken(cur)) saveOrigKvOnce("prop.hwui_ren", cur);
+            else saveOrigKvOnce("prop.hwui_ren", "opengl");
+            const CommandResult wr = RunAdbTargeted(adbPath, serial,
+                L"shell \"su -c 'setprop debug.sf.disable_backpressure 1; setprop debug.hwui.renderer skiagl'\"", 4000, &cancelRequested_);
+            if (isCmdOk(wr)) okCount = 2;
+            else firstErr = lastErrDetail(wr);
+        } else {
+            const std::string orig = getOrigKv("prop.hwui_ren", "opengl");
+            if (!isSafeToken(orig)) {
+                res.ok = false;
+                res.title = L"Giá trị hwui.renderer gốc không hợp lệ";
+                res.detail = L"Đã chặn nội suy vào shell Root để đảm bảo an toàn.";
+                return res;
+            }
+            const CommandResult wr = RunAdbTargeted(adbPath, serial,
+                L"shell \"su -c 'setprop debug.sf.disable_backpressure 0; setprop debug.hwui.renderer " + Utf8ToWide(orig) + L"'\"", 4000, &cancelRequested_);
+            if (isCmdOk(wr)) okCount = 2;
+            else firstErr = lastErrDetail(wr);
+        }
+        return finishTweak(okCount,
+            L"Đã bật skiagl & tắt SF backpressure (Root)",
+            L"Đã khôi phục HWUI/SF gốc",
+            L"",
+            firstErr);
+    }
+
+    if (tweakId == "adb_root_zram_tune") {
+        if (!devProfile.hasRoot || !devProfile.hasZram0) {
+            res.ok = false;
+            res.title = L"Thiết bị không hỗ trợ zRAM";
+            return res;
+        }
+        int okCount = 0;
+        std::wstring firstErr;
+        if (enable) {
+            const CommandResult q = RunAdbTargeted(adbPath, serial,
+                L"shell \"su -c 'cat /proc/sys/vm/page-cluster 2>/dev/null'\"", 2500, &cancelRequested_);
+            const std::string cur = TrimAscii(q.stdoutText);
+            if (isCmdOk(q) && isDigitsOnly(cur)) saveOrigKvOnce("vm.pc", cur);
+            const CommandResult wr = RunAdbTargeted(adbPath, serial, L"shell \"su -c 'echo 0 > /proc/sys/vm/page-cluster'\"", 3000, &cancelRequested_);
+            if (isCmdOk(wr)) okCount = 1;
+            else firstErr = lastErrDetail(wr);
+        } else {
+            const std::string orig = getOrigKv("vm.pc", "3");
+            if (!isDigitsOnly(orig)) {
+                res.ok = false;
+                res.title = L"Giá trị page-cluster gốc không hợp lệ";
+                res.detail = L"Đã chặn nội suy vào shell Root để đảm bảo an toàn.";
+                return res;
+            }
+            const CommandResult wr = RunAdbTargeted(adbPath, serial, L"shell \"su -c 'echo " + Utf8ToWide(orig) + L" > /proc/sys/vm/page-cluster'\"", 3000, &cancelRequested_);
+            if (isCmdOk(wr)) okCount = 1;
+            else firstErr = lastErrDetail(wr);
+        }
+        return finishTweak(okCount,
+            L"Đã tối ưu page-cluster zRAM (Root)",
+            L"Đã khôi phục page-cluster gốc",
+            L"",
+            firstErr);
     }
 
     res.ok = false;
@@ -3621,9 +4306,13 @@ EmulatorOpResult EmulatorManager::RunAutoOptimize(EmulatorBrand brand,
     int skippedCount = 0;
     int disabledBloatCount = 0;
     int disabledSvcCount = 0;
+    int adbTweakCount = 0;
+    int adbErrorCount = 0;
     int compiledGamesCount = 0;
     uint64_t freedLogBytes = 0ULL;
     uint64_t purgedRamMb = 0ULL;
+    uint64_t freedAndroidRamMb = 0ULL;
+    std::vector<std::string> appliedAdbIds;
 
     const auto isAborted = [&]() noexcept {
         return IsCancelRequested() || IsCancelled(cancelFlag);
@@ -3659,6 +4348,12 @@ EmulatorOpResult EmulatorManager::RunAutoOptimize(EmulatorBrand brand,
                 bloatCandidates.insert(entry.pkg);
             }
         }
+        // Also scan directly from devProfile.installedPackages so auto-optimize doesn't miss anything
+        for (const auto& pkg : devProfile.installedPackages) {
+            if (EmulatorSafetyGuard::IsPackageSafeBloatAd(pkg)) {
+                bloatCandidates.insert(pkg);
+            }
+        }
 
         for (const auto& rawPkg : bloatCandidates) {
             if (isAborted()) {
@@ -3679,6 +4374,8 @@ EmulatorOpResult EmulatorManager::RunAutoOptimize(EmulatorBrand brand,
             } else if (out == PkgDisableOutcome::SkippedProtected ||
                        out == PkgDisableOutcome::SkippedNotInstalled) {
                 ++skippedCount;
+            } else {
+                ++adbErrorCount;
             }
         }
         if (disabledBloatCount > 0) {
@@ -3686,7 +4383,7 @@ EmulatorOpResult EmulatorManager::RunAutoOptimize(EmulatorBrand brand,
             appliedCount += disabledBloatCount;
         }
 
-        // Safe non-protected telemetry services ONLY (every boot-protected service is strictly skipped!)
+        // Safe debug/telemetry/sync services ONLY (IsServiceSafeAutoDisable keeps auth/login/push/Play/games protected!)
         std::unordered_set<std::string> seenSvc;
         for (const auto& svc : scannedServices) {
             if (isAborted()) {
@@ -3700,8 +4397,7 @@ EmulatorOpResult EmulatorManager::RunAutoOptimize(EmulatorBrand brand,
             if (safePkg.empty() || safeCls.empty()) {
                 continue;
             }
-            if (EmulatorSafetyGuard::IsEmulatorBootProtected(safePkg) ||
-                !EmulatorSafetyGuard::IsServiceSafeAutoDisable(safePkg, safeCls)) {
+            if (!EmulatorSafetyGuard::IsServiceSafeAutoDisable(safePkg, safeCls)) {
                 ++skippedCount;
                 continue;
             }
@@ -3719,6 +4415,8 @@ EmulatorOpResult EmulatorManager::RunAutoOptimize(EmulatorBrand brand,
             }
         }
         appliedCount += disabledSvcCount;
+        // Persist Step 1 immediately before Step 2 invokes SetDeepTweakEnabled (which reloads backup)
+        SaveMergedPortBackup(brand, instId, port, backup);
     }
 
     if (isAborted()) {
@@ -3727,31 +4425,69 @@ EmulatorOpResult EmulatorManager::RunAutoOptimize(EmulatorBrand brand,
     }
 
     // -----------------------------------------------------------------------
-    // STEP 2/4: Tier 1 Animations/Touch + Android RAM Trim + ART Game Compile + Optional Root Render
+    // STEP 2/4: Full ADB Performance Tweaks + RAM Purge (real before/after MB)
     // -----------------------------------------------------------------------
-    emit(2, L"Bước 2/4 • Đang tối ưu cảm ứng, xả RAM Android & biên dịch ART cho Game...");
+    emit(2, L"Bước 2/4 • Đang áp dụng tinh chỉnh hiệu năng ADB, Game Mode & xả RAM Android...");
 
     if (online && !isAborted()) {
-        // adb_anim_touch
-        RunAdbTargeted(adbPath, serial, L"shell settings put global window_animation_scale 0", 5000, &cancelRequested_);
-        RunAdbTargeted(adbPath, serial, L"shell settings put global transition_animation_scale 0", 5000, &cancelRequested_);
-        RunAdbTargeted(adbPath, serial, L"shell settings put global animator_duration_scale 0", 5000, &cancelRequested_);
-        RunAdbTargeted(adbPath, serial, L"shell settings put system haptic_feedback_enabled 0", 5000, &cancelRequested_);
-        RunAdbTargeted(adbPath, serial, L"shell settings put system sound_effects_enabled 0", 5000, &cancelRequested_);
-        RunAdbTargeted(adbPath, serial, L"shell settings put secure long_press_timeout 250", 5000, &cancelRequested_);
-        RunAdbTargeted(adbPath, serial, L"shell settings put secure limit_ad_tracking 1", 5000, &cancelRequested_);
-        AddUniqueString(backup.enabledDeepTweaks, "adb_anim_touch");
-        ++appliedCount;
-
-        // adb_trim_ram
-        RunAdbTargeted(adbPath, serial, L"shell pm trim-caches 999999999999", 20000, &cancelRequested_);
-        RunAdbTargeted(adbPath, serial, L"shell am kill-all", 10000, &cancelRequested_);
-        RunAdbTargeted(adbPath, serial, L"shell \"rm -rf /data/local/tmp/*\"", 8000, &cancelRequested_);
-        if (devProfile.hasRoot) {
-            RunAdbTargeted(adbPath, serial, L"shell \"su -c 'sync; echo 3 > /proc/sys/vm/drop_caches'\"", 8000, &cancelRequested_);
+        // adb_anim_touch (animation scales = 0, haptic/sound effects off, touch responsiveness)
+        {
+            const CommandResult c1 = RunAdbTargeted(adbPath, serial, L"shell settings put global window_animation_scale 0", 5000, &cancelRequested_);
+            const CommandResult c2 = RunAdbTargeted(adbPath, serial, L"shell settings put global transition_animation_scale 0", 5000, &cancelRequested_);
+            const CommandResult c3 = RunAdbTargeted(adbPath, serial, L"shell settings put global animator_duration_scale 0", 5000, &cancelRequested_);
+            RunAdbTargeted(adbPath, serial, L"shell settings put system haptic_feedback_enabled 0", 5000, &cancelRequested_);
+            RunAdbTargeted(adbPath, serial, L"shell settings put system sound_effects_enabled 0", 5000, &cancelRequested_);
+            RunAdbTargeted(adbPath, serial, L"shell settings put secure long_press_timeout 250", 5000, &cancelRequested_);
+            RunAdbTargeted(adbPath, serial, L"shell settings put secure limit_ad_tracking 1", 5000, &cancelRequested_);
+            if (c1.launched && c1.exitCode == 0 && c2.launched && c2.exitCode == 0 && c3.launched && c3.exitCode == 0) {
+                appliedAdbIds.push_back("adb_anim_touch");
+                ++adbTweakCount;
+                ++appliedCount;
+            } else {
+                ++adbErrorCount;
+            }
         }
-        AddUniqueString(backup.enabledDeepTweaks, "adb_trim_ram");
-        ++appliedCount;
+
+        // Reuse SetDeepTweakEnabled so origSettingsKv & enabledDeepTweaks are tracked & verified (Zero Stub!)
+        auto applyDeepAdb = [&](const std::string& id, bool allowed) {
+            if (isAborted() || !allowed) {
+                ++skippedCount;
+                return;
+            }
+            const EmulatorOpResult r = SetDeepTweakEnabled(brand, instanceId, port, id, true);
+            if (r.ok) {
+                appliedAdbIds.push_back(id);
+                ++adbTweakCount;
+                ++appliedCount;
+            } else {
+                ++adbErrorCount;
+            }
+        };
+        applyDeepAdb("adb_game_mode_perf", devProfile.sdkVersion >= 31 && !devProfile.detectedGames.empty());
+        applyDeepAdb("adb_game_doze_whitelist", !devProfile.detectedGames.empty());
+        applyDeepAdb("adb_scan_diag_off", true);
+        applyDeepAdb("adb_cached_freezer", devProfile.sdkVersion >= 30);
+        applyDeepAdb("adb_stay_awake", true);
+
+        // Reload backup so Step 3/4 preserves every origSettingsKv/flag written by SetDeepTweakEnabled
+        backup = LoadMergedPortBackup(brand, instId, port);
+        if (std::find(appliedAdbIds.begin(), appliedAdbIds.end(), "adb_anim_touch") != appliedAdbIds.end()) {
+            AddUniqueString(backup.enabledDeepTweaks, "adb_anim_touch");
+        }
+
+        // adb_trim_ram + real freed Android RAM measurement (reusing PurgeAndroidRamSync!)
+        const AndroidRamPurgeResult pr = PurgeAndroidRamSync(brand, instanceId, port);
+        if (pr.freeAfterMb > pr.freeBeforeMb) {
+            freedAndroidRamMb = pr.freeAfterMb - pr.freeBeforeMb;
+        }
+        if (pr.ok) {
+            AddUniqueString(backup.enabledDeepTweaks, "adb_trim_ram");
+            appliedAdbIds.push_back("adb_trim_ram");
+            ++adbTweakCount;
+            ++appliedCount;
+        } else {
+            ++adbErrorCount;
+        }
 
         // adb_art_compile (SDK >= 24, detected games ONLY — NEVER -a!)
         if (devProfile.sdkVersion >= 24 && !devProfile.detectedGames.empty()) {
@@ -3771,22 +4507,30 @@ EmulatorOpResult EmulatorManager::RunAutoOptimize(EmulatorBrand brand,
             }
             if (compiledGamesCount > 0) {
                 AddUniqueString(backup.enabledDeepTweaks, "adb_art_compile");
+                appliedAdbIds.push_back("adb_art_compile");
+                ++adbTweakCount;
                 ++appliedCount;
             }
         } else {
             ++skippedCount;
         }
 
-        // adb_root_render — ONLY if rooted, otherwise count as cleanly skipped!
+        // adb_root_render — ONLY if rooted
         if (devProfile.hasRoot && !isAborted()) {
-            RunAdbTargeted(
+            const CommandResult rr = RunAdbTargeted(
                 adbPath,
                 serial,
                 L"shell \"su -c 'setprop debug.sf.latch_unsignaled 1; setprop persist.sys.ui.hw 1'\"",
                 6000,
                 &cancelRequested_);
-            AddUniqueString(backup.enabledDeepTweaks, "adb_root_render");
-            ++appliedCount;
+            if (rr.launched && !rr.timedOut && rr.exitCode == 0) {
+                AddUniqueString(backup.enabledDeepTweaks, "adb_root_render");
+                appliedAdbIds.push_back("adb_root_render");
+                ++adbTweakCount;
+                ++appliedCount;
+            } else {
+                ++adbErrorCount;
+            }
         } else {
             ++skippedCount;
         }
@@ -3855,29 +4599,6 @@ EmulatorOpResult EmulatorManager::RunAutoOptimize(EmulatorBrand brand,
     AddUniqueString(backup.enabledDeepTweaks, "host_purge_ram");
     ++appliedCount;
 
-    // Defender exclusion on InstallDir + DataDir (best-effort)
-    {
-        std::vector<std::wstring> dirs;
-        if (!profile.installDir.empty() && DirExists(profile.installDir)) {
-            dirs.push_back(profile.installDir);
-        }
-        if (!profile.dataDir.empty() && DirExists(profile.dataDir) &&
-            ToLowerWide(profile.dataDir) != ToLowerWide(profile.installDir)) {
-            dirs.push_back(profile.dataDir);
-        }
-        const std::wstring psExe = GetSystem32Tool(L"WindowsPowerShell\\v1.0\\powershell.exe");
-        for (const auto& dir : dirs) {
-            const std::wstring safeDir = SanitizePowerShellSingleQuoted(dir);
-            const std::wstring psArgs =
-                L"-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "
-                L"\"Add-MpPreference -ExclusionPath '" + safeDir + L"'\"";
-            const CommandResult mpRes = RunHidden(psExe, psArgs, 15000);
-            if (mpRes.launched && mpRes.exitCode == 0) {
-                ++appliedCount;
-            }
-        }
-    }
-
     // Delete ONLY old .log files inside DataDir\Logs & Engine\UserData\Logs
     if (profile.installed) {
         int deletedLogs = 0;
@@ -3889,10 +4610,24 @@ EmulatorOpResult EmulatorManager::RunAutoOptimize(EmulatorBrand brand,
         }
     }
 
+    // Safe bluestacks.conf promo cleanup ONLY when emulator is completely closed (first-touch backup guarded!)
+    if (FindRunningHdProcesses(brand, profile.installDir, false, false).empty() &&
+        !profile.configPath.empty() && FileExists(profile.configPath)) {
+        const BlueStacksConfSettings cs = ReadBlueStacksConfSettingsSync(brand, instanceId);
+        if (cs.exists && cs.promoKeysFound > 0 && !cs.disablePromo) {
+            const EmulatorOpResult cr = ApplyBlueStacksConfSettingsSync(
+                brand, instanceId, cs.highFps, cs.maxFps, cs.cpus, cs.ramMb, true);
+            if (cr.ok) {
+                ++appliedCount;
+            }
+        }
+    }
+
     // -----------------------------------------------------------------------
-    // STEP 4/4: Atomic save to config/emulator_backup_<port>.json & report
+    // STEP 4/4: Atomic save to config/emulator_backup_<port>.json & honest report
     // -----------------------------------------------------------------------
     emit(4, L"Bước 4/4 • Đang lưu bản sao lưu hoàn tác an toàn...");
+    MergeUniqueStrings(backup.lastRecommendedApplied, appliedAdbIds);
     SaveMergedPortBackup(brand, instId, port, backup);
 
     std::ostringstream stateJson;
@@ -3904,10 +4639,12 @@ EmulatorOpResult EmulatorManager::RunAutoOptimize(EmulatorBrand brand,
               << "  \"hasRoot\": " << (devProfile.hasRoot ? "true" : "false") << ",\n"
               << "  \"disabledBloatCount\": " << disabledBloatCount << ",\n"
               << "  \"disabledServiceCount\": " << disabledSvcCount << ",\n"
+              << "  \"adbTweakCount\": " << adbTweakCount << ",\n"
+              << "  \"adbErrorCount\": " << adbErrorCount << ",\n"
               << "  \"compiledGamesCount\": " << compiledGamesCount << ",\n"
+              << "  \"freedAndroidRamMb\": " << freedAndroidRamMb << ",\n"
               << "  \"purgedStandbyRamMb\": " << purgedRamMb << ",\n"
-              << "  \"freedOldLogBytes\": " << freedLogBytes << ",\n"
-              << "  \"bluestacksConfTouched\": false\n"
+              << "  \"freedOldLogBytes\": " << freedLogBytes << "\n"
               << "}\n";
     BlueStacksConfEditor::SaveEmulatorStateSummaryAtomic(brand, instId, stateJson.str());
 
@@ -3918,15 +4655,22 @@ EmulatorOpResult EmulatorManager::RunAutoOptimize(EmulatorBrand brand,
             " applied=" + std::to_string(appliedCount) +
             " skipped=" + std::to_string(skippedCount) +
             " bloat=" + std::to_string(disabledBloatCount) +
-            " services=" + std::to_string(disabledSvcCount),
+            " services=" + std::to_string(disabledSvcCount) +
+            " adbTweaks=" + std::to_string(adbTweakCount) +
+            " adbErrors=" + std::to_string(adbErrorCount),
         true);
 
+    const uint64_t totalFreedMb = freedAndroidRamMb + purgedRamMb;
     res.ok = true;
     res.changedCount = appliedCount;
     res.title = L"Đã tối ưu sâu giả lập an toàn";
-    res.detail = L"Đã tối ưu " + std::to_wstring(appliedCount) +
-                 L" hạng mục • Bỏ qua " + std::to_wstring(skippedCount) +
-                 L" mục hệ thống/không tương thích";
+    res.detail = L"Đã tắt " + std::to_wstring(disabledBloatCount) +
+                 L" ứng dụng • " + std::to_wstring(disabledSvcCount) +
+                 L" dịch vụ • " + std::to_wstring(adbTweakCount) +
+                 L" tinh chỉnh ADB • Giải phóng ~" + std::to_wstring(totalFreedMb) + L" MB RAM";
+    if (adbErrorCount > 0) {
+        res.detail += L" (" + std::to_wstring(adbErrorCount) + L" mục ADB lỗi)";
+    }
     return res;
 }
 
@@ -3950,85 +4694,190 @@ EmulatorOpResult EmulatorManager::RestoreOriginals(EmulatorBrand brand,
     std::vector<std::wstring> parts;
     std::vector<std::wstring> errors;
 
-    // 1. Re-enable disabled/restricted/uninstalled apps & disabled services + reset all Android settings + sync
+    // 1. Re-enable disabled/restricted/uninstalled apps & disabled services + restore origSettingsKv + reset Android settings
+    bool adbOnline = false;
     const std::wstring adbPath = ResolveAdbPath(brand, profile);
     if (!adbPath.empty() && port > 0 && port <= 65535) {
         const std::wstring serial = L"127.0.0.1:" + std::to_wstring(port);
         if (CheckDeviceOnline(adbPath, serial)) {
+            adbOnline = true;
             const EmulatorDeviceProfile devProfile = GetCachedOrProbeDeviceProfile(adbPath, serial, port);
+            auto isCmdOk = [](const CommandResult& c) noexcept {
+                return c.launched && !c.timedOut && c.exitCode == 0;
+            };
+            auto isDigitsOnly = [](const std::string& s) noexcept {
+                if (s.empty() || s.size() > 10) return false;
+                for (char ch : s) {
+                    if (ch < '0' || ch > '9') return false;
+                }
+                return true;
+            };
+            auto isSafeToken = [](const std::string& s) noexcept {
+                if (s.empty() || s.size() > 48) return false;
+                for (char ch : s) {
+                    const bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                                    (ch >= '0' && ch <= '9') || ch == '.' || ch == '_' || ch == '-';
+                    if (!ok) return false;
+                }
+                return true;
+            };
 
             int restoredPkgCount = 0;
+            std::vector<std::string> remUninstalled;
             for (const auto& rawPkg : backup.uninstalledPackages) {
-                if (IsCancelRequested()) {
-                    break;
-                }
+                if (IsCancelRequested()) { remUninstalled.push_back(rawPkg); continue; }
                 const std::string safePkg = SanitizePackageId(rawPkg);
-                if (safePkg.empty()) {
-                    continue;
-                }
+                if (safePkg.empty()) continue;
                 const std::wstring wPkg = Utf8ToWide(safePkg);
                 const CommandResult c1 = RunAdbTargeted(adbPath, serial, L"shell cmd package install-existing " + wPkg, 10000, &cancelRequested_);
                 const CommandResult c2 = RunAdbTargeted(adbPath, serial, L"shell pm enable " + wPkg, 6000, &cancelRequested_);
                 if (IsPmCommandSuccess(c1) || IsPmCommandSuccess(c2)) {
                     ++restoredPkgCount;
+                } else {
+                    remUninstalled.push_back(rawPkg);
                 }
             }
-            for (const auto& rawPkg : backup.disabledPackages) {
-                if (IsCancelRequested()) {
-                    break;
-                }
+            backup.uninstalledPackages = std::move(remUninstalled);
+
+            std::vector<std::string> remManualDisabled;
+            for (const auto& rawPkg : backup.manualDisabledPackages) {
+                if (IsCancelRequested()) { remManualDisabled.push_back(rawPkg); continue; }
                 const std::string safePkg = SanitizePackageId(rawPkg);
-                if (safePkg.empty()) {
-                    continue;
-                }
+                if (safePkg.empty()) continue;
                 const CommandResult enCmd = RunAdbTargeted(adbPath, serial, L"shell pm enable " + Utf8ToWide(safePkg), 6000, &cancelRequested_);
                 if (IsPmCommandSuccess(enCmd)) {
                     ++restoredPkgCount;
+                } else {
+                    remManualDisabled.push_back(rawPkg);
                 }
             }
-            for (const auto& rawPkg : backup.restrictedPackages) {
-                if (IsCancelRequested()) {
-                    break;
-                }
+            backup.manualDisabledPackages = std::move(remManualDisabled);
+
+            std::vector<std::string> remDisabled;
+            for (const auto& rawPkg : backup.disabledPackages) {
+                if (IsCancelRequested()) { remDisabled.push_back(rawPkg); continue; }
                 const std::string safePkg = SanitizePackageId(rawPkg);
-                if (safePkg.empty()) {
-                    continue;
+                if (safePkg.empty()) continue;
+                const CommandResult enCmd = RunAdbTargeted(adbPath, serial, L"shell pm enable " + Utf8ToWide(safePkg), 6000, &cancelRequested_);
+                if (IsPmCommandSuccess(enCmd)) {
+                    ++restoredPkgCount;
+                } else {
+                    remDisabled.push_back(rawPkg);
                 }
-                const std::wstring wPkg = Utf8ToWide(safePkg);
-                if (devProfile.sdkVersion >= 24) {
-                    RunAdbTargeted(adbPath, serial, L"shell cmd appops set " + wPkg + L" RUN_IN_BACKGROUND allow", 6000, &cancelRequested_);
-                }
-                RunAdbTargeted(adbPath, serial, L"shell am set-inactive " + wPkg + L" false", 6000, &cancelRequested_);
-                ++restoredPkgCount;
             }
+            backup.disabledPackages = std::move(remDisabled);
+
+            std::vector<std::string> remRestricted;
+            for (const auto& rawPkg : backup.restrictedPackages) {
+                if (IsCancelRequested()) { remRestricted.push_back(rawPkg); continue; }
+                const std::string safePkg = SanitizePackageId(rawPkg);
+                if (safePkg.empty()) continue;
+                const std::wstring wPkg = Utf8ToWide(safePkg);
+                bool okAo = true;
+                if (devProfile.sdkVersion >= 24) {
+                    const CommandResult ao = RunAdbTargeted(adbPath, serial, L"shell cmd appops set " + wPkg + L" RUN_IN_BACKGROUND allow", 6000, &cancelRequested_);
+                    okAo = isCmdOk(ao);
+                }
+                const CommandResult si = RunAdbTargeted(adbPath, serial, L"shell am set-inactive " + wPkg + L" false", 6000, &cancelRequested_);
+                if (okAo && isCmdOk(si)) {
+                    ++restoredPkgCount;
+                } else {
+                    remRestricted.push_back(rawPkg);
+                }
+            }
+            backup.restrictedPackages = std::move(remRestricted);
+
             if (restoredPkgCount > 0) {
                 ++restoredItems;
                 parts.push_back(L"Đã bật lại " + std::to_wstring(restoredPkgCount) + L" ứng dụng Android");
             }
 
             int restoredSvcCount = 0;
+            std::vector<std::string> remServices;
             for (const auto& rawComp : backup.disabledServices) {
-                if (IsCancelRequested()) {
-                    break;
-                }
+                if (IsCancelRequested()) { remServices.push_back(rawComp); continue; }
                 const size_t slash = rawComp.find('/');
-                if (slash == std::string::npos) {
-                    continue;
-                }
+                if (slash == std::string::npos) continue;
                 const std::string sp = SanitizePackageId(rawComp.substr(0, slash));
                 const std::string sc = ExpandServiceClassName(sp, SanitizeServiceClass(rawComp.substr(slash + 1)));
-                if (sp.empty() || sc.empty()) {
-                    continue;
-                }
+                if (sp.empty() || sc.empty()) continue;
                 const CommandResult enSvc = RunAdbTargeted(
                     adbPath, serial, L"shell pm enable " + Utf8ToWide(sp + "/" + sc), 6000, &cancelRequested_);
                 if (IsPmCommandSuccess(enSvc)) {
                     ++restoredSvcCount;
+                } else {
+                    remServices.push_back(rawComp);
                 }
             }
+            backup.disabledServices = std::move(remServices);
+
             if (restoredSvcCount > 0) {
                 ++restoredItems;
                 parts.push_back(L"Đã bật lại " + std::to_wstring(restoredSvcCount) + L" dịch vụ nền");
+            }
+
+            // Restore every tracked origSettingsKv entry with strict validation
+            int restoredKvCount = 0;
+            std::vector<std::string> remKv;
+            for (const auto& kv : backup.origSettingsKv) {
+                if (IsCancelRequested()) { remKv.push_back(kv); continue; }
+                const size_t eq = kv.find('=');
+                if (eq == std::string::npos) continue;
+                const std::string k = kv.substr(0, eq);
+                const std::string v = kv.substr(eq + 1);
+                bool kvOk = false;
+                auto restoreSetting = [&](const wchar_t* ns, const wchar_t* key) {
+                    if (!isSafeToken(v)) return false;
+                    return isCmdOk(RunAdbTargeted(adbPath, serial,
+                        std::wstring(L"shell settings put ") + ns + L" " + key + L" " + Utf8ToWide(v),
+                        4000, &cancelRequested_));
+                };
+                auto restoreSysctl = [&](const char* path) {
+                    if (!devProfile.hasRoot || !isDigitsOnly(v)) return false;
+                    return isCmdOk(RunAdbTargeted(adbPath, serial,
+                        L"shell \"su -c 'echo " + Utf8ToWide(v) + L" > " + Utf8ToWide(path) + L"'\"",
+                        3500, &cancelRequested_));
+                };
+                if      (k == "g.wifi_scan")   kvOk = restoreSetting(L"global", L"wifi_scan_always_enabled");
+                else if (k == "g.ble_scan")    kvOk = restoreSetting(L"global", L"ble_scan_always_enabled");
+                else if (k == "g.send_err")    kvOk = restoreSetting(L"global", L"send_action_app_error");
+                else if (k == "g.netstats")    kvOk = restoreSetting(L"global", L"netstats_enabled");
+                else if (k == "s.anr_bg")      kvOk = restoreSetting(L"secure", L"anr_show_background");
+                else if (k == "g.stay_awake")  kvOk = restoreSetting(L"global", L"stay_on_while_plugged_in");
+                else if (k == "s.touch_expl")  kvOk = restoreSetting(L"secure", L"touch_exploration_enabled");
+                else if (k == "s.loc_mode")    kvOk = restoreSetting(L"secure", L"location_mode");
+                else if (k == "g.upload_apk")  kvOk = restoreSetting(L"global", L"upload_apk_enable");
+                else if (k == "g.pkg_verif")   kvOk = restoreSetting(L"global", L"package_verifier_enable");
+                else if (k == "g.force_gpu_2d")kvOk = restoreSetting(L"global", L"force_gpu_rendering");
+                else if (k == "vm.swap")       kvOk = restoreSysctl("/proc/sys/vm/swappiness");
+                else if (k == "vm.dbg")        kvOk = restoreSysctl("/proc/sys/vm/dirty_background_ratio");
+                else if (k == "vm.dr")         kvOk = restoreSysctl("/proc/sys/vm/dirty_ratio");
+                else if (k == "vm.vfs")        kvOk = restoreSysctl("/proc/sys/vm/vfs_cache_pressure");
+                else if (k == "vm.pc")         kvOk = restoreSysctl("/proc/sys/vm/page-cluster");
+                else if (k == "cpu.gov") {
+                    if (devProfile.hasRoot && isSafeToken(v)) {
+                        kvOk = isCmdOk(RunAdbTargeted(adbPath, serial,
+                            L"shell \"su -c 'for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do echo " + Utf8ToWide(v) + L" > $g; done'\"",
+                            4000, &cancelRequested_));
+                    }
+                } else if (k == "prop.hwui_ren") {
+                    if (devProfile.hasRoot && isSafeToken(v)) {
+                        kvOk = isCmdOk(RunAdbTargeted(adbPath, serial,
+                            L"shell \"su -c 'setprop debug.sf.disable_backpressure 0; setprop debug.hwui.renderer " + Utf8ToWide(v) + L"'\"",
+                            4000, &cancelRequested_));
+                    }
+                } else {
+                    kvOk = true; // Drop unknown legacy key
+                }
+                if (kvOk) ++restoredKvCount;
+                else remKv.push_back(kv);
+            }
+            backup.origSettingsKv = std::move(remKv);
+
+            if (ContainsString(backup.enabledDeepTweaks, "adb_cached_freezer")) {
+                (void)RunAdbTargeted(adbPath, serial, L"shell settings put global cached_apps_freezer device_default", 4000, &cancelRequested_);
+                (void)RunAdbTargeted(adbPath, serial, L"shell device_config delete activity_manager_native_boot use_freezer", 4000, &cancelRequested_);
+                (void)RunAdbTargeted(adbPath, serial, L"shell device_config delete activity_manager max_cached_processes", 4000, &cancelRequested_);
             }
 
             const CommandResult r1 = RunAdbTargeted(adbPath, serial, L"shell settings put global window_animation_scale 1.0", 5000);
@@ -4038,14 +4887,31 @@ EmulatorOpResult EmulatorManager::RestoreOriginals(EmulatorBrand brand,
             RunAdbTargeted(adbPath, serial, L"shell settings put system sound_effects_enabled 1", 5000);
             RunAdbTargeted(adbPath, serial, L"shell settings put secure long_press_timeout 400", 5000);
             RunAdbTargeted(adbPath, serial, L"shell settings put secure limit_ad_tracking 0", 5000);
+            bool rootRenderOk = true;
             if (devProfile.hasRoot && ContainsString(backup.enabledDeepTweaks, "adb_root_render")) {
-                RunAdbTargeted(adbPath, serial, L"shell \"su -c 'setprop debug.sf.latch_unsignaled 0'\"", 5000);
+                rootRenderOk = isCmdOk(RunAdbTargeted(adbPath, serial, L"shell \"su -c 'setprop debug.sf.latch_unsignaled 0'\"", 5000));
             }
             RunAdbTargeted(adbPath, serial, L"shell sync", 8000);
-            if (r1.launched && r1.exitCode == 0 && r2.launched && r2.exitCode == 0 && r3.launched && r3.exitCode == 0) {
+            if ((r1.launched && r1.exitCode == 0 && r2.launched && r2.exitCode == 0 && r3.launched && r3.exitCode == 0) || restoredKvCount > 0) {
                 ++restoredItems;
                 parts.push_back(L"Thông số Android về mặc định");
             }
+            if (rootRenderOk) {
+                RemoveString(backup.enabledDeepTweaks, "adb_root_render");
+            }
+            // Clear completed ADB deep tweak flags while keeping any item whose kv failed
+            if (backup.origSettingsKv.empty()) {
+                backup.enabledDeepTweaks.clear();
+            }
+            if (backup.uninstalledPackages.empty() && backup.disabledPackages.empty() &&
+                backup.restrictedPackages.empty() && backup.disabledServices.empty() &&
+                backup.manualDisabledPackages.empty() && backup.origSettingsKv.empty()) {
+                backup.lastRecommendedApplied.clear();
+            } else {
+                errors.push_back(L"Còn một số mục Android chưa bật/khôi phục lại được — đã giữ trong bản sao lưu");
+            }
+        } else {
+            errors.push_back(L"ADB chưa kết nối — đã giữ nguyên bản sao lưu các mục Android");
         }
     }
 
@@ -4065,6 +4931,7 @@ EmulatorOpResult EmulatorManager::RestoreOriginals(EmulatorBrand brand,
                 gpuExe);
             if (revGpu.ok) {
                 ++restoredItems;
+                RemoveString(backup.enabledDeepTweaks, "host_gpu_high");
                 parts.push_back(L"Thiết lập đồ họa Windows");
             } else {
                 errors.push_back(L"Khôi phục ưu tiên đồ họa thất bại");
@@ -4072,6 +4939,8 @@ EmulatorOpResult EmulatorManager::RestoreOriginals(EmulatorBrand brand,
         }
         if (!ReadAppCompatLayerValue(gpuExe).empty() && DeleteAppCompatLayerValue(gpuExe)) {
             ++restoredItems;
+            RemoveString(backup.enabledDeepTweaks, "host_high_dpi");
+            RemoveString(backup.enabledDeepTweaks, "host_disable_fso");
             parts.push_back(L"Cờ tương thích DPI/FSO");
         }
     }
@@ -4080,15 +4949,20 @@ EmulatorOpResult EmulatorManager::RestoreOriginals(EmulatorBrand brand,
     const int resetProcs = ApplyHostCpuIoPriority(brand, profile.installDir, false);
     if (resetProcs > 0 || ContainsString(backup.enabledDeepTweaks, "host_cpu_io_prio")) {
         ++restoredItems;
+        RemoveString(backup.enabledDeepTweaks, "host_cpu_io_prio");
         parts.push_back(L"Ưu tiên CPU tiến trình về Normal");
     }
 
-    // 4. Clear port backup JSON cleanly
-    EmulatorPortBackup cleared{};
-    cleared.brand = EmulatorBrandKey(brand);
-    cleared.port = port;
-    cleared.hdPlayerExePath = exePath;
-    SaveMergedPortBackup(brand, instId, port, cleared);
+    // 4. Persist remaining un-reverted entries (NEVER wipe Android backup when offline/partial!)
+    backup.brand = EmulatorBrandKey(brand);
+    backup.port = port;
+    backup.hdPlayerExePath = exePath;
+    if (!adbOnline) {
+        // Keep Android backup intact; only Windows host flags above were cleared
+        SaveMergedPortBackup(brand, instId, port, backup);
+    } else {
+        SaveMergedPortBackup(brand, instId, port, backup);
+    }
 
     res.changedCount = restoredItems;
     if (restoredItems > 0 && errors.empty()) {
@@ -4238,6 +5112,12 @@ EmulatorOpResult EmulatorManager::RepairStartupErrors(EmulatorBrand brand,
                 toEnable.insert(dPkg);
             }
         }
+        for (const auto& mPkg : rescueBackup.manualDisabledPackages) {
+            const std::string sp = SanitizePackageId(mPkg);
+            if (!sp.empty()) {
+                toEnable.insert(sp);
+            }
+        }
         // 2. ALL packages saved in config/emulator_backup_<port>.json (+ legacy backups)
         for (const auto& bPkg : rescueBackup.disabledPackages) {
             const std::string sp = SanitizePackageId(bPkg);
@@ -4260,26 +5140,38 @@ EmulatorOpResult EmulatorManager::RepairStartupErrors(EmulatorBrand brand,
         }
 
         int unlockedCount = 0;
+        std::unordered_set<std::string> okInstalled;
+        std::unordered_set<std::string> okEnabled;
         for (const auto& uPkg : toInstallExisting) {
-            RunAdbTargeted(adbPath, serial, L"shell cmd package install-existing " + Utf8ToWide(uPkg), 8000);
+            const CommandResult ir = RunAdbTargeted(adbPath, serial, L"shell cmd package install-existing " + Utf8ToWide(uPkg), 8000);
+            if (IsPmCommandSuccess(ir)) {
+                okInstalled.insert(uPkg);
+            }
         }
         for (const auto& pkg : toEnable) {
             const CommandResult en = RunAdbTargeted(adbPath, serial, L"shell pm enable " + Utf8ToWide(pkg), 6000);
             if (IsPmCommandSuccess(en)) {
+                okEnabled.insert(pkg);
                 ++unlockedCount;
             }
         }
 
-        // Re-enable any backed-up disabled services too
+        // Re-enable any backed-up disabled services too (only remove those that succeeded!)
+        std::vector<std::string> remRescueSvcs;
         for (const auto& comp : rescueBackup.disabledServices) {
             const size_t slash = comp.find('/');
             if (slash != std::string::npos) {
                 const std::string sp = SanitizePackageId(comp.substr(0, slash));
                 const std::string sc = ExpandServiceClassName(sp, SanitizeServiceClass(comp.substr(slash + 1)));
                 if (!sp.empty() && !sc.empty()) {
-                    RunAdbTargeted(adbPath, serial, L"shell pm enable " + Utf8ToWide(sp + "/" + sc), 5000);
+                    const CommandResult se = RunAdbTargeted(adbPath, serial, L"shell pm enable " + Utf8ToWide(sp + "/" + sc), 5000);
+                    if (!IsPmCommandSuccess(se)) {
+                        remRescueSvcs.push_back(comp);
+                    }
+                    continue;
                 }
             }
+            remRescueSvcs.push_back(comp);
         }
 
         if (sdkVer >= 24) {
@@ -4291,11 +5183,23 @@ EmulatorOpResult EmulatorManager::RepairStartupErrors(EmulatorBrand brand,
         RunAdbTargeted(adbPath, serial, L"shell am start -a android.intent.action.MAIN -c android.intent.category.HOME", 6000);
         RunAdbTargeted(adbPath, serial, L"shell sync", 8000);
 
-        // Clear rescued package lists in backup JSON
-        rescueBackup.disabledPackages.clear();
-        rescueBackup.restrictedPackages.clear();
-        rescueBackup.uninstalledPackages.clear();
-        rescueBackup.disabledServices.clear();
+        // Keep failed packages/services in backup so next repair retries them
+        auto pruneList = [](std::vector<std::string>& vec, const std::unordered_set<std::string>& okSet,
+                            const std::unordered_set<std::string>* altOk = nullptr) {
+            std::vector<std::string> keep;
+            for (const auto& raw : vec) {
+                const std::string sp = SanitizePackageId(raw);
+                if (sp.empty()) continue;
+                const bool done = (okSet.count(sp) > 0) || (altOk && altOk->count(sp) > 0);
+                if (!done) keep.push_back(raw);
+            }
+            vec = std::move(keep);
+        };
+        pruneList(rescueBackup.disabledPackages, okEnabled);
+        pruneList(rescueBackup.restrictedPackages, okEnabled);
+        pruneList(rescueBackup.manualDisabledPackages, okEnabled);
+        pruneList(rescueBackup.uninstalledPackages, okEnabled, &okInstalled);
+        rescueBackup.disabledServices = std::move(remRescueSvcs);
         SaveMergedPortBackup(brand, instKey, rescuePort, rescueBackup);
 
         emit(5, L"Bước 5/5 • Hoàn tất cứu hộ khởi động trực tiếp qua ADB");
@@ -4439,6 +5343,581 @@ EmulatorOpResult EmulatorManager::ForceRestartHungEmulator(EmulatorBrand brand,
     res.title = L"Đã khởi động lại " + profile.displayName + L" sạch sẽ";
     res.detail = L"Đã giải phóng khóa ổ đĩa ảo, xả " + std::to_wstring(freedMb) +
                  L" MB Standby RAM và mở phiên mới (PID " + std::to_wstring(newPid) + L").";
+    return res;
+}
+
+namespace {
+
+uint64_t ParseProcMemAvailMb(const std::string& meminfo) noexcept {
+    uint64_t availKb = 0, freeKb = 0, buffersKb = 0, cachedKb = 0;
+    std::istringstream iss(meminfo);
+    std::string line;
+    while (std::getline(iss, line)) {
+        uint64_t val = 0;
+        if (::sscanf_s(line.c_str(), "MemAvailable: %llu", &val) == 1) availKb = val;
+        else if (::sscanf_s(line.c_str(), "MemFree: %llu", &val) == 1) freeKb = val;
+        else if (::sscanf_s(line.c_str(), "Buffers: %llu", &val) == 1) buffersKb = val;
+        else if (::sscanf_s(line.c_str(), "Cached: %llu", &val) == 1) cachedKb = val;
+    }
+    if (availKb > 0) return availKb / 1024ULL;
+    return (freeKb + buffersKb + cachedKb) / 1024ULL;
+}
+
+} // namespace
+
+AndroidRamPurgeResult EmulatorManager::PurgeAndroidRamSync(EmulatorBrand brand,
+                                                           const std::wstring&,
+                                                           int port) {
+    AndroidRamPurgeResult r{};
+    const EmulatorProfile profile = RefreshProfileSync(brand);
+    const std::wstring adbPath = ResolveAdbPath(brand, profile);
+    if (adbPath.empty()) {
+        r.title = L"Không tìm thấy ADB";
+        r.detail = L"Chưa tìm thấy HD-Adb.exe / adb.exe của giả lập.";
+        return r;
+    }
+    const std::wstring serial = L"127.0.0.1:" + std::to_wstring((port >= 1024 && port <= 65535) ? port : 5555);
+    if (!CheckDeviceOnline(adbPath, serial, &cancelRequested_)) {
+        r.title = L"Chưa kết nối ADB";
+        r.detail = L"Hãy kết nối ADB trước khi xả RAM bên trong Android.";
+        return r;
+    }
+
+    const CommandResult m0 = RunAdbTargeted(adbPath, serial, L"shell cat /proc/meminfo", 4000, &cancelRequested_);
+    r.freeBeforeMb = ParseProcMemAvailMb(m0.stdoutText);
+
+    (void)RunAdbTargeted(adbPath, serial, L"shell am kill-all", 6000, &cancelRequested_);
+    (void)RunAdbTargeted(adbPath, serial, L"shell pm trim-caches 999999999", 8000, &cancelRequested_);
+
+    const CommandResult suCheck = RunAdbTargeted(adbPath, serial, L"shell su -c id", 2000, &cancelRequested_);
+    if (suCheck.stdoutText.find("uid=0") != std::string::npos) {
+        (void)RunAdbTargeted(adbPath, serial, L"shell su -c \"sync; echo 3 > /proc/sys/vm/drop_caches\"", 6000, &cancelRequested_);
+        r.usedRootDropCaches = true;
+    }
+
+    ::Sleep(250);
+    const CommandResult m1 = RunAdbTargeted(adbPath, serial, L"shell cat /proc/meminfo", 4000, &cancelRequested_);
+    r.freeAfterMb = ParseProcMemAvailMb(m1.stdoutText);
+
+    r.ok = true;
+    r.title = L"Đã xả RAM Android thành công";
+    r.detail = L"RAM trống: " + std::to_wstring(r.freeBeforeMb) + L" MB → " +
+               std::to_wstring(r.freeAfterMb) + L" MB" +
+               (r.usedRootDropCaches ? L" (kèm drop_caches root)." : L" (am kill-all + trim-caches).");
+    return r;
+}
+
+EmulatorOpResult EmulatorManager::SetAndroidAnimationsDisabledSync(EmulatorBrand brand,
+                                                                   const std::wstring&,
+                                                                   int port,
+                                                                   bool disable) {
+    EmulatorOpResult res{};
+    const EmulatorProfile profile = RefreshProfileSync(brand);
+    const std::wstring adbPath = ResolveAdbPath(brand, profile);
+    const std::wstring serial = L"127.0.0.1:" + std::to_wstring((port >= 1024 && port <= 65535) ? port : 5555);
+    if (adbPath.empty() || !CheckDeviceOnline(adbPath, serial, &cancelRequested_)) {
+        res.title = L"Chưa kết nối ADB";
+        res.detail = L"Hãy kết nối giả lập qua ADB trước.";
+        return res;
+    }
+    const wchar_t* val = disable ? L"0" : L"1";
+    const CommandResult c1 = RunAdbTargeted(adbPath, serial, std::wstring(L"shell settings put global window_animation_scale ") + val, 4000);
+    const CommandResult c2 = RunAdbTargeted(adbPath, serial, std::wstring(L"shell settings put global transition_animation_scale ") + val, 4000);
+    const CommandResult c3 = RunAdbTargeted(adbPath, serial, std::wstring(L"shell settings put global animator_duration_scale ") + val, 4000);
+    res.ok = (c1.exitCode == 0 && c2.exitCode == 0 && c3.exitCode == 0);
+    res.changedCount = res.ok ? 3 : 0;
+    res.title = disable ? L"Đã tắt animation hệ thống Android" : L"Đã khôi phục animation hệ thống Android";
+    res.detail = res.ok ? L"Đã cập nhật 3 tỷ lệ animation qua ADB." : L"Lệnh ADB settings put trả lỗi.";
+    return res;
+}
+
+namespace {
+
+std::wstring GetEmuConfBackupDir() {
+    wchar_t pd[MAX_PATH * 2]{};
+    const DWORD n = ::GetEnvironmentVariableW(L"ProgramData", pd, static_cast<DWORD>(_countof(pd)));
+    std::wstring base = (n > 0 && n < _countof(pd)) ? std::wstring(pd, n) : L"C:\\ProgramData";
+    std::wstring dir = base + L"\\VOLT_Engine\\backups\\emu_conf";
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::path(dir), ec);
+    return dir;
+}
+
+std::wstring GetEmuConfOrigBackupPath(EmulatorBrand brand) {
+    return GetEmuConfBackupDir() + L"\\" + Utf8ToWide(EmulatorBrandKey(brand)) + L"_orig.conf";
+}
+
+bool ReadWholeFileUtf8Emu(const std::wstring& path, std::string& out) {
+    out.clear();
+    std::ifstream ifs(std::filesystem::path(path), std::ios::binary);
+    if (!ifs) return false;
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    out = oss.str();
+    return true;
+}
+
+bool WriteWholeFileAtomicEmu(const std::wstring& path, const std::string& data) {
+    const std::wstring tmp = path + L".sora_tmp";
+    HANDLE h = ::CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD wr = 0;
+    const BOOL ok = ::WriteFile(h, data.data(), static_cast<DWORD>(data.size()), &wr, nullptr);
+    ::FlushFileBuffers(h);
+    ::CloseHandle(h);
+    if (!ok || wr != static_cast<DWORD>(data.size())) {
+        ::DeleteFileW(tmp.c_str());
+        return false;
+    }
+    if (!::MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        ::DeleteFileW(tmp.c_str());
+        return false;
+    }
+    return true;
+}
+
+std::string GetConfKeyVal(const std::string& conf, const std::string& key, bool& found) {
+    found = false;
+    const std::string prefix = key + "=";
+    std::istringstream iss(conf);
+    std::string line;
+    while (std::getline(iss, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.rfind(prefix, 0) == 0) {
+            found = true;
+            return UnquoteConfValue(line.substr(prefix.size()));
+        }
+    }
+    return {};
+}
+
+bool ReplaceConfKeyIfExists(std::string& conf, const std::string& key, const std::string& newVal) {
+    const std::string prefix = key + "=";
+    std::vector<std::string> lines;
+    std::istringstream iss(conf);
+    std::string line;
+    bool changed = false;
+    while (std::getline(iss, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.rfind(prefix, 0) == 0) {
+            lines.push_back(prefix + "\"" + newVal + "\"");
+            changed = true;
+        } else {
+            lines.push_back(line);
+        }
+    }
+    if (!changed) return false;
+    std::string out;
+    out.reserve(conf.size() + 32);
+    for (const auto& l : lines) {
+        out += l;
+        out.push_back('\n');
+    }
+    conf = std::move(out);
+    return true;
+}
+
+} // namespace
+
+EmulatorOpResult EmulatorManager::RunRecommendedOptimizeSync(EmulatorBrand brand,
+                                                             const std::wstring& instanceId,
+                                                             int port,
+                                                             const std::vector<AndroidPackageEntry>& scannedPkgs,
+                                                             EmuProgressCb progressCb) {
+    EmulatorOpResult res{};
+    const auto emit = [&](int step, const std::wstring& msg) {
+        if (progressCb) progressCb(step, 3, msg);
+    };
+    const EmulatorProfile profile = RefreshProfileSync(brand);
+    const std::string instId = instanceId.empty()
+        ? (profile.instances.empty() ? "default" : WideToUtf8(profile.instances.front().id))
+        : WideToUtf8(instanceId);
+    const std::wstring adbPath = ResolveAdbPath(brand, profile);
+    const std::wstring serial = L"127.0.0.1:" + std::to_wstring(port);
+    const bool online = !adbPath.empty() && port > 0 && port <= 65535 &&
+                        CheckDeviceOnline(adbPath, serial, &cancelRequested_);
+
+    uint64_t freeBeforeMb = 0;
+    uint64_t freeAfterMb = 0;
+    EmulatorDeviceProfile devProfile{};
+    if (online) {
+        const CommandResult m0 = RunAdbTargeted(adbPath, serial, L"shell cat /proc/meminfo", 3000, &cancelRequested_);
+        freeBeforeMb = ParseProcMemAvailMb(m0.stdoutText);
+        std::unordered_set<std::string> known;
+        for (const auto& p : scannedPkgs) {
+            if (!p.uninstalledForUser && !p.pkg.empty()) known.insert(p.pkg);
+        }
+        devProfile = ProbeDeviceProfileLockedFree(adbPath, serial, port, known.empty() ? nullptr : &known);
+    }
+
+    int applied = 0;
+    int skipped = 0;
+    std::vector<std::string> appliedIds;
+
+    auto tryEnable = [&](const std::string& id, bool allowed) {
+        if (IsCancelRequested() || !allowed) {
+            ++skipped;
+            return;
+        }
+        const EmulatorOpResult r = SetDeepTweakEnabled(brand, instanceId, port, id, true);
+        if (r.ok) {
+            ++applied;
+            appliedIds.push_back(id);
+        } else {
+            ++skipped;
+        }
+    };
+
+    emit(1, L"Bước 1/3 • Áp dụng nhóm khuyến nghị Windows Host...");
+    tryEnable("host_gpu_high", !profile.exePath.empty());
+    tryEnable("host_high_dpi", !profile.exePath.empty());
+    tryEnable("host_cpu_io_prio", true);
+    tryEnable("host_purge_ram", true);
+
+    emit(2, L"Bước 2/3 • Áp dụng nhóm khuyến nghị Android ADB...");
+    if (online) {
+        tryEnable("adb_anim_touch", true);
+        tryEnable("adb_safe_bloat", true);
+        tryEnable("adb_art_compile", devProfile.sdkVersion >= 24 && !devProfile.detectedGames.empty());
+        tryEnable("adb_game_mode_perf", devProfile.sdkVersion >= 31 && !devProfile.detectedGames.empty());
+        tryEnable("adb_game_doze_whitelist", !devProfile.detectedGames.empty());
+        tryEnable("adb_scan_diag_off", true);
+        tryEnable("adb_cached_freezer", devProfile.sdkVersion >= 30);
+        tryEnable("adb_stay_awake", true);
+        if (devProfile.hasRoot) {
+            tryEnable("adb_root_vm_sysctl", true);
+        } else {
+            ++skipped;
+        }
+        emit(3, L"Bước 3/3 • Xả bộ nhớ đệm & đo RAM thực tế...");
+        const AndroidRamPurgeResult pr = PurgeAndroidRamSync(brand, instanceId, port);
+        freeAfterMb = pr.freeAfterMb;
+        if (pr.ok) {
+            ++applied;
+            appliedIds.push_back("adb_trim_ram");
+        }
+    } else {
+        skipped += 9;
+    }
+
+    EmulatorPortBackup backup = LoadMergedPortBackup(brand, instId, port);
+    MergeUniqueStrings(backup.lastRecommendedApplied, appliedIds);
+    SaveMergedPortBackup(brand, instId, port, backup);
+
+    res.ok = (applied > 0);
+    res.changedCount = applied;
+    res.title = L"Đã áp dụng Tối ưu khuyến nghị (" + std::to_wstring(applied) + L" mục)";
+    std::wstring detail = L"Bật an toàn " + std::to_wstring(applied) + L" mục • Bỏ qua " + std::to_wstring(skipped) + L" mục.";
+    if (online && freeBeforeMb > 0) {
+        detail += L" RAM Android trống: " + std::to_wstring(freeBeforeMb) + L" → " + std::to_wstring(freeAfterMb) + L" MB.";
+    }
+    res.detail = std::move(detail);
+    return res;
+}
+
+EmulatorOpResult EmulatorManager::RestoreRecommendedSync(EmulatorBrand brand,
+                                                         const std::wstring& instanceId,
+                                                         int port) {
+    EmulatorOpResult res{};
+    const EmulatorProfile profile = RefreshProfileSync(brand);
+    const std::string instId = instanceId.empty()
+        ? (profile.instances.empty() ? "default" : WideToUtf8(profile.instances.front().id))
+        : WideToUtf8(instanceId);
+    EmulatorPortBackup backup = LoadMergedPortBackup(brand, instId, port);
+    if (backup.lastRecommendedApplied.empty()) {
+        res.title = L"Chưa có phiên Tối ưu khuyến nghị nào";
+        res.detail = L"Không có mục nào cần hoàn tác từ bản sao lưu khuyến nghị.";
+        return res;
+    }
+    int reverted = 0;
+    const auto listCopy = backup.lastRecommendedApplied;
+    for (const auto& id : listCopy) {
+        if (IsCancelRequested()) break;
+        if (id == "adb_trim_ram") continue;
+        const EmulatorOpResult r = SetDeepTweakEnabled(brand, instanceId, port, id, false);
+        if (r.ok) ++reverted;
+    }
+    EmulatorPortBackup after = LoadMergedPortBackup(brand, instId, port);
+    after.lastRecommendedApplied.clear();
+    SaveMergedPortBackup(brand, instId, port, after);
+    res.ok = true;
+    res.changedCount = reverted;
+    res.title = L"Đã khôi phục khuyến nghị về gốc (" + std::to_wstring(reverted) + L" mục)";
+    res.detail = L"Các mục bạn tự bật thủ công ngoài hồ sơ khuyến nghị vẫn được giữ nguyên.";
+    return res;
+}
+
+EmulatorOpResult EmulatorManager::SetAndroidPointerSpeedSync(EmulatorBrand brand,
+                                                             const std::wstring&,
+                                                             int port,
+                                                             int speed) {
+    EmulatorOpResult res{};
+    const std::wstring adbPath = ResolveAdbPath(brand, RefreshProfileSync(brand));
+    const std::wstring serial = L"127.0.0.1:" + std::to_wstring((port >= 1024 && port <= 65535) ? port : 5555);
+    if (adbPath.empty() || !CheckDeviceOnline(adbPath, serial, &cancelRequested_)) {
+        res.title = L"Chưa kết nối ADB";
+        return res;
+    }
+    const int clamped = (std::clamp)(speed, 0, 7);
+    const CommandResult cmd = RunAdbTargeted(
+        adbPath, serial, L"shell settings put system pointer_speed " + std::to_wstring(clamped), 4000, &cancelRequested_);
+    res.ok = (cmd.launched && !cmd.timedOut && cmd.exitCode == 0);
+    res.changedCount = res.ok ? 1 : 0;
+    res.title = res.ok ? (L"Đã đặt độ nhạy trỏ chuột: " + std::to_wstring(clamped)) : L"Không thể đổi pointer_speed";
+    return res;
+}
+
+EmulatorOpResult EmulatorManager::ApplyAndroidResDpiPresetSync(EmulatorBrand brand,
+                                                               const std::wstring&,
+                                                               int port,
+                                                               const std::wstring& sizeWxH,
+                                                               int densityDpi) {
+    EmulatorOpResult res{};
+    const std::wstring adbPath = ResolveAdbPath(brand, RefreshProfileSync(brand));
+    const std::wstring serial = L"127.0.0.1:" + std::to_wstring((port >= 1024 && port <= 65535) ? port : 5555);
+    if (adbPath.empty() || !CheckDeviceOnline(adbPath, serial, &cancelRequested_)) {
+        res.title = L"Chưa kết nối ADB";
+        return res;
+    }
+    if (sizeWxH.empty() || densityDpi <= 0) {
+        RunAdbTargeted(adbPath, serial, L"shell wm size reset", 4000, &cancelRequested_);
+        RunAdbTargeted(adbPath, serial, L"shell wm density reset", 4000, &cancelRequested_);
+        res.ok = true;
+        res.changedCount = 2;
+        res.title = L"Đã khôi phục độ phân giải & DPI gốc";
+        return res;
+    }
+    const CommandResult c1 = RunAdbTargeted(adbPath, serial, L"shell wm size " + sizeWxH, 4000, &cancelRequested_);
+    const CommandResult c2 = RunAdbTargeted(adbPath, serial, L"shell wm density " + std::to_wstring(densityDpi), 4000, &cancelRequested_);
+    res.ok = (c1.exitCode == 0 && c2.exitCode == 0);
+    res.changedCount = res.ok ? 2 : 0;
+    res.title = res.ok
+        ? (L"Đã đổi màn hình Android: " + sizeWxH + L" (" + std::to_wstring(densityDpi) + L" DPI)")
+        : L"Không thể đổi độ phân giải/DPI";
+    return res;
+}
+
+EmulatorOpResult EmulatorManager::RunAndroidMaintenanceSync(EmulatorBrand brand,
+                                                            const std::wstring&,
+                                                            int port,
+                                                            bool runBgDexopt) {
+    EmulatorOpResult res{};
+    const std::wstring adbPath = ResolveAdbPath(brand, RefreshProfileSync(brand));
+    const std::wstring serial = L"127.0.0.1:" + std::to_wstring((port >= 1024 && port <= 65535) ? port : 5555);
+    if (adbPath.empty() || !CheckDeviceOnline(adbPath, serial, &cancelRequested_)) {
+        res.title = L"Chưa kết nối ADB";
+        return res;
+    }
+    if (runBgDexopt) {
+        const CommandResult c = RunAdbTargeted(adbPath, serial, L"shell pm bg-dexopt-job", 90000, &cancelRequested_);
+        res.ok = (c.launched && !c.timedOut && c.exitCode == 0);
+        res.title = res.ok ? L"Đã hoàn tất tối ưu nền bg-dexopt-job" : L"bg-dexopt-job bị hủy hoặc lỗi";
+        return res;
+    }
+    (void)RunAdbTargeted(adbPath, serial, L"shell logcat -c", 4000, &cancelRequested_);
+    (void)RunAdbTargeted(adbPath, serial, L"shell sm fstrim", 15000, &cancelRequested_);
+    res.ok = true;
+    res.changedCount = 2;
+    res.title = L"Đã xóa logcat & chạy sm fstrim";
+    return res;
+}
+
+EmulatorOpResult EmulatorManager::SetStrictBgCapSync(EmulatorBrand brand,
+                                                     const std::wstring& instanceId,
+                                                     int port,
+                                                     int maxCachedProcs) {
+    EmulatorOpResult res{};
+    const EmulatorProfile profile = RefreshProfileSync(brand);
+    const std::wstring adbPath = ResolveAdbPath(brand, profile);
+    const std::wstring serial = L"127.0.0.1:" + std::to_wstring((port >= 1024 && port <= 65535) ? port : 5555);
+    if (adbPath.empty() || !CheckDeviceOnline(adbPath, serial, &cancelRequested_)) {
+        res.title = L"Chưa kết nối ADB";
+        return res;
+    }
+    if (maxCachedProcs <= 0) {
+        RunAdbTargeted(adbPath, serial, L"shell device_config delete activity_manager max_cached_processes", 4000, &cancelRequested_);
+        res.ok = true;
+        res.title = L"Đã trả giới hạn tiến trình nền về mặc định";
+        return res;
+    }
+    const int cap = (std::clamp)(maxCachedProcs, 4, 32);
+    const CommandResult cmd = RunAdbTargeted(
+        adbPath, serial, L"shell device_config put activity_manager max_cached_processes " + std::to_wstring(cap),
+        4000, &cancelRequested_);
+    res.ok = (cmd.launched && !cmd.timedOut && cmd.exitCode == 0);
+    res.title = res.ok
+        ? (L"Đã giới hạn tối đa " + std::to_wstring(cap) + L" tiến trình nền")
+        : L"ROM không hỗ trợ device_config max_cached_processes";
+    (void)instanceId;
+    return res;
+}
+
+BlueStacksConfSettings EmulatorManager::ReadBlueStacksConfSettingsSync(EmulatorBrand brand,
+                                                                       const std::wstring& instanceId) {
+    BlueStacksConfSettings s{};
+    const EmulatorProfile profile = RefreshProfileSync(brand);
+    s.confPath = profile.configPath;
+    s.instanceId = instanceId.empty()
+        ? (profile.instances.empty() ? L"Pie64" : profile.instances.front().id)
+        : instanceId;
+    s.emulatorRunning = !FindRunningHdProcesses(brand, profile.installDir, false, false).empty();
+    s.hasBackup = FileExists(GetEmuConfOrigBackupPath(brand));
+
+    SYSTEM_INFO si{};
+    ::GetSystemInfo(&si);
+    const int logical = (std::max)(2, static_cast<int>(si.dwNumberOfProcessors));
+    s.maxSafeCpus = (std::max)(2, logical - 1);
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    if (::GlobalMemoryStatusEx(&ms)) {
+        const int totalMb = static_cast<int>(ms.ullTotalPhys / (1024ULL * 1024ULL));
+        s.maxSafeRamMb = (std::max)(2048, static_cast<int>(totalMb * 0.55));
+    }
+
+    if (s.confPath.empty() || !FileExists(s.confPath)) {
+        s.errorText = L"Chưa tìm thấy bluestacks.conf.";
+        return s;
+    }
+    std::string conf;
+    if (!ReadWholeFileUtf8Emu(s.confPath, conf)) {
+        s.errorText = L"Không đọc được bluestacks.conf.";
+        return s;
+    }
+    s.exists = true;
+    const std::string pfx = "bst.instance." + WideToUtf8(s.instanceId) + ".";
+    std::string v;
+    v = GetConfKeyVal(conf, pfx + "enable_high_fps", s.hasHighFpsKey);
+    if (s.hasHighFpsKey) s.highFps = (v == "1" || v == "true");
+    v = GetConfKeyVal(conf, pfx + "max_fps", s.hasMaxFpsKey);
+    if (s.hasMaxFpsKey) s.maxFps = ParseIntOrDefault(v, 60);
+    v = GetConfKeyVal(conf, pfx + "cpus", s.hasCpusKey);
+    if (s.hasCpusKey) s.cpus = ParseIntOrDefault(v, 2);
+    v = GetConfKeyVal(conf, pfx + "ram", s.hasRamKey);
+    if (s.hasRamKey) s.ramMb = ParseIntOrDefault(v, 2048);
+
+    static constexpr const char* kPromoKeys[] = {
+        "bst.feature.nowbux",
+        "bst.feature.app_install_stats",
+        "bst.feature.send_nowbux_login_boot_stats",
+        "bst.show_app_player_notifications"
+    };
+    int foundPromo = 0, offPromo = 0;
+    for (const char* k : kPromoKeys) {
+        bool f = false;
+        const std::string pv = GetConfKeyVal(conf, k, f);
+        if (f) {
+            ++foundPromo;
+            if (pv == "0" || pv == "false") ++offPromo;
+        }
+    }
+    s.promoKeysFound = foundPromo;
+    s.disablePromo = (foundPromo > 0 && offPromo == foundPromo);
+    return s;
+}
+
+EmulatorOpResult EmulatorManager::ApplyBlueStacksConfSettingsSync(EmulatorBrand brand,
+                                                                  const std::wstring& instanceId,
+                                                                  bool enableHighFps,
+                                                                  int maxFps,
+                                                                  int cpus,
+                                                                  int ramMb,
+                                                                  bool disablePromoKeys) {
+    EmulatorOpResult res{};
+    const EmulatorProfile profile = RefreshProfileSync(brand);
+    if (!FindRunningHdProcesses(brand, profile.installDir, false, false).empty()) {
+        res.title = L"Hãy đóng hoàn toàn giả lập trước khi sửa bluestacks.conf";
+        res.detail = L"Tắt BlueStacks/MSI hoàn toàn rồi bấm Áp dụng để tránh hỏng cấu hình.";
+        return res;
+    }
+    if (profile.configPath.empty() || !FileExists(profile.configPath)) {
+        res.title = L"Không tìm thấy bluestacks.conf";
+        return res;
+    }
+    std::string conf;
+    if (!ReadWholeFileUtf8Emu(profile.configPath, conf)) {
+        res.title = L"Không đọc được bluestacks.conf";
+        return res;
+    }
+    // Immutable first-touch backup before modifying any core key (abort on failure!)
+    const std::wstring origBak = GetEmuConfOrigBackupPath(brand);
+    std::string origConfForRestore;
+    if (!FileExists(origBak)) {
+        if (!WriteWholeFileAtomicEmu(origBak, conf)) {
+            res.ok = false;
+            res.title = L"Không thể tạo bản sao lưu bluestacks.conf gốc";
+            res.detail = L"Đã dừng lại để bảo vệ cấu hình — kiểm tra quyền ghi %ProgramData%\\VOLT_Engine\\backups\\emu_conf\\.";
+            return res;
+        }
+        origConfForRestore = conf;
+    } else {
+        (void)ReadWholeFileUtf8Emu(origBak, origConfForRestore);
+    }
+
+    SYSTEM_INFO si{};
+    ::GetSystemInfo(&si);
+    const int maxSafeCpus = (std::max)(2, static_cast<int>(si.dwNumberOfProcessors) - 1);
+    int maxSafeRamMb = 4096;
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    if (::GlobalMemoryStatusEx(&ms)) {
+        maxSafeRamMb = (std::max)(2048, static_cast<int>((ms.ullTotalPhys / (1024ULL * 1024ULL)) * 0.55));
+    }
+
+    const std::string inst = instanceId.empty()
+        ? (profile.instances.empty() ? "Pie64" : WideToUtf8(profile.instances.front().id))
+        : WideToUtf8(instanceId);
+    const std::string pfx = "bst.instance." + inst + ".";
+
+    int changed = 0;
+    if (ReplaceConfKeyIfExists(conf, pfx + "enable_high_fps", enableHighFps ? "1" : "0")) ++changed;
+    if (ReplaceConfKeyIfExists(conf, pfx + "max_fps", std::to_string((std::clamp)(maxFps, 30, 240)))) ++changed;
+    if (ReplaceConfKeyIfExists(conf, pfx + "cpus", std::to_string((std::clamp)(cpus, 2, maxSafeCpus)))) ++changed;
+    if (ReplaceConfKeyIfExists(conf, pfx + "ram", std::to_string((std::clamp)(ramMb, 2048, maxSafeRamMb)))) ++changed;
+    {
+        static constexpr const char* kPromoKeys[] = {
+            "bst.feature.nowbux",
+            "bst.feature.app_install_stats",
+            "bst.feature.send_nowbux_login_boot_stats",
+            "bst.show_app_player_notifications"
+        };
+        for (const char* k : kPromoKeys) {
+            std::string targetVal = "0";
+            if (!disablePromoKeys) {
+                bool foundOrig = false;
+                const std::string origV = origConfForRestore.empty() ? "" : GetConfKeyVal(origConfForRestore, k, foundOrig);
+                targetVal = (foundOrig && !origV.empty()) ? origV : "1";
+            }
+            if (ReplaceConfKeyIfExists(conf, k, targetVal)) ++changed;
+        }
+    }
+
+    if (changed == 0) {
+        res.title = L"Không có khóa cấu hình phù hợp trong bluestacks.conf";
+        return res;
+    }
+    res.ok = WriteWholeFileAtomicEmu(profile.configPath, conf);
+    res.changedCount = res.ok ? changed : 0;
+    res.title = res.ok ? L"Đã cập nhật cấu hình lõi bluestacks.conf" : L"Lỗi ghi bluestacks.conf (kiểm tra quyền Admin)";
+    res.detail = res.ok ? L"Đã sao lưu bản gốc tại %ProgramData%\\VOLT_Engine\\backups\\emu_conf\\." : L"";
+    return res;
+}
+
+EmulatorOpResult EmulatorManager::RestoreBlueStacksConfOrigSync(EmulatorBrand brand,
+                                                                const std::wstring&) {
+    EmulatorOpResult res{};
+    const EmulatorProfile profile = RefreshProfileSync(brand);
+    if (!FindRunningHdProcesses(brand, profile.installDir, false, false).empty()) {
+        res.title = L"Hãy đóng hoàn toàn giả lập trước khi khôi phục bluestacks.conf";
+        return res;
+    }
+    const std::wstring origBak = GetEmuConfOrigBackupPath(brand);
+    std::string origConf;
+    if (!FileExists(origBak) || !ReadWholeFileUtf8Emu(origBak, origConf)) {
+        res.title = L"Chưa có bản sao lưu bluestacks.conf gốc";
+        return res;
+    }
+    res.ok = WriteWholeFileAtomicEmu(profile.configPath, origConf);
+    res.title = res.ok ? L"Đã khôi phục bluestacks.conf gốc" : L"Không thể ghi lại bluestacks.conf";
     return res;
 }
 

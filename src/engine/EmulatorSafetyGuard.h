@@ -97,6 +97,9 @@ struct EmulatorPortBackup {
     std::vector<std::string> uninstalledPackages;
     std::vector<std::string> disabledServices;
     std::vector<std::string> enabledDeepTweaks;
+    std::vector<std::string> origSettingsKv;
+    std::vector<std::string> manualDisabledPackages;
+    std::vector<std::string> lastRecommendedApplied;
 };
 
 // Atomic JSON state persistence strictly inside VOLT's own config/ directory.

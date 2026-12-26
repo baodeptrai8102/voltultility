@@ -1,5 +1,8 @@
 #include "views/HyperCoreSubView.h"
 
+#include <shellapi.h>
+
+#include "core/WinCompat.h"
 #include "ui/IconRenderer.h"
 #include "ui/Theme.h"
 
@@ -40,22 +43,24 @@ constexpr std::array<const wchar_t*, 4> kTierLabels = {
     L"Cao",
 };
 
-constexpr std::array<const wchar_t*, 6> kPurposeLabels = {
+constexpr std::array<const wchar_t*, 7> kPurposeLabels = {
     L"Game PC",
     L"Giả lập",
     L"Cân bằng pin",
     L"Làm việc",
     L"Văn phòng",
     L"Máy để bàn",
+    L"Win 7–8 / Máy yếu",
 };
 
-constexpr std::array<HyperCorePreset, 6> kPurposePresets = {
+constexpr std::array<HyperCorePreset, 7> kPurposePresets = {
     HyperCorePreset::GamePc,
     HyperCorePreset::Emulator,
     HyperCorePreset::BatteryBalance,
     HyperCorePreset::WorkStream,
     HyperCorePreset::Office,
     HyperCorePreset::DesktopPc,
+    HyperCorePreset::LowSpecLegacy,
 };
 
 constexpr std::array<const wchar_t*, kHyperCoreZoneCount> kZoneShortLabels = {
@@ -230,6 +235,7 @@ const wchar_t* PresetDisplayLabel(HyperCorePreset p) noexcept {
     case HyperCorePreset::WorkStream:     return L"Làm việc";
     case HyperCorePreset::Office:         return L"Văn phòng";
     case HyperCorePreset::DesktopPc:      return L"Máy để bàn";
+    case HyperCorePreset::LowSpecLegacy:  return L"Win 7–8 / Máy yếu";
     case HyperCorePreset::None:
     default:                              return L"Mục đích";
     }
@@ -320,6 +326,15 @@ std::wstring BuildMachineSummaryLine(const HardwareSnapshot& hw, const HardwareP
     if (hw.ramTotalGB > 0.5) {
         const int ramRounded = static_cast<int>(std::lround(hw.ramTotalGB));
         parts += L" • " + std::to_wstring(ramRounded) + L" GB";
+    }
+    const auto osv = compat::GetWindowsVersionQuick();
+    if (osv.isWin7()) {
+        parts += L" • Win 7";
+    } else if (osv.isWin8x()) {
+        parts += (osv.minor == 3u) ? L" • Win 8.1" : L" • Win 8";
+    }
+    if (osv.major < 10u || hw.ramTotalGB <= 4.5) {
+        parts += prof.systemDriveIsSsd ? L" • SSD" : L" • HDD";
     }
     return parts;
 }
@@ -583,6 +598,8 @@ void HyperCoreSubView::SetActiveBodyTab(int tabIdx) noexcept {
         bodyTab_ = next;
         openPopup_ = PopupKind::None;
         overflowConfirmArmedIdx_ = -1;
+        secBatchArmed_ = false;
+        secRestoreArmed_ = false;
         if (next == BodyTab::Results) {
             resultsScroll_.ResetToTop();
         }
@@ -1049,6 +1066,10 @@ void HyperCoreSubView::ToggleItemInDraft(int itemIndex) {
 
 void HyperCoreSubView::SelectZone(HyperCoreZoneId zone, bool animateSlide) {
     const bool changed = (selectedZone_ != zone) || (bodyTab_ != BodyTab::Plan);
+    if (zone != selectedZone_) {
+        secBatchArmed_ = false;
+        secRestoreArmed_ = false;
+    }
     selectedZone_ = zone;
     bodyTab_ = BodyTab::Plan;
     focusedRowIdx_ = -1;
@@ -1092,7 +1113,7 @@ void HyperCoreSubView::ConfirmHoldAction() {
 void HyperCoreSubView::RebuildZoneFilteredIndices() {
     selectedZoneItemIndices_.clear();
     for (size_t i = 0; i < items_.size(); ++i) {
-        if (!expertMode_ && items_[i].expertOnly) {
+        if (!expertMode_ && items_[i].expertOnly && items_[i].zone != HyperCoreZoneId::Security) {
             continue;
         }
         if (items_[i].zone == selectedZone_) {
@@ -1191,7 +1212,7 @@ HyperCoreSubView::LayoutMetrics HyperCoreSubView::ComputeLayout(const D2D1_RECT_
 
     // Floating Popups anchored cleanly under triggers
     {
-        constexpr float pMenuW = 166.0f;
+        constexpr float pMenuW = 192.0f;
         constexpr float pItemH = 30.0f;
         const float pMenuH = 8.0f + static_cast<float>(kPurposeOptionCount) * pItemH;
         const float pLeft = (std::clamp)(m.btnPurposeRect.left, x0 + 6.0f, x1 - pMenuW - 6.0f);
@@ -1382,6 +1403,21 @@ HyperCoreSubView::LayoutMetrics HyperCoreSubView::ComputeLayout(const D2D1_RECT_
         } else if (selectedZone_ == HyperCoreZoneId::GameApps) {
             constexpr float ctxH = 44.0f;
             m.contextCardRect = D2D1::RectF(innerL, cy, innerR, cy + ctxH);
+            cy += ctxH + 8.0f;
+        } else if (selectedZone_ == HyperCoreZoneId::Security) {
+            const float ctxH = (secBatchArmed_ || secRestoreArmed_) ? 104.0f : 86.0f;
+            m.contextCardRect = D2D1::RectF(innerL, cy, innerR, cy + ctxH);
+            const float btnH = 26.0f;
+            const float btnB = cy + ctxH - 10.0f;
+            const float btnT = btnB - btnH;
+            const float availW = (std::max)(260.0f, innerR - innerL - 20.0f);
+            const float gap = 6.0f;
+            const float openW = (std::min)(138.0f, availW * 0.30f);
+            const float pairW = (std::max)(100.0f, availW - openW - gap * 2.0f);
+            const float optW = pairW * 0.54f;
+            m.secOptInBtnRect = D2D1::RectF(innerL + 10.0f, btnT, innerL + 10.0f + optW, btnB);
+            m.secRestoreBtnRect = D2D1::RectF(m.secOptInBtnRect.right + gap, btnT, m.secOptInBtnRect.right + gap + (pairW - optW), btnB);
+            m.secOpenWinSecBtnRect = D2D1::RectF(m.secRestoreBtnRect.right + gap, btnT, innerR - 10.0f, btnB);
             cy += ctxH + 8.0f;
         }
 
@@ -1638,6 +1674,22 @@ HyperCoreSubView::HitTarget HyperCoreSubView::HitTest(float x, float y, const La
                 draw::PointInRect(x, y, m.biosBtnRect)) {
                 return {HitKind::BiosRebootBtn, 0};
             }
+            if (selectedZone_ == HyperCoreZoneId::Security) {
+                if (m.secOpenWinSecBtnRect.right > m.secOpenWinSecBtnRect.left &&
+                    draw::PointInRect(x, y, m.secOpenWinSecBtnRect)) {
+                    return {HitKind::SecOpenWinSecBtn, 0};
+                }
+                if (!busy_) {
+                    if (m.secOptInBtnRect.right > m.secOptInBtnRect.left &&
+                        draw::PointInRect(x, y, m.secOptInBtnRect)) {
+                        return {HitKind::SecOptInBatchBtn, 0};
+                    }
+                    if (m.secRestoreBtnRect.right > m.secRestoreBtnRect.left &&
+                        draw::PointInRect(x, y, m.secRestoreBtnRect)) {
+                        return {HitKind::SecRestoreAllBtn, 0};
+                    }
+                }
+            }
             for (const auto& rl : m.itemRows) {
                 if (rl.rect.bottom < m.listViewportRect.top || rl.rect.top > m.listViewportRect.bottom) {
                     continue;
@@ -1719,6 +1771,9 @@ void HyperCoreSubView::Render(const UiResources& ui, const D2D1_RECT_F& bounds) 
         if (std::fabs(dy) > 0.0001f) {
             shiftRectY(m.contextCardRect, dy);
             shiftRectY(m.biosBtnRect, dy);
+            shiftRectY(m.secOptInBtnRect, dy);
+            shiftRectY(m.secRestoreBtnRect, dy);
+            shiftRectY(m.secOpenWinSecBtnRect, dy);
             for (auto& rl : m.itemRows) {
                 shiftRectY(rl.rect, dy);
                 shiftRectY(rl.controlRect, dy);
@@ -2383,6 +2438,56 @@ void HyperCoreSubView::RenderPlanItemList(const UiResources& ui, const LayoutMet
                 : gameSummary_.summaryLine;
             DrawTextNoSnap(scrollUi, gLine, fmtSmall_,
                            D2D1::RectF(cr.left + 10.0f, cr.top + 4.0f, cr.right - 10.0f, cr.bottom - 4.0f), Theme::TEXT_SECONDARY);
+        } else if (selectedZone_ == HyperCoreZoneId::Security && ctxVisible) {
+            int applicableSec = 0;
+            int activeSec = 0;
+            for (int idx : selectedZoneItemIndices_) {
+                const auto& it = items_[static_cast<size_t>(idx)];
+                if (it.applicable && !it.locked) {
+                    ++applicableSec;
+                }
+                if (it.liveState == HyperCoreItemLiveState::Applied) {
+                    ++activeSec;
+                }
+            }
+            D2D1_RECT_F cr = m.contextCardRect;
+            cr.left += slideX; cr.right += slideX;
+            draw::FillRoundRect(scrollUi, cr, 10.0f, Theme::HC52_WARN_BG);
+            draw::DrawRoundRect(scrollUi, cr, 10.0f, Theme::HC52_WARN_BORDER, 1.0f);
+            const std::wstring head = secBatchArmed_
+                ? (L"Xác nhận tắt " + std::to_wstring(applicableSec) + L" mục bảo mật tương thích? (Bấm lại để áp dụng)")
+                : (secRestoreArmed_
+                       ? (L"Xác nhận khôi phục gốc " + std::to_wstring(activeSec) + L" mục bảo mật đang bật?")
+                       : (L"Nhóm Opt-in bảo mật Windows (KHÔNG bao giờ tự bật) • " +
+                          std::to_wstring(activeSec) + L"/" + std::to_wstring(applicableSec) + L" đang bật"));
+            DrawTextNoSnap(scrollUi, head, fmtSmallBold_,
+                           D2D1::RectF(cr.left + 10.0f, cr.top + 6.0f, cr.right - 10.0f, cr.top + 24.0f), Theme::HC52_RISK_ACCENT);
+            const std::wstring warn = secBatchArmed_
+                ? L"Cảnh báo: tăng rủi ro virus/mã độc, mạng công cộng, tường lửa 3 hồ sơ & Hyper-V, có thể xung đột anti-cheat (Vanguard/EAC/BattlEye)."
+                : L"Tự ẩn/khóa mục không hỗ trợ trên Win 7/8. Có sao lưu gốc và hoàn tác 100%; chỉnh Defender thủ công trong Windows Security.";
+            DrawTextNoSnap(scrollUi, warn, fmtSmall_,
+                           D2D1::RectF(cr.left + 10.0f, cr.top + 24.0f, cr.right - 10.0f, m.secOptInBtnRect.top - 4.0f), Theme::TEXT_SECONDARY);
+            D2D1_RECT_F b1 = m.secOptInBtnRect;
+            D2D1_RECT_F b2 = m.secRestoreBtnRect;
+            D2D1_RECT_F b3 = m.secOpenWinSecBtnRect;
+            b1.left += slideX; b1.right += slideX;
+            b2.left += slideX; b2.right += slideX;
+            b3.left += slideX; b3.right += slideX;
+            draw::DrawSecondaryButton(
+                scrollUi, b1,
+                secBatchArmed_ ? L"Xác nhận tắt nhóm" : L"Bật nhóm Opt-in",
+                hover_.kind == HitKind::SecOptInBatchBtn,
+                pressed_.kind == HitKind::SecOptInBatchBtn, 7.0f);
+            draw::DrawSecondaryButton(
+                scrollUi, b2,
+                secRestoreArmed_ ? L"Xác nhận khôi phục" : L"Khôi phục gốc 100%",
+                hover_.kind == HitKind::SecRestoreAllBtn,
+                pressed_.kind == HitKind::SecRestoreAllBtn, 7.0f);
+            draw::DrawSecondaryButton(
+                scrollUi, b3,
+                L"Mở Windows Security",
+                hover_.kind == HitKind::SecOpenWinSecBtn,
+                pressed_.kind == HitKind::SecOpenWinSecBtn, 7.0f);
         }
 
         // Item rows (viewport-culled)
@@ -3505,6 +3610,66 @@ bool HyperCoreSubView::OnMouseUp(float x, float y, const D2D1_RECT_F& bounds) {
             callbacks_.onRebootToBios();
         }
         break;
+    case HitKind::SecOptInBatchBtn:
+        if (!busy_) {
+            secRestoreArmed_ = false;
+            if (!secBatchArmed_) {
+                secBatchArmed_ = true;
+            } else {
+                secBatchArmed_ = false;
+                // Lock non-Security zones to their liveState so unrelated draft edits are never applied.
+                std::vector<HyperCorePlanItem> scoped = items_;
+                for (auto& it : scoped) {
+                    if (it.zone == HyperCoreZoneId::Security) {
+                        if (it.applicable && !it.locked) {
+                            it.draftSelected = true;
+                        }
+                    } else {
+                        it.draftSelected = (it.liveState == HyperCoreItemLiveState::Applied);
+                    }
+                }
+                if (callbacks_.onApplyPlan) {
+                    callbacks_.onApplyPlan(scoped, autoCreateVss_);
+                }
+            }
+        }
+        break;
+    case HitKind::SecRestoreAllBtn:
+        if (!busy_) {
+            secBatchArmed_ = false;
+            if (!secRestoreArmed_) {
+                secRestoreArmed_ = true;
+            } else {
+                secRestoreArmed_ = false;
+                std::vector<HyperCorePlanItem> scoped = items_;
+                for (auto& it : scoped) {
+                    if (it.zone == HyperCoreZoneId::Security) {
+                        it.draftSelected = false;
+                    } else {
+                        it.draftSelected = (it.liveState == HyperCoreItemLiveState::Applied);
+                    }
+                }
+                if (callbacks_.onApplyPlan) {
+                    callbacks_.onApplyPlan(scoped, false);
+                }
+            }
+        }
+        break;
+    case HitKind::SecOpenWinSecBtn:
+        if (!compat::GetWindowsVersionQuick().isWin10Plus()) {
+            if (callbacks_.onInfoNotice) {
+                callbacks_.onInfoNotice(L"Trên Windows 7/8, hãy mở Control Panel → Windows Defender để tự chỉnh bảo vệ.");
+            }
+        } else {
+            HINSTANCE rc = ::ShellExecuteW(nullptr, L"open", L"windowsdefender://threatsettings", nullptr, nullptr, SW_SHOWNORMAL);
+            if (reinterpret_cast<INT_PTR>(rc) <= 32) {
+                rc = ::ShellExecuteW(nullptr, L"open", L"windowsdefender://", nullptr, nullptr, SW_SHOWNORMAL);
+            }
+            if (reinterpret_cast<INT_PTR>(rc) <= 32 && callbacks_.onInfoNotice) {
+                callbacks_.onInfoNotice(L"Không thể mở Windows Security tự động — hãy mở từ Start Menu.");
+            }
+        }
+        break;
     case HitKind::BtnRunBenchmark:
         if (!busy_ && callbacks_.onRunBenchmark) {
             callbacks_.onRunBenchmark();
@@ -3535,6 +3700,8 @@ bool HyperCoreSubView::OnMouseUp(float x, float y, const D2D1_RECT_F& bounds) {
         break;
     case HitKind::BtnApplyPlan:
         if (!busy_ && draftSummary_.changeCount > 0 && callbacks_.onApplyPlan) {
+            secBatchArmed_ = false;
+            secRestoreArmed_ = false;
             zoneCompletedInApply_.fill(false);
             callbacks_.onApplyPlan(items_, autoCreateVss_);
         }
@@ -3740,6 +3907,9 @@ bool HyperCoreSubView::WantsHandCursor() const noexcept {
     case HitKind::ItemToggle:
     case HitKind::ItemHoldBtn:
     case HitKind::BiosRebootBtn:
+    case HitKind::SecOptInBatchBtn:
+    case HitKind::SecRestoreAllBtn:
+    case HitKind::SecOpenWinSecBtn:
     case HitKind::WipeDivider:
     case HitKind::BtnRunBenchmark:
     case HitKind::BtnRunFps30s:

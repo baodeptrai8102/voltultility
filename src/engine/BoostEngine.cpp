@@ -27,6 +27,7 @@
 #include "core/HardwareProfileDetector.h"
 #include "core/SafetyWhitelist.h"
 #include "core/Win32Guards.h"
+#include "core/WinCompat.h"
 #include "engine/AutoTurboWatcher.h"
 #include "engine/HomeTelemetry.h"
 #include "engine/HyperCoreOrchestrator.h"
@@ -129,6 +130,11 @@ constexpr const wchar_t* kRegMmSystemProfileSubKey =
     L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile";
 constexpr const wchar_t* kRegNetThrottleValue = L"NetworkThrottlingIndex";
 constexpr const wchar_t* kRegSysRespValue = L"SystemResponsiveness";
+
+constexpr const wchar_t* kRegGameConfigStoreSubKey = L"System\\GameConfigStore";
+constexpr const wchar_t* kRegGameDvrEnabledValue = L"GameDVR_Enabled";
+constexpr const wchar_t* kRegGameDvrSubKey = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\GameDVR";
+constexpr const wchar_t* kRegAppCaptureEnabledValue = L"AppCaptureEnabled";
 
 constexpr const wchar_t* kRegMmGamesTaskSubKey =
     L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Multimedia\\SystemProfile\\Tasks\\Games";
@@ -854,6 +860,31 @@ bool SetHalfMsTimerResolution(bool enable) noexcept {
     return true;
 }
 
+bool SetOneMsTimerResolution(bool enable) noexcept {
+    using NtSetTimerResolutionFn = LONG(NTAPI*)(ULONG DesiredResolution, BOOLEAN SetResolution, PULONG CurrentResolution);
+    HMODULE hNtdll = ::GetModuleHandleW(L"ntdll.dll");
+    auto fn = hNtdll ? reinterpret_cast<NtSetTimerResolutionFn>(::GetProcAddress(hNtdll, "NtSetTimerResolution")) : nullptr;
+    if (!fn) {
+        return false;
+    }
+    ULONG curRes = 0;
+    return fn(10000UL, enable ? TRUE : FALSE, &curRes) >= 0;
+}
+
+bool SetWin7DwmCompositionSafe(bool enable) noexcept {
+    if (!compat::GetWindowsVersionQuick().isWin7()) {
+        return false;
+    }
+    using DwmEnableCompFn = HRESULT(WINAPI*)(UINT);
+    HMODULE hDwm = ::GetModuleHandleW(L"dwmapi.dll");
+    auto fn = hDwm ? reinterpret_cast<DwmEnableCompFn>(::GetProcAddress(hDwm, "DwmEnableComposition")) : nullptr;
+    if (!fn) {
+        return false;
+    }
+    // 0 = DWM_EC_DISABLECOMPOSITION, 1 = DWM_EC_ENABLECOMPOSITION
+    return SUCCEEDED(fn(enable ? 1u : 0u));
+}
+
 void FlushDnsResolverCacheSafe() noexcept {
     using DnsFlushResolverCacheFn = BOOL(WINAPI*)();
     ScopedModule hDns(::LoadLibraryW(L"dnsapi.dll"));
@@ -946,14 +977,7 @@ void FlushSystemFileCacheAndSweepTemp(uint64_t& outFreedMB, int& outDeletedFiles
     outFreedMB = freedBytes / kBytesPerMB;
 }
 
-std::vector<std::wstring> PauseSafeMaintenanceTasks() {
-    static constexpr std::array<const wchar_t*, 4> kSafeMaintenanceTasks = {
-        L"\\Microsoft\\Windows\\Application Experience\\Microsoft Compatibility Appraiser",
-        L"\\Microsoft\\Windows\\Application Experience\\ProgramDataUpdater",
-        L"\\Microsoft\\Windows\\Defrag\\ScheduledDefrag",
-        L"\\Microsoft\\Windows\\DiskDiagnostic\\Microsoft-Windows-DiskDiagnosticDataCollector",
-    };
-
+std::vector<std::wstring> PauseTaskPaths(const std::array<const wchar_t*, 4>& paths) {
     std::vector<std::wstring> disabled;
     const HRESULT coHr = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     const bool needUninit = (coHr == S_OK || coHr == S_FALSE);
@@ -971,7 +995,7 @@ std::vector<std::wstring> PauseSafeMaintenanceTasks() {
             BSTR rootName = ::SysAllocString(L"\\");
             ITaskFolder* rootFolder = nullptr;
             if (rootName && SUCCEEDED(service->GetFolder(rootName, &rootFolder)) && rootFolder) {
-                for (const wchar_t* taskPath : kSafeMaintenanceTasks) {
+                for (const wchar_t* taskPath : paths) {
                     BSTR bPath = ::SysAllocString(taskPath);
                     if (!bPath) {
                         continue;
@@ -1002,6 +1026,49 @@ std::vector<std::wstring> PauseSafeMaintenanceTasks() {
     }
     return disabled;
 }
+
+std::vector<std::wstring> PauseSafeMaintenanceTasks() {
+    static constexpr std::array<const wchar_t*, 4> kSafeMaintenanceTasks = {
+        L"\\Microsoft\\Windows\\Application Experience\\Microsoft Compatibility Appraiser",
+        L"\\Microsoft\\Windows\\Application Experience\\ProgramDataUpdater",
+        L"\\Microsoft\\Windows\\Defrag\\ScheduledDefrag",
+        L"\\Microsoft\\Windows\\DiskDiagnostic\\Microsoft-Windows-DiskDiagnosticDataCollector",
+    };
+    return PauseTaskPaths(kSafeMaintenanceTasks);
+}
+
+bool StopOptionalSecurityServiceSoft(SC_HANDLE scm, const wchar_t* serviceName) noexcept {
+    if (!scm || !serviceName) return false;
+    ScopedServiceHandle svc(::OpenServiceW(scm, serviceName, SERVICE_STOP | SERVICE_QUERY_STATUS));
+    if (!svc) return false;
+    SERVICE_STATUS_PROCESS ssp{};
+    DWORD bytes = 0;
+    if (!::QueryServiceStatusEx(svc.Get(), SC_STATUS_PROCESS_INFO,
+                                reinterpret_cast<LPBYTE>(&ssp), sizeof(ssp), &bytes) ||
+        ssp.dwCurrentState != SERVICE_RUNNING) {
+        return false;
+    }
+    SERVICE_STATUS stopSt{};
+    if (!::ControlService(svc.Get(), SERVICE_CONTROL_STOP, &stopSt)) {
+        return false;
+    }
+    const ULONGLONG t0 = ::GetTickCount64();
+    while (::GetTickCount64() - t0 < 1500ULL) {
+        SERVICE_STATUS_PROCESS poll{};
+        DWORD pb = 0;
+        if (::QueryServiceStatusEx(svc.Get(), SC_STATUS_PROCESS_INFO,
+                                   reinterpret_cast<LPBYTE>(&poll), sizeof(poll), &pb) &&
+            poll.dwCurrentState == SERVICE_STOPPED) {
+            return true;
+        }
+        ::Sleep(40);
+    }
+    return false;
+}
+
+constexpr const wchar_t* kRegAppHostSubKey =
+    L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AppHost";
+constexpr const wchar_t* kRegWebContentEvalValue = L"EnableWebContentEvaluation";
 
 void RestoreSafeMaintenanceTasks(const std::vector<std::wstring>& tasks) noexcept {
     if (tasks.empty()) {
@@ -1050,7 +1117,7 @@ void RestoreSafeMaintenanceTasks(const std::vector<std::wstring>& tasks) noexcep
 }
 
 std::vector<std::wstring> BuildSafeCandidateServices() {
-    static constexpr std::array<const wchar_t*, 30> kWindowsSafeServices = {
+    static constexpr std::array<const wchar_t*, 37> kWindowsSafeServices = {
         L"SysMain",
         L"WSearch",
         L"DiagTrack",
@@ -1081,6 +1148,13 @@ std::vector<std::wstring> BuildSafeCandidateServices() {
         L"diagnosticshub.standardcollector.service",
         L"wisvc",
         L"CscService",
+        L"WpcMonSvc",
+        L"TroubleshootingSvc",
+        L"AJRouter",
+        L"WalletService",
+        L"HomeGroupListener",
+        L"HomeGroupProvider",
+        L"AeLookupSvc",
     };
 
     static constexpr std::array<const wchar_t*, 4> kVmwareSafeServices = {
@@ -1090,7 +1164,7 @@ std::vector<std::wstring> BuildSafeCandidateServices() {
         L"VMUSBArbService",
     };
 
-    static constexpr std::array<const wchar_t*, 10> kUpdaterSafeServices = {
+    static constexpr std::array<const wchar_t*, 14> kUpdaterSafeServices = {
         L"jhi_service",
         L"LMS",
         L"NvTelemetryContainer",
@@ -1101,6 +1175,10 @@ std::vector<std::wstring> BuildSafeCandidateServices() {
         L"AdobeARMservice",
         L"BraveElevationService",
         L"AdobeUpdateService",
+        L"brave",
+        L"bravem",
+        L"MozillaMaintenance",
+        L"GoogleUpdaterInternalService",
     };
 
     std::vector<std::wstring> candidates;
@@ -1143,7 +1221,7 @@ bool IsSafePerUserInstanceService(std::wstring_view svcName) noexcept {
         return false;
     }
 
-    static constexpr std::array<std::wstring_view, 18> kSafePerUserPrefixes = {
+    static constexpr std::array<std::wstring_view, 20> kSafePerUserPrefixes = {
         L"CDPUserSvc_",
         L"OneSyncSvc_",
         L"WpnUserService_",
@@ -1162,6 +1240,8 @@ bool IsSafePerUserInstanceService(std::wstring_view svcName) noexcept {
         L"PrintWorkflowUserSvc_",
         L"NPSMSvc_",
         L"AarSvc_",
+        L"CloudBackupRestoreSvc_",
+        L"PenService_",
     };
 
     for (std::wstring_view prefix : kSafePerUserPrefixes) {
@@ -1395,7 +1475,7 @@ bool TerminatePidCleanly(DWORD pid) {
 }
 
 bool IsSafeUltraLightShellBloat(const wchar_t* exeName) noexcept {
-    static constexpr std::array<const wchar_t*, 14> kSafeShellBloat = {
+    static constexpr std::array<const wchar_t*, 13> kSafeShellBloat = {
         L"SearchApp.exe",
         L"SearchHost.exe",
         L"StartMenuExperienceHost.exe",
@@ -1409,7 +1489,6 @@ bool IsSafeUltraLightShellBloat(const wchar_t* exeName) noexcept {
         L"OneDrive.exe",
         L"backgroundTaskHost.exe",
         L"RuntimeBroker.exe",
-        L"SecurityHealthSystray.exe",
     };
 
     for (const wchar_t* name : kSafeShellBloat) {
@@ -1503,7 +1582,7 @@ std::unordered_set<DWORD> CollectVisibleWindowPids() {
 bool IsSafeWindowlessBloatProcess(const wchar_t* exeName) noexcept {
     // STRICTLY excludes RuntimeBroker.exe, msedgewebview2.exe, explorer.exe, dwm.exe,
     // audiodg.exe, TextInputHost.exe, VOLT.exe, Discord.exe, UniKey*, EVKey*
-    static constexpr std::array<const wchar_t*, 54> kSafeWindowlessBloat = {
+    static constexpr std::array<const wchar_t*, 59> kSafeWindowlessBloat = {
         L"Widgets.exe",
         L"WidgetService.exe",
         L"SearchApp.exe",
@@ -1558,6 +1637,11 @@ bool IsSafeWindowlessBloatProcess(const wchar_t* exeName) noexcept {
         L"WaaSMedicAgent.exe",
         L"UsoClient.exe",
         L"TabTip.exe",
+        L"BraveUpdate.exe",
+        L"BraveCrashHandler.exe",
+        L"BraveCrashHandler64.exe",
+        L"WerFault.exe",
+        L"wermgr.exe",
     };
 
     for (const wchar_t* name : kSafeWindowlessBloat) {
@@ -1797,8 +1881,10 @@ bool ShouldRunLowMemStandbyPurge() noexcept {
     if (!::GlobalMemoryStatusEx(&ms0)) {
         return false;
     }
-    // Strict threshold: only purge when free physical RAM is actually below 1024 MB.
-    if (ms0.ullAvailPhys >= 1024ULL * kBytesPerMB) {
+    // Low-RAM legacy machines (<= 4.5 GB) purge earlier (< 1.2 GB) to prevent swap thrash;
+    // >= 6 GB machines wait until < 850 MB free. Zero K32EmptyWorkingSet storms!
+    const ULONGLONG thresholdMB = (ms0.ullTotalPhys <= 4800ULL * kBytesPerMB) ? 1200ULL : 850ULL;
+    if (ms0.ullAvailPhys >= thresholdMB * kBytesPerMB) {
         return false;
     }
     // Short stability sample to avoid stacking a standby purge during an active allocation spike.
@@ -1808,7 +1894,7 @@ bool ShouldRunLowMemStandbyPurge() noexcept {
     if (!::GlobalMemoryStatusEx(&ms1)) {
         return false;
     }
-    if (ms1.ullAvailPhys >= 1024ULL * kBytesPerMB) {
+    if (ms1.ullAvailPhys >= thresholdMB * kBytesPerMB) {
         return false;
     }
     if (ms0.ullAvailPhys > ms1.ullAvailPhys &&
@@ -1832,8 +1918,9 @@ RamPurgeResult PurgeRamDeepInternal() {
                                   ::GetProcAddress(hNtdll, "NtSetSystemInformation"))
                             : nullptr;
     if (ntSetSysInfo != nullptr) {
-        // Sequential deep purge: EmptyWorkingSets -> FlushModified -> LowPrioStandby -> Standby -> Combine
-        const int cmds[] = {2, 3, 5, 4};
+        // FlushModified -> LowPrioStandby -> Standby -> Combine
+        // NEVER invoke global MemoryEmptyWorkingSets (cmd 2) because it pages out SoraUtility.exe UI!
+        const int cmds[] = {3, 5, 4};
         for (int cmd : cmds) {
             int c = cmd;
             if (ntSetSysInfo(kSystemMemoryListInformation, &c, sizeof(c)) >= 0) {
@@ -1921,8 +2008,15 @@ RamPurgeResult PurgeStandbyLightInternal(bool allowRammapE0Fallback) {
     res.availBeforeMB = before.availMB;
     EnablePrivilege(L"SeProfileSingleProcessPrivilege");
 
-    // Gentle single-pass Standby List purge ONLY (ZERO K32EmptyWorkingSet storm,
-    // ZERO MemoryCombine, ZERO Modified List flush -Em, ZERO -Et, ZERO sync.exe!).
+    // Gentle Standby List purge ONLY when free RAM < 2.0 GB (ZERO K32EmptyWorkingSet storm!).
+    if (before.availMB >= 2048ULL) {
+        res.totalMB = before.totalMB;
+        res.availMB = before.availMB;
+        res.usedMB = before.usedMB;
+        res.freedMB = 0ULL;
+        res.success = true;
+        return res;
+    }
     bool nativePurgeOk = false;
     HMODULE hNtdll = ::GetModuleHandleW(L"ntdll.dll");
     auto ntSetSysInfo = hNtdll
@@ -1930,6 +2024,10 @@ RamPurgeResult PurgeStandbyLightInternal(bool allowRammapE0Fallback) {
                                   ::GetProcAddress(hNtdll, "NtSetSystemInformation"))
                             : nullptr;
     if (ntSetSysInfo != nullptr) {
+        int cmdLowStandby = 5; // MemoryPurgeLowPriorityStandbyList
+        if (ntSetSysInfo(kSystemMemoryListInformation, &cmdLowStandby, sizeof(cmdLowStandby)) >= 0) {
+            nativePurgeOk = true;
+        }
         int cmdPurgeStandby = 4; // MemoryPurgeStandbyList
         const LONG stStandby = ntSetSysInfo(kSystemMemoryListInformation, &cmdPurgeStandby, sizeof(cmdPurgeStandby));
         if (stStandby >= 0) {
@@ -2188,6 +2286,10 @@ struct SessionBuildArgs {
     uint32_t origWifiPowerAc = 0;
     uint32_t origWifiPowerDc = 2;
     bool batteryGuardActive = false;
+    bool hasOrigSmartScreenWeb = false;
+    bool origSmartScreenWebExisted = false;
+    uint32_t origSmartScreenWebVal = 1;
+    const std::vector<std::wstring>* pausedSecurityServices = nullptr;
     const std::vector<std::wstring>* pausedServices = nullptr;
     const std::vector<FrozenPidRecord>* frozenPids = nullptr;
     const std::vector<std::wstring>* createdQosKeyNames = nullptr;
@@ -2234,6 +2336,15 @@ TurboSessionRecord BuildSessionRecord(const SessionBuildArgs& a) {
     rec.origWifiPowerAc = a.origWifiPowerAc;
     rec.origWifiPowerDc = a.origWifiPowerDc;
     rec.batteryGuardActive = a.batteryGuardActive;
+    rec.hasOrigSmartScreenWeb = a.hasOrigSmartScreenWeb;
+    rec.origSmartScreenWebExisted = a.origSmartScreenWebExisted;
+    rec.origSmartScreenWebVal = a.origSmartScreenWebVal;
+    if (a.pausedSecurityServices) {
+        rec.pausedSecurityServices.reserve(a.pausedSecurityServices->size());
+        for (const auto& s : *a.pausedSecurityServices) {
+            rec.pausedSecurityServices.push_back(WideToUtf8(s));
+        }
+    }
     if (a.pausedServices) {
         rec.pausedServices.reserve(a.pausedServices->size());
         for (const auto& svc : *a.pausedServices) {
@@ -2265,6 +2376,10 @@ BoostEngine::BoostEngine() {
 BoostEngine::~BoostEngine() {
     thermalGuardMonitor_.Stop();
     etwFpsMonitor_.Stop();
+    if (win7DwmDisabledByUs_) {
+        (void)SetWin7DwmCompositionSafe(true);
+        win7DwmDisabledByUs_ = false;
+    }
     StopLowMemGuard();
     (void)cpuIsolation_.Revert();
     if (!frozenPids_.empty()) {
@@ -2282,6 +2397,10 @@ BoostEngine::~BoostEngine() {
         if (timerResActive_) {
             SetHalfMsTimerResolution(false);
             timerResActive_ = false;
+        }
+        if (timerRes1msActive_) {
+            SetOneMsTimerResolution(false);
+            timerRes1msActive_ = false;
         }
     }
 
@@ -2313,6 +2432,7 @@ void BoostEngine::StartLowMemGuard() {
     lowMemNotifyHandle_ = rawMemNotify;
 
     lowMemGuardThread_ = std::thread([rawStopEvt, rawMemNotify]() {
+        ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         HANDLE waitHandles[2] = {rawStopEvt, rawMemNotify};
         for (;;) {
             const DWORD waitRes = ::WaitForMultipleObjects(2, waitHandles, FALSE, INFINITE);
@@ -2320,7 +2440,7 @@ void BoostEngine::StartLowMemGuard() {
                 if (ShouldRunLowMemStandbyPurge()) {
                     PurgeStandbyListOnceQuiet();
                 }
-                const DWORD coolRes = ::WaitForSingleObject(rawStopEvt, 120000);
+                const DWORD coolRes = ::WaitForSingleObject(rawStopEvt, 180000);
                 if (coolRes == WAIT_OBJECT_0) {
                     break;
                 }
@@ -2376,9 +2496,13 @@ bool BoostEngine::BoostGameProcessLocked(DWORD pid) {
 
     bool anyChanged = false;
 
+    // Smart CPU priority by logical core count: cap at ABOVE_NORMAL on <= 4-thread CPUs
+    // so dwm.exe, audiodg.exe, mouse/keyboard input & SoraUtility.exe are NEVER starved!
+    const DWORD logicalCores = ::GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    const DWORD targetPrio = (logicalCores >= 6U) ? HIGH_PRIORITY_CLASS : ABOVE_NORMAL_PRIORITY_CLASS;
     const DWORD oldPrio = ::GetPriorityClass(hProc.Get());
-    if (oldPrio != 0 && oldPrio != HIGH_PRIORITY_CLASS && oldPrio != REALTIME_PRIORITY_CLASS) {
-        if (::SetPriorityClass(hProc.Get(), HIGH_PRIORITY_CLASS)) {
+    if (oldPrio != 0 && oldPrio != targetPrio && oldPrio != HIGH_PRIORITY_CLASS && oldPrio != REALTIME_PRIORITY_CLASS) {
+        if (::SetPriorityClass(hProc.Get(), targetPrio)) {
             auto& rec = FindOrCreateProcessRecordLocked(pid);
             if (!rec.priorityModified) {
                 rec.priorityModified = true;
@@ -2388,12 +2512,7 @@ bool BoostEngine::BoostGameProcessLocked(DWORD pid) {
         }
     }
 
-    PROCESS_POWER_THROTTLING_STATE throttleOff{};
-    throttleOff.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
-    throttleOff.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
-    throttleOff.StateMask = 0;
-    if (::SetProcessInformation(
-            hProc.Get(), ProcessPowerThrottling, &throttleOff, sizeof(throttleOff))) {
+    if (compat::SetProcessPowerThrottlingSafe(hProc.Get(), 0)) {
         auto& rec = FindOrCreateProcessRecordLocked(pid);
         rec.powerThrottlingModified = true;
         anyChanged = true;
@@ -2427,6 +2546,36 @@ bool BoostEngine::ThrottleBackgroundProcessLocked(DWORD pid) {
         return false;
     }
 
+    // Unbreakable protection guard: NEVER lower priority or apply EcoQoS to OS/audio/input/Sora/games/launchers!
+    {
+        wchar_t imgBuf[MAX_PATH * 2]{};
+        DWORD imgLen = static_cast<DWORD>(_countof(imgBuf));
+        if (::QueryFullProcessImageNameW(hProc.Get(), 0, imgBuf, &imgLen) && imgLen > 0) {
+            const wchar_t* base = std::wcsrchr(imgBuf, L'\\');
+            base = base ? (base + 1) : imgBuf;
+            auto startsWithI = [&](const wchar_t* pref) noexcept {
+                return _wcsnicmp(base, pref, std::wcslen(pref)) == 0;
+            };
+            static constexpr const wchar_t* kProtectedPrefs[] = {
+                L"SoraUtility", L"VOLT", L"dwm.exe", L"explorer.exe", L"csrss.exe",
+                L"lsass.exe", L"winlogon.exe", L"services.exe", L"audiodg.exe",
+                L"TextInputHost", L"msedgewebview2", L"Roblox", L"Fishstrap",
+                L"Bloxstrap", L"Voidstrap", L"Froststrap", L"VALORANT", L"Riot",
+                L"Steam", L"EpicGamesLauncher", L"Battle.net", L"GalaxyClient",
+                L"UbisoftConnect", L"EAApp", L"EADesktop", L"Discord",
+                L"obs64", L"obs32", L"obs-ffmpeg-mux", L"BlueStacks",
+                L"HD-Player", L"LdVBoxHeadless", L"dnplayer", L"vgc.exe",
+                L"EasyAntiCheat", L"BEService", L"nvcontainer", L"NVDisplay",
+                L"RadeonSoftware", L"igfx", L"Realtek", L"RtkAudU",
+            };
+            for (const wchar_t* pref : kProtectedPrefs) {
+                if (startsWithI(pref)) {
+                    return false;
+                }
+            }
+        }
+    }
+
     bool anyChanged = false;
 
     const DWORD oldPrio = ::GetPriorityClass(hProc.Get());
@@ -2444,12 +2593,7 @@ bool BoostEngine::ThrottleBackgroundProcessLocked(DWORD pid) {
         }
     }
 
-    PROCESS_POWER_THROTTLING_STATE ecoState{};
-    ecoState.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
-    ecoState.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
-    ecoState.StateMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
-    if (::SetProcessInformation(
-            hProc.Get(), ProcessPowerThrottling, &ecoState, sizeof(ecoState))) {
+    if (compat::SetProcessPowerThrottlingSafe(hProc.Get(), 1)) {
         auto& rec = FindOrCreateProcessRecordLocked(pid);
         rec.powerThrottlingModified = true;
         anyChanged = true;
@@ -2592,12 +2736,7 @@ void BoostEngine::RestoreModifiedProcessesLocked() {
             ::SetPriorityClass(hProc.Get(), rec.oldPriorityClass);
         }
         if (rec.powerThrottlingModified) {
-            PROCESS_POWER_THROTTLING_STATE resetState{};
-            resetState.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
-            resetState.ControlMask = 0;
-            resetState.StateMask = 0;
-            ::SetProcessInformation(
-                hProc.Get(), ProcessPowerThrottling, &resetState, sizeof(resetState));
+            (void)compat::SetProcessPowerThrottlingSafe(hProc.Get(), 2);
         }
         if (rec.ioPriorityModified && ntSetInfo != nullptr) {
             ULONG io = rec.oldIoPriority;
@@ -2793,6 +2932,10 @@ TurboStatus BoostEngine::ActivateTurboSync(const TurboOptions& opts,
         a.origWifiPowerAc = origWifiPowerAc_;
         a.origWifiPowerDc = origWifiPowerDc_;
         a.batteryGuardActive = batteryGuardEnabled_;
+        a.hasOrigSmartScreenWeb = hasOrigSmartScreenWeb_;
+        a.origSmartScreenWebExisted = origSmartScreenWebExisted_;
+        a.origSmartScreenWebVal = origSmartScreenWebVal_;
+        a.pausedSecurityServices = &pausedSecurityServices_;
         a.pausedServices = &pausedServices_;
         a.frozenPids = &frozenPids_;
         a.createdQosKeyNames = &createdQosKeyNames_;
@@ -2804,11 +2947,18 @@ TurboStatus BoostEngine::ActivateTurboSync(const TurboOptions& opts,
     int thermalIntensity = 1;
     bool wantEtwFps = false;
 
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
+    cancelActivate_.store(false, std::memory_order_release);
+    // Repair any leftover IDLEDISABLE = 1 outside mutex_ so readers/callbacks never stall
+    PowerProfileEngine::AutoRepairFakeCpuUsageSync();
 
-        // Always repair any leftover IDLEDISABLE = 1 before starting Overdrive
-        PowerProfileEngine::AutoRepairFakeCpuUsageSync();
+    // Serialize Activate/Deactivate via opMutex_ so UI/monitor/power callbacks using mutex_ NEVER deadlock!
+    {
+        std::lock_guard<std::mutex> opLock(opMutex_);
+
+        if (cancelActivate_.load(std::memory_order_acquire)) {
+            status.errorDetail = L"Đã hủy kích hoạt Overdrive.";
+            return status;
+        }
 
         TurboOptions effectiveOpts = opts;
         if (isAutoTrigger) {
@@ -2862,6 +3012,9 @@ TurboStatus BoostEngine::ActivateTurboSync(const TurboOptions& opts,
                     }
                 }
                 for (const std::wstring& svcName : candidates) {
+                    if (cancelActivate_.load(std::memory_order_acquire)) {
+                        break;
+                    }
                     if (IsProtectedServiceOrDriver(svcName) || IsProtectedService(svcName) || IsTurboProtectedService(svcName)) {
                         continue;
                     }
@@ -3055,13 +3208,34 @@ TurboStatus BoostEngine::ActivateTurboSync(const TurboOptions& opts,
         }
 
         // -------------------------------------------------------------------
-        // Mod 04: 0.5ms Timer Resolution & Foreground Quantum 0x26 (Mechanisms #9, #10)
+        // Mod 04: Timer Resolution (1.0ms default / 0.5ms Deep) & Foreground Quantum 0x26
         // -------------------------------------------------------------------
         if (effectiveOpts.timerAndQuantum) {
             activeMech += 2;
-            if (!timerResActive_) {
-                if (SetHalfMsTimerResolution(true)) {
+            const bool wantHalfMs = (effectiveOpts.intensities[3] == TurboIntensity::Deep);
+            if (wantHalfMs) {
+                if (timerRes1msActive_) {
+                    SetOneMsTimerResolution(false);
+                    timerRes1msActive_ = false;
+                }
+                if (!timerResActive_ && SetHalfMsTimerResolution(true)) {
                     timerResActive_ = true;
+                }
+            } else {
+                if (timerResActive_) {
+                    SetHalfMsTimerResolution(false);
+                    timerResActive_ = false;
+                }
+                if (!timerRes1msActive_ && SetOneMsTimerResolution(true)) {
+                    timerRes1msActive_ = true;
+                }
+            }
+            // Win 7 only: optionally pause Aero glass DWM composition in Deep/UltraLight mode (auto-restored on exit!)
+            if (!win7DwmDisabledByUs_ && compat::GetWindowsVersionQuick().isWin7() &&
+                (effectiveOpts.ultraLightMode || effectiveOpts.intensities[3] == TurboIntensity::Deep) &&
+                compat::IsDwmCompositionEnabledSafe()) {
+                if (SetWin7DwmCompositionSafe(false)) {
+                    win7DwmDisabledByUs_ = true;
                 }
             }
             if (!hasOrigWin32PrioritySep_) {
@@ -3278,6 +3452,27 @@ TurboStatus BoostEngine::ActivateTurboSync(const TurboOptions& opts,
                     WriteRegDword64(HKEY_CURRENT_USER, kRegPushNotifSubKey, kRegToastEnabledValue, 0);
                 }
             }
+            // Temporarily pause Game DVR background recording for the Overdrive session (auto-reverted!)
+            if (!hasOrigGameDvr_) {
+                hasOrigGameDvr_ = true;
+                hcOrch.ApplyLayerRegDword(
+                    OwnershipLayer::Overdrive,
+                    HKEY_CURRENT_USER,
+                    kRegGameConfigStoreSubKey,
+                    kRegGameDvrEnabledValue,
+                    0u,
+                    "overdrive_gamedvr_enabled");
+            }
+            if (!hasOrigAppCapture_) {
+                hasOrigAppCapture_ = true;
+                hcOrch.ApplyLayerRegDword(
+                    OwnershipLayer::Overdrive,
+                    HKEY_CURRENT_USER,
+                    kRegGameDvrSubKey,
+                    kRegAppCaptureEnabledValue,
+                    0u,
+                    "overdrive_app_capture");
+            }
         }
 
         // -------------------------------------------------------------------
@@ -3442,16 +3637,47 @@ TurboStatus BoostEngine::ActivateTurboSync(const TurboOptions& opts,
         }
 
         // -------------------------------------------------------------------
+        // Mod 21: Opt-in Temporary Security Load Relief (session-scoped, 100% reverted!)
+        // -------------------------------------------------------------------
+        if (effectiveOpts.tempSecurityRelief && !cancelActivate_.load(std::memory_order_acquire)) {
+            ++activeMech;
+            // Save pre-change session state FIRST for crash safety
+            BackupManager::Instance().SaveTurboSessionAtomic(
+                BuildSessionRecord(buildSessionArgsLocked(true, explorerPaused_)));
+
+            // 1. Temporarily pause SmartScreen web evaluation (HKCU)
+            if (!hasOrigSmartScreenWeb_) {
+                bool existed = false;
+                uint32_t origVal = 1;
+                if (ReadRegDword64(HKEY_CURRENT_USER, kRegAppHostSubKey, kRegWebContentEvalValue, existed, origVal)) {
+                    if (WriteRegDword64(HKEY_CURRENT_USER, kRegAppHostSubKey, kRegWebContentEvalValue, 0U)) {
+                        origSmartScreenWebExisted_ = existed;
+                        origSmartScreenWebVal_ = origVal;
+                        hasOrigSmartScreenWeb_ = true;
+                    } else {
+                        errors.emplace_back(L"Không thể tạm tắt kiểm tra web SmartScreen trong phiên.");
+                    }
+                }
+            }
+
+            // 2. Soft-stop wscsvc ONLY if SCM allows (NEVER touch SecurityHealthService or Defender!)
+            ScopedServiceHandle secScm(::OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT));
+            if (secScm) {
+                if (StopOptionalSecurityServiceSoft(secScm.Get(), L"wscsvc")) {
+                    pausedSecurityServices_.emplace_back(L"wscsvc");
+                }
+            }
+        }
+
+        // -------------------------------------------------------------------
         // Mod 01: Gentle Standby List Purge (native NtSetSystemInformation ONLY;
         // NO blanket WorkingSet trim, NO automatic RAMMap64.exe -E0/-Em/-Et!)
         // -------------------------------------------------------------------
         uint64_t purgeFreedMB = 0;
-        if (effectiveOpts.cleanStandbyRam) {
+        if (effectiveOpts.cleanStandbyRam && !cancelActivate_.load(std::memory_order_acquire)) {
             ++activeMech;
-            const bool deepPurge = (effectiveOpts.intensities[0] == TurboIntensity::Deep);
-            const RamPurgeResult purgeRes = deepPurge
-                                                ? PurgeRamDeepInternal()
-                                                : PurgeStandbyLightInternal(false);
+            // Always use gentle standby-only purge during Overdrive activate (ZERO K32EmptyWorkingSet storm!).
+            const RamPurgeResult purgeRes = PurgeStandbyLightInternal(false);
             purgeFreedMB = purgeRes.freedMB;
             if (!purgeRes.success && !purgeRes.errorDetail.empty()) {
                 errors.push_back(purgeRes.errorDetail);
@@ -3555,8 +3781,13 @@ TurboStatus BoostEngine::DeactivateAndRestoreSync() {
     const EtwFpsSnapshot fpsSnap = etwFpsMonitor_.GetSnapshot();
     thermalGuardMonitor_.Stop();
     etwFpsMonitor_.Stop();
+    if (win7DwmDisabledByUs_) {
+        (void)SetWin7DwmCompositionSafe(true);
+        win7DwmDisabledByUs_ = false;
+    }
     StopLowMemGuard();
 
+    std::lock_guard<std::mutex> opLock(opMutex_);
     std::lock_guard<std::mutex> lock(mutex_);
 
     // Capture Before vs After Session Report before restoring state
@@ -3592,10 +3823,18 @@ TurboStatus BoostEngine::DeactivateAndRestoreSync() {
     TurboStatus status{};
     std::vector<std::wstring> errors;
 
-    // 1. Release 0.5ms system timer resolution
+    // 1. Release 0.5ms / 1.0ms system timer resolution
     if (timerResActive_) {
         SetHalfMsTimerResolution(false);
         timerResActive_ = false;
+    }
+    if (timerRes1msActive_) {
+        SetOneMsTimerResolution(false);
+        timerRes1msActive_ = false;
+    }
+    if (win7DwmDisabledByUs_) {
+        (void)SetWin7DwmCompositionSafe(true);
+        win7DwmDisabledByUs_ = false;
     }
 
     // 2. Revert Module 13 CPU Core Isolation + Module 14 Frozen Apps + process priorities/QoS + paused maintenance tasks
@@ -3651,6 +3890,35 @@ TurboStatus BoostEngine::DeactivateAndRestoreSync() {
     const bool hyperCoreActive = hcOrch.GetLayerStackInfo().hyperCoreActive;
 
     // Overdrive-private Registry settings (ToastEnabled, NOC_GLOBAL_SETTING_TOASTS_ENABLED, VOLT_GameQoS_*)
+    const bool restoreSmartScreenWeb =
+        hasOrigSmartScreenWeb_ || (savedSession.has_value() && savedSession->hasOrigSmartScreenWeb);
+    if (restoreSmartScreenWeb) {
+        const bool existed = hasOrigSmartScreenWeb_ ? origSmartScreenWebExisted_ : savedSession->origSmartScreenWebExisted;
+        const uint32_t val = hasOrigSmartScreenWeb_ ? origSmartScreenWebVal_ : savedSession->origSmartScreenWebVal;
+        RestoreRegDword64(HKEY_CURRENT_USER, kRegAppHostSubKey, kRegWebContentEvalValue, existed, val);
+    }
+    {
+        std::vector<std::wstring> secSvcsToRestart = pausedSecurityServices_;
+        if (savedSession.has_value()) {
+            for (const auto& s : savedSession->pausedSecurityServices) {
+                const std::wstring ws = Utf8ToWide(s);
+                if (!ws.empty() && std::find(secSvcsToRestart.begin(), secSvcsToRestart.end(), ws) == secSvcsToRestart.end()) {
+                    secSvcsToRestart.push_back(ws);
+                }
+            }
+        }
+        if (!secSvcsToRestart.empty()) {
+            ScopedServiceHandle secScm(::OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT));
+            if (secScm) {
+                for (const auto& s : secSvcsToRestart) {
+                    (void)StartServiceWithScm(secScm.Get(), s);
+                }
+            }
+        }
+        pausedSecurityServices_.clear();
+    }
+    hasOrigSmartScreenWeb_ = false;
+
     const bool restoreToast =
         hasOrigToastEnabled_ || (savedSession.has_value() && savedSession->hasOrigToastEnabled);
     if (restoreToast) {
@@ -3871,6 +4139,8 @@ TurboStatus BoostEngine::DeactivateAndRestoreSync() {
     hasOrigGamesGpuPrio_ = false;
     hasOrigGamesPrio_ = false;
     hasOrigGamesSchedCat_ = false;
+    hasOrigGameDvr_ = false;
+    hasOrigAppCapture_ = false;
     origGamesSchedCatVal_.clear();
     frozenPids_.clear();
     createdQosKeyNames_.clear();
@@ -3939,7 +4209,11 @@ void BoostEngine::DeactivateTurboFastSync(uint32_t budgetMs) noexcept {
         // 1. Immediately stop active-only monitors (ThermalGuard, ETW FPS, Low-RAM Guard)
         thermalGuardMonitor_.Stop();
         etwFpsMonitor_.Stop();
-        StopLowMemGuard();
+        if (win7DwmDisabledByUs_) {
+        (void)SetWin7DwmCompositionSafe(true);
+        win7DwmDisabledByUs_ = false;
+    }
+    StopLowMemGuard();
 
         std::lock_guard<std::mutex> lock(mutex_);
 
@@ -3947,6 +4221,14 @@ void BoostEngine::DeactivateTurboFastSync(uint32_t budgetMs) noexcept {
         if (timerResActive_) {
             SetHalfMsTimerResolution(false);
             timerResActive_ = false;
+        }
+        if (timerRes1msActive_) {
+            SetOneMsTimerResolution(false);
+            timerRes1msActive_ = false;
+        }
+        if (win7DwmDisabledByUs_) {
+            (void)SetWin7DwmCompositionSafe(true);
+            win7DwmDisabledByUs_ = false;
         }
         (void)cpuIsolation_.Revert();
         dynamicPriorityEngine_.RestoreAll();
@@ -3978,6 +4260,9 @@ void BoostEngine::DeactivateTurboFastSync(uint32_t budgetMs) noexcept {
             hasOrigGamesGpuPrio_ ||
             hasOrigGamesPrio_ ||
             hasOrigGamesSchedCat_ ||
+            hasOrigGameDvr_ ||
+            hasOrigAppCapture_ ||
+            timerRes1msActive_ ||
             !pausedServices_.empty() ||
             !modifiedProcesses_.empty() ||
             !frozenPids_.empty() ||
@@ -4156,6 +4441,20 @@ void BoostEngine::DeactivateTurboFastSync(uint32_t budgetMs) noexcept {
         }
 
         // 6. Restore modified process priorities, QoS & paused maintenance tasks within budget
+        if (!pausedSecurityServices_.empty()) {
+            ScopedServiceHandle secScm(::OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT));
+            if (secScm) {
+                for (const auto& s : pausedSecurityServices_) {
+                    StartServiceAsyncKickWithScm(secScm.Get(), s);
+                }
+            }
+            pausedSecurityServices_.clear();
+        }
+        if (hasOrigSmartScreenWeb_) {
+            RestoreRegDword64(HKEY_CURRENT_USER, kRegAppHostSubKey, kRegWebContentEvalValue,
+                              origSmartScreenWebExisted_, origSmartScreenWebVal_);
+            hasOrigSmartScreenWeb_ = false;
+        }
         if (!pausedMaintenanceTasks_.empty()) {
             RestoreSafeMaintenanceTasks(pausedMaintenanceTasks_);
             pausedMaintenanceTasks_.clear();
@@ -4304,6 +4603,10 @@ void BoostEngine::RecoverCrashStateIfNeededSync() {
     thermalGuardMonitor_.Stop();
     etwFpsMonitor_.Stop();
     EtwFpsMonitor::CleanupStaleSession();
+    if (win7DwmDisabledByUs_) {
+        (void)SetWin7DwmCompositionSafe(true);
+        win7DwmDisabledByUs_ = false;
+    }
     StopLowMemGuard();
 
     std::lock_guard<std::mutex> lock(mutex_);
@@ -4358,6 +4661,20 @@ void BoostEngine::RecoverCrashStateIfNeededSync() {
     bool powerRestored = (layeredRestored > 0);
     bool regRestored = (layeredRestored > 0);
     if (sessionOpt.has_value()) {
+        if (sessionOpt->hasOrigSmartScreenWeb) {
+            RestoreRegDword64(HKEY_CURRENT_USER, kRegAppHostSubKey, kRegWebContentEvalValue,
+                              sessionOpt->origSmartScreenWebExisted, sessionOpt->origSmartScreenWebVal);
+            regRestored = true;
+        }
+        if (!sessionOpt->pausedSecurityServices.empty()) {
+            ScopedServiceHandle secScm(::OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT));
+            if (secScm) {
+                for (const auto& s : sessionOpt->pausedSecurityServices) {
+                    const std::wstring w = Utf8ToWide(s);
+                    if (!w.empty()) (void)StartServiceWithScm(secScm.Get(), w);
+                }
+            }
+        }
         if (sessionOpt->hasOrigToastEnabled) {
             RestoreRegDword64(
                 HKEY_CURRENT_USER,
@@ -4566,33 +4883,56 @@ TurboLiveMetrics BoostEngine::CollectLiveMetricsSync() const {
                                ? lastProcessesReduced_.load(std::memory_order_acquire)
                                : 0;
 
-    // Running target background services (base + active safe per-user instances) via 1 read-only SCM handle
+    // Throttle slow SCM enumeration (40+ OpenServiceW calls) & ICMP ping to once per 10s
+    // so 2C/4T laptops stay silky-smooth with zero stutter while Overdrive is active!
     {
-        const std::vector<std::wstring> candidates = BuildSafeCandidateServices();
-        ScopedServiceHandle scm(::OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE));
-        if (scm) {
-            int runningCount = 0;
-            for (const std::wstring& svcName : candidates) {
-                if (IsProtectedServiceOrDriver(svcName) || IsProtectedService(svcName) || IsTurboProtectedService(svcName)) {
-                    continue;
-                }
-                ScopedServiceHandle svc(::OpenServiceW(scm.Get(), svcName.c_str(), SERVICE_QUERY_STATUS));
-                if (!svc) {
-                    continue;
-                }
-                SERVICE_STATUS ss{};
-                if (::QueryServiceStatus(svc.Get(), &ss) && ss.dwCurrentState == SERVICE_RUNNING) {
-                    ++runningCount;
-                }
+        static std::mutex s_slowMetricsMutex;
+        static ULONGLONG s_lastSlowTickMs = 0ULL;
+        static int s_cachedRunningServices = 0;
+        static int s_cachedPingMs = -1;
+        const ULONGLONG nowTick = ::GetTickCount64();
+        bool needSlowRefresh = false;
+        {
+            std::lock_guard<std::mutex> sl(s_slowMetricsMutex);
+            if (s_lastSlowTickMs == 0ULL || (nowTick - s_lastSlowTickMs) >= 10000ULL) {
+                needSlowRefresh = true;
+                s_lastSlowTickMs = nowTick;
+            } else {
+                metrics.runningTargetServices = s_cachedRunningServices;
+                metrics.pingMs = s_cachedPingMs;
             }
-            const std::vector<std::wstring> activePerUser = EnumActiveSafePerUserServices(scm.Get());
-            runningCount += static_cast<int>(activePerUser.size());
+        }
+        if (needSlowRefresh) {
+            int runningCount = 0;
+            const std::vector<std::wstring> candidates = BuildSafeCandidateServices();
+            ScopedServiceHandle scm(::OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE));
+            if (scm) {
+                for (const std::wstring& svcName : candidates) {
+                    if (IsProtectedServiceOrDriver(svcName) || IsProtectedService(svcName) || IsTurboProtectedService(svcName)) {
+                        continue;
+                    }
+                    ScopedServiceHandle svc(::OpenServiceW(scm.Get(), svcName.c_str(), SERVICE_QUERY_STATUS));
+                    if (!svc) continue;
+                    SERVICE_STATUS ss{};
+                    if (::QueryServiceStatus(svc.Get(), &ss) && ss.dwCurrentState == SERVICE_RUNNING) {
+                        ++runningCount;
+                    }
+                }
+                const std::vector<std::wstring> activePerUser = EnumActiveSafePerUserServices(scm.Get());
+                runningCount += static_cast<int>(activePerUser.size());
+            }
+            const int pingVal = MeasureNetworkPingMs();
+            {
+                std::lock_guard<std::mutex> sl(s_slowMetricsMutex);
+                s_cachedRunningServices = runningCount;
+                s_cachedPingMs = pingVal;
+            }
             metrics.runningTargetServices = runningCount;
+            metrics.pingMs = pingVal;
         }
     }
 
     metrics.cpuFreqGHz = HomeTelemetry::QueryLiveTurboCpuClockSync();
-    metrics.pingMs = MeasureNetworkPingMs();
     metrics.actualTimerResMs = QueryActualTimerResolutionMs();
 
     // Populate Wave 54 Overdrive live telemetry (Thermal Guard, ETW FPS, Battery Guard, Baseline)
@@ -4776,25 +5116,42 @@ void BoostEngine::ApplyThermalOrBatteryStepDownLocked(bool stepDown) {
 }
 
 void BoostEngine::OnThermalGuardStepChange(bool stepDown) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (!active_.load(std::memory_order_acquire)) {
-        return;
+    bool shouldApply = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!active_.load(std::memory_order_acquire)) {
+            return;
+        }
+        thermalSteppedDown_ = stepDown;
+        shouldApply = true;
     }
-    thermalSteppedDown_ = stepDown;
-    ApplyThermalOrBatteryStepDownLocked(stepDown);
+    if (shouldApply && opMutex_.try_lock()) {
+        std::lock_guard<std::mutex> opGuard(opMutex_, std::adopt_lock);
+        ApplyThermalOrBatteryStepDownLocked(stepDown);
+    }
 }
 
 void BoostEngine::OnPowerSourceChanged(bool onBattery) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (!active_.load(std::memory_order_acquire) || !batteryGuardEnabled_) {
-        return;
+    bool shouldApply = false;
+    bool targetStepDown = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!active_.load(std::memory_order_acquire) || !batteryGuardEnabled_) {
+            return;
+        }
+        if (onBattery && !batterySaverStepped_) {
+            batterySaverStepped_ = true;
+            shouldApply = true;
+            targetStepDown = true;
+        } else if (!onBattery && batterySaverStepped_) {
+            batterySaverStepped_ = false;
+            shouldApply = true;
+            targetStepDown = false;
+        }
     }
-    if (onBattery && !batterySaverStepped_) {
-        batterySaverStepped_ = true;
-        ApplyThermalOrBatteryStepDownLocked(true);
-    } else if (!onBattery && batterySaverStepped_) {
-        batterySaverStepped_ = false;
-        ApplyThermalOrBatteryStepDownLocked(false);
+    if (shouldApply && opMutex_.try_lock()) {
+        std::lock_guard<std::mutex> opGuard(opMutex_, std::adopt_lock);
+        ApplyThermalOrBatteryStepDownLocked(targetStepDown);
     }
 }
 
@@ -4816,7 +5173,7 @@ bool BoostEngine::ExportSessionReportSync(std::wstring& outPath) const {
     const std::wstring reportsDir = GetBoostExeDirW() + L"\\reports";
     std::error_code ec;
     std::filesystem::create_directories(std::filesystem::path(reportsDir), ec);
-    outPath = reportsDir + L"\\VOLT_Overdrive_Session_" + FormatBoostStampFileSafe() + L".txt";
+    outPath = reportsDir + L"\\Sora_Overdrive_Session_" + FormatBoostStampFileSafe() + L".txt";
 
     std::string txt;
     txt.reserve(2048);
@@ -4974,7 +5331,11 @@ std::vector<ModuleVerifyResult> BoostEngine::RunModules13To20SelfVerifySync() {
             r.applyOk = lowMemGuardThread_.joinable() && (lowMemNotifyHandle_ != nullptr) && (lowMemStopEvent_ != nullptr);
             r.verifyOk = r.applyOk;
         }
-        StopLowMemGuard();
+        if (win7DwmDisabledByUs_) {
+        (void)SetWin7DwmCompositionSafe(true);
+        win7DwmDisabledByUs_ = false;
+    }
+    StopLowMemGuard();
         {
             std::lock_guard<std::mutex> gl(lowMemMutex_);
             r.revertOk = !lowMemGuardThread_.joinable() && (lowMemNotifyHandle_ == nullptr) && (lowMemStopEvent_ == nullptr);

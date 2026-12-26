@@ -1,6 +1,7 @@
 #pragma once
 
 #include <windows.h>
+#include <atomic>
 #include <string>
 
 namespace volt {
@@ -14,7 +15,10 @@ struct CommandResult {
     std::string stderrText;
 };
 
-CommandResult RunHidden(const std::wstring& exePath, const std::wstring& args, DWORD timeoutMs = 15000);
+CommandResult RunHidden(const std::wstring& exePath,
+                        const std::wstring& args,
+                        DWORD timeoutMs = 15000,
+                        const std::atomic<bool>* cancelFlag = nullptr);
 std::wstring GetSystem32Tool(const std::wstring& toolName);
 
 } // namespace volt

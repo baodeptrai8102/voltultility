@@ -8,6 +8,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <winsvc.h>
 #include <ipexport.h>
 #include <icmpapi.h>
 #include <iphlpapi.h>
@@ -1378,14 +1379,21 @@ HealthCheckReport HealthCheckEngine::RunHealthCheckSync(
         p.evidence.push_back({L"Tường lửa Windows",
                               fwKnown ? (fwEnable != 0U ? L"Đang bật" : L"Đang tắt") : L"Không rõ", L"Thông tin tham khảo", HealthState::Good});
 
-        DWORD rtDisabled = 0U;
-        const bool defKnown = ReadRegDword64(
-            HKEY_LOCAL_MACHINE,
-            L"SOFTWARE\\Microsoft\\Windows Defender\\Real-Time Protection",
-            L"DisableRealtimeMonitoring",
-            rtDisabled);
-        p.evidence.push_back({L"Windows Defender thời gian thực",
-                              defKnown ? (rtDisabled == 0U ? L"Đang bật" : L"Đang tắt") : L"Đang bật (mặc định)", L"Thông tin tham khảo", HealthState::Good});
+        bool defKnown = false;
+        bool defRunning = false;
+        if (ScopedServiceHandle scm(::OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT)); scm) {
+            if (ScopedServiceHandle svc(::OpenServiceW(scm.Get(), L"WinDefend", SERVICE_QUERY_STATUS)); svc) {
+                SERVICE_STATUS_PROCESS ssp{};
+                DWORD needed = 0;
+                if (::QueryServiceStatusEx(svc.Get(), SC_STATUS_PROCESS_INFO,
+                                           reinterpret_cast<LPBYTE>(&ssp), sizeof(ssp), &needed)) {
+                    defKnown = true;
+                    defRunning = (ssp.dwCurrentState == SERVICE_RUNNING);
+                }
+            }
+        }
+        p.evidence.push_back({L"Dịch vụ Windows Defender (WinDefend)",
+                              defKnown ? (defRunning ? L"Đang bật" : L"Đang tắt") : L"Không rõ", L"Thông tin tham khảo", HealthState::Good});
         p.evidence.push_back({L"Secure Boot",
                               inv.secureBootKnown ? (inv.secureBootEnabled ? L"Đang bật" : L"Đang tắt") : L"Không rõ",
                               L"Thông tin tham khảo", HealthState::Good});

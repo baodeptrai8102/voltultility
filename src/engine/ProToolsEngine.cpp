@@ -12,6 +12,7 @@
 #include "core/CommandRunner.h"
 #include "core/SafetyWhitelist.h"
 #include "core/Win32Guards.h"
+#include "core/WinCompat.h"
 #include "engine/HyperCoreOrchestrator.h"
 #include "engine/WinRegistry.h"
 #include "engine/WinService.h"
@@ -1371,6 +1372,12 @@ bool ProToolsEngine::DeleteOrphanDriverWithBackupSync(const std::wstring& publis
             outMsg = L"Không thể tạo thư mục sao lưu trình điều khiển trước khi xóa.";
             return false;
         }
+    }
+
+    // pnputil /export-driver requires Windows 10 1607 (build 14393+).
+    if (compat::GetWindowsVersionQuick().build < 14393u) {
+        outMsg = L"Sao lưu & xóa driver (pnputil /export-driver) chỉ hỗ trợ từ Windows 10 1607 trở lên.";
+        return false;
     }
 
     const std::wstring pnpUtil = GetSystem32Tool(L"pnputil.exe");

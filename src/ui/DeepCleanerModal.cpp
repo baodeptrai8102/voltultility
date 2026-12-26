@@ -498,7 +498,7 @@ DeepCleanerModal::LayoutMetrics DeepCleanerModal::ComputeLayout(float clientW, f
         std::vector<size_t> standardIdx;
         std::vector<size_t> cautionIdx;
         for (size_t i = 0; i < items_.size(); ++i) {
-            if (items_[i].group == CleanCategoryGroup::AccountData) {
+            if (items_[i].group == CleanCategoryGroup::AppCache) {
                 cautionIdx.push_back(i);
             } else {
                 standardIdx.push_back(i);
@@ -668,7 +668,7 @@ void DeepCleanerModal::RenderItemIcon(const UiResources& ui,
     } else if (item.id == "app_3p_logs") {
         icons::DrawTweakIcon(ui, IconType::Sliders, iconRect, color, 1.5f);
     } else {
-        icons::DrawTweakIcon(ui, IconType::EyeOff, iconRect, color, 1.5f);
+        icons::DrawTweakIcon(ui, IconType::Layers, iconRect, color, 1.5f);
     }
 }
 

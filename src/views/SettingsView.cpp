@@ -40,12 +40,14 @@ constexpr float kBottomFadeH = 18.0f;
 constexpr float kCaretBlinkPeriodSec = 0.53f;
 constexpr size_t kMaxSearchLen = 64u;
 
-constexpr std::array<std::wstring_view, 5> kLeftSubTabLabels = {
+constexpr std::array<std::wstring_view, 7> kLeftSubTabLabels = {
     L"Ứng dụng",
     L"Giao diện & Màu sắc",
     L"Hồ sơ & Hệ thống",
     L"Nhật ký",
-    L"Cập nhật"
+    L"Cập nhật",
+    L"Gói & Key",
+    L"BugFixed"
 };
 
 constexpr std::array<uint32_t, 12> kCustomAccentSwatches = {
@@ -63,14 +65,22 @@ constexpr std::array<uint32_t, 12> kCustomAccentSwatches = {
     0xD97706u  // Amber
 };
 
-constexpr std::array<const wchar_t*, 7> kThemePresetLabels = {
-    L"Ice Sky",
-    L"Bạc Hà",
-    L"Lavender",
-    L"Sakura",
-    L"Cobalt",
-    L"Hổ Phách",
+constexpr std::array<const wchar_t*, 8> kThemePresetLabels = {
+    L"Sora Ice",
+    L"Midnight Black",
+    L"Obsidian Carbon",
+    L"Deep Navy",
+    L"Emerald Dark",
+    L"Sakura Soft",
+    L"Lavender Mist",
     L"Tùy chỉnh"
+};
+
+constexpr std::array<const wchar_t*, 4> kCustomRoleLabels = {
+    L"Nền",
+    L"Thẻ",
+    L"Nhấn",
+    L"Chữ"
 };
 
 struct SettingCardMeta {
@@ -78,7 +88,7 @@ struct SettingCardMeta {
     std::wstring_view subtitle;
 };
 
-constexpr std::array<SettingCardMeta, 8> kSettingItems = {{
+constexpr std::array<SettingCardMeta, 10> kSettingItems = {{
     {L"Khởi động cùng Windows",
      L"Tự bật Sora Utility khi vào màn hình chính"},
     {L"Khởi chạy ở chế độ thu nhỏ",
@@ -94,7 +104,11 @@ constexpr std::array<SettingCardMeta, 8> kSettingItems = {{
     {L"Nhắc tạo khôi phục trước khi bật mục Rủi ro",
      L"Cảnh báo bảo vệ trước tinh chỉnh hệ thống sâu"},
     {L"Chế độ chuyên gia",
-     L"Hiển thị thêm mục can thiệp Khởi động / Ổ đĩa (mặc định ẩn để đảm bảo an toàn)"}
+     L"Hiển thị thêm mục can thiệp Khởi động / Ổ đĩa (mặc định ẩn để đảm bảo an toàn)"},
+    {L"Chống dội con lăn chuột",
+     L"Lọc xung ngược lẻ trong 65ms giúp cuộn nhạy tức thì không nuốt tick"},
+    {L"Sora Auto-Pilot (tự bật khi mở game)",
+     L"Tự động ưu tiên khi chuyển vào Game bằng Windows Event Hook (0.0% CPU nền)"}
 }};
 
 constexpr std::array<std::wstring_view, 6> kTelemetryLabels = {
@@ -239,6 +253,8 @@ bool GetSettingField(const AppSettingsRecord& s, int index) noexcept {
         case 4: return s.autoSafetyCheckOnStartup;
         case 5: return s.autoTrimRamInBackground;
         case 6: return s.warnRestorePointBeforeRisky;
+        case 8: return s.scrollBounceFilter;
+        case 9: return s.autoPilotEnabled;
         default: return false;
     }
 }
@@ -252,6 +268,8 @@ void SetSettingField(AppSettingsRecord& s, int index, bool value) noexcept {
         case 4: s.autoSafetyCheckOnStartup = value; break;
         case 5: s.autoTrimRamInBackground = value; break;
         case 6: s.warnRestorePointBeforeRisky = value; break;
+        case 8: s.scrollBounceFilter = value; break;
+        case 9: s.autoPilotEnabled = value; break;
         default: break;
     }
 }
@@ -1081,6 +1099,9 @@ void SettingsView::SetLeftSubTab(int idx) {
         if (leftSubTab_ == 3 && logLines_.empty() && onRefreshLogs_) {
             onRefreshLogs_();
         }
+        if (leftSubTab_ == 6 && !fileSafetyLoadedOnce_ && !fileSafetyLoading_ && onInspectFileSafety_) {
+            onInspectFileSafety_();
+        }
     }
 }
 
@@ -1215,14 +1236,47 @@ void SettingsView::SetOnThemeChanged(
     onThemeChanged_ = std::move(cb);
 }
 
-void SettingsView::OpenCustomColorDialog() {
+void SettingsView::SetFileSafetyState(std::vector<FileSafetyEntry> entries, bool loading) {
+    fileSafetyEntries_ = std::move(entries);
+    fileSafetyLoading_ = loading;
+    if (!loading) {
+        fileSafetyLoadedOnce_ = true;
+    }
+}
+
+void SettingsView::SetDefenderScanResult(const std::wstring&, bool ok, const std::wstring& summary, bool scanning) {
+    defenderScanning_ = scanning;
+    defenderLastOk_ = ok;
+    defenderScanStatus_ = summary;
+}
+
+void SettingsView::SetOnInspectFileSafety(std::function<void()> cb) {
+    onInspectFileSafety_ = std::move(cb);
+}
+
+void SettingsView::SetOnCopySha256(std::function<void(const std::string& sha256Hex)> cb) {
+    onCopySha256_ = std::move(cb);
+}
+
+void SettingsView::SetOnOpenVirusTotal(std::function<void(const std::string& sha256Hex)> cb) {
+    onOpenVirusTotal_ = std::move(cb);
+}
+
+void SettingsView::SetOnScanDefenderFile(std::function<void(const std::wstring& filePath)> cb) {
+    onScanDefenderFile_ = std::move(cb);
+}
+
+void SettingsView::OpenCustomColorDialog(int roleIdx) {
     static COLORREF s_customColors[16] = {
+        RGB(0x09, 0x0B, 0x10), RGB(0x11, 0x15, 0x1D), RGB(0x3B, 0x82, 0xF6), RGB(0xF1, 0xF5, 0xF9),
         RGB(0x2B, 0x84, 0xE6), RGB(0x10, 0xB9, 0x81), RGB(0x7C, 0x3A, 0xED), RGB(0xEC, 0x48, 0x99),
         RGB(0x0E, 0xA5, 0xE9), RGB(0x25, 0x63, 0xEB), RGB(0xD9, 0x77, 0x06), RGB(0xE1, 0x1D, 0x48),
-        RGB(0x14, 0xB8, 0xA6), RGB(0x63, 0x66, 0xF1), RGB(0xF9, 0x73, 0x16), RGB(0x84, 0xCC, 0x16),
-        RGB(0x64, 0x74, 0x8B), RGB(0x0F, 0x76, 0x6E), RGB(0x43, 0x38, 0xCA), RGB(0xBE, 0x12, 0x3C)
+        RGB(0xF2, 0xF8, 0xFF), RGB(0xFF, 0xFF, 0xFF), RGB(0x16, 0x26, 0x3A), RGB(0x64, 0x74, 0x8B)
     };
-    const uint32_t cur = settings_.customAccentRgb & 0xFFFFFFu;
+    uint32_t cur = settings_.customAccentRgb & 0xFFFFFFu;
+    if (roleIdx == 0) cur = settings_.customBgHex & 0xFFFFFFu;
+    else if (roleIdx == 1) cur = settings_.customCardHex & 0xFFFFFFu;
+    else if (roleIdx == 3) cur = settings_.customTextHex & 0xFFFFFFu;
     CHOOSECOLORW cc{};
     cc.lStructSize = sizeof(cc);
     cc.hwndOwner = ::GetActiveWindow();
@@ -1235,8 +1289,18 @@ void SettingsView::OpenCustomColorDialog() {
             (static_cast<uint32_t>(GetGValue(cc.rgbResult)) << 8) |
             static_cast<uint32_t>(GetBValue(cc.rgbResult));
         settings_.themePresetId = static_cast<int>(Theme::ThemePresetId::Custom);
-        settings_.customAccentRgb = rgb;
-        Theme::SetActiveTheme(settings_.themePresetId, settings_.customAccentRgb, settings_.sparkleEnabled);
+        if (roleIdx == 0) {
+            settings_.customBgHex = rgb;
+        } else if (roleIdx == 1) {
+            settings_.customCardHex = rgb;
+        } else if (roleIdx == 3) {
+            settings_.customTextHex = rgb;
+        } else {
+            settings_.customAccentRgb = rgb;
+        }
+        Theme::SetFullCustomTheme(settings_.themePresetId, settings_.customBgHex,
+                                  settings_.customCardHex, settings_.customAccentRgb,
+                                  settings_.customTextHex, settings_.sparkleEnabled);
         if (onThemeChanged_) {
             onThemeChanged_(settings_.themePresetId, settings_.customAccentRgb, settings_.sparkleEnabled);
         } else if (onSettingsChanged_) {
@@ -1491,8 +1555,8 @@ SettingsView::LayoutMetrics SettingsView::ComputeLayout(const D2D1_RECT_F& bound
     {
         const float segPad = 3.0f;
         const float segGap = 4.0f;
-        const float availW = (std::max)(360.0f, (m.segWrapRect.right - m.segWrapRect.left) - 2.0f * segPad - 4.0f * segGap);
-        constexpr std::array<float, 5> kWeights = {0.16f, 0.24f, 0.24f, 0.16f, 0.20f};
+        const float availW = (std::max)(360.0f, (m.segWrapRect.right - m.segWrapRect.left) - 2.0f * segPad - static_cast<float>(kLeftSubTabCount - 1) * segGap);
+        constexpr std::array<float, 7> kWeights = {0.12f, 0.19f, 0.17f, 0.11f, 0.13f, 0.14f, 0.14f};
         const float stTop = m.segWrapRect.top + segPad;
         const float stBot = m.segWrapRect.bottom - segPad;
         float cx = m.segWrapRect.left + segPad;
@@ -1506,18 +1570,21 @@ SettingsView::LayoutMetrics SettingsView::ComputeLayout(const D2D1_RECT_F& bound
     }
     m.leftHeaderDividerY = m.segWrapRect.bottom + 10.0f;
 
-    // Sub-tab 0: Ứng dụng — clean balanced 2-column × 4-row grid (shortcut strip removed)
+    // Sub-tab 0: Ứng dụng — clean balanced 2-column × 5-row grid (kSettingCount = 10, fits safely above BottomDock)
     {
         m.shortcutStripRect = D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
 
-        const float areaTop = m.leftHeaderDividerY + 16.0f;
-        const float areaBot = m.leftCard.bottom - 18.0f;
+        const float areaTop = m.leftHeaderDividerY + 12.0f;
+        const float areaBot = m.leftCard.bottom - 14.0f;
         const float availH = (std::max)(260.0f, areaBot - areaTop);
         constexpr float kGridGapX = 14.0f;
-        constexpr float kGridGapY = 14.0f;
+        constexpr float kGridGapY = 10.0f;
+        constexpr int kRows = (kSettingCount + 1) / 2; // 5 rows for 10 settings
         const float colW = (lInnerW - kGridGapX) * 0.5f;
-        const float rowH = (std::clamp)(std::floor((availH - 3.0f * kGridGapY) / 4.0f), 68.0f, 96.0f);
-        const float totalGridH = rowH * 4.0f + 3.0f * kGridGapY;
+        const float rowH = (std::clamp)(
+            std::floor((availH - static_cast<float>(kRows - 1) * kGridGapY) / static_cast<float>(kRows)),
+            50.0f, 70.0f);
+        const float totalGridH = rowH * static_cast<float>(kRows) + static_cast<float>(kRows - 1) * kGridGapY;
         const float startY = areaTop + (std::max)(0.0f, (availH - totalGridH) * 0.5f);
 
         constexpr float kPillW = 44.0f;
@@ -1539,49 +1606,88 @@ SettingsView::LayoutMetrics SettingsView::ComputeLayout(const D2D1_RECT_F& bound
         }
     }
 
-    // Sub-tab 1: Giao diện & Màu sắc — 4+3 Theme Preview Cards + Custom Color Card + Sparkle Card
+    // Sub-tab 1: Giao diện & Màu sắc — 4+4 Full Theme Cards + 4-Color Custom Card + Sparkle Card
     {
         const float tTop = m.leftHeaderDividerY + 14.0f;
         const float cardGap = 12.0f;
         const float gridTop = tTop + 26.0f;
-        const float cardH = 88.0f;
-        // Row 1: 4 cards (0..3)
-        const float row1W = (lInnerW - 3.0f * cardGap) / 4.0f;
-        for (int i = 0; i < 4; ++i) {
-            const float pl = lix0 + static_cast<float>(i) * (row1W + cardGap);
-            m.themePresetCards[static_cast<size_t>(i)] = D2D1::RectF(pl, gridTop, pl + row1W, gridTop + cardH);
+        const float cardH = 82.0f;
+        const float colW = (lInnerW - 3.0f * cardGap) / 4.0f;
+        for (int i = 0; i < kThemePresetCount; ++i) {
+            const int row = i / 4;
+            const int col = i % 4;
+            const float pl = lix0 + static_cast<float>(col) * (colW + cardGap);
+            const float pt = gridTop + static_cast<float>(row) * (cardH + cardGap);
+            m.themePresetCards[static_cast<size_t>(i)] = D2D1::RectF(pl, pt, pl + colW, pt + cardH);
         }
-        // Row 2: 3 cards (4..6)
         const float row2Y = gridTop + cardH + cardGap;
-        const float row2W = (lInnerW - 2.0f * cardGap) / 3.0f;
-        for (int i = 4; i < kThemePresetCount; ++i) {
-            const float pl = lix0 + static_cast<float>(i - 4) * (row2W + cardGap);
-            m.themePresetCards[static_cast<size_t>(i)] = D2D1::RectF(pl, row2Y, pl + row2W, row2Y + cardH);
-        }
 
-        // Custom color card area
+        // Custom 4-color card area
         const float customCardTop = row2Y + cardH + 14.0f;
-        const float customCardH = 98.0f;
+        const float customCardH = 124.0f;
         m.themePreviewCard = D2D1::RectF(lix0, customCardTop, lix1, customCardTop + customCardH);
 
-        const float swatchSz = 28.0f;
+        const float roleGap = 8.0f;
+        const float autoBtnW = 132.0f;
+        const float roleAreaW = (lix1 - lix0) - 32.0f - autoBtnW - 10.0f;
+        const float roleW = (roleAreaW - roleGap * static_cast<float>(kCustomRoleCount - 1)) / static_cast<float>(kCustomRoleCount);
+        const float roleY = customCardTop + 40.0f;
+        for (int i = 0; i < kCustomRoleCount; ++i) {
+            const float rl = lix0 + 16.0f + static_cast<float>(i) * (roleW + roleGap);
+            m.themeCustomRoleBtns[static_cast<size_t>(i)] = D2D1::RectF(rl, roleY, rl + roleW, roleY + 32.0f);
+        }
+        m.btnThemeAutoContrast = D2D1::RectF(lix1 - 16.0f - autoBtnW, roleY, lix1 - 16.0f, roleY + 32.0f);
+
+        const float swatchSz = 26.0f;
         const float swatchGap = 8.0f;
-        const float swatchY = customCardTop + 44.0f;
+        const float swatchY = customCardTop + 84.0f;
         for (int i = 0; i < kCustomSwatchCount; ++i) {
             const float sl = lix0 + 16.0f + static_cast<float>(i) * (swatchSz + swatchGap);
             m.themeCustomSwatches[static_cast<size_t>(i)] = D2D1::RectF(sl, swatchY, sl + swatchSz, swatchY + swatchSz);
         }
-        m.btnThemeColorPicker = D2D1::RectF(lix1 - 178.0f, customCardTop + 40.0f, lix1 - 16.0f, customCardTop + 74.0f);
+        m.btnThemeColorPicker = D2D1::RectF(lix1 - 168.0f, swatchY - 3.0f, lix1 - 16.0f, swatchY + 29.0f);
 
-        // Sparkle card
+        // Ambient effects selector card (5 modes + Nhẹ/Vừa + live preview)
         const float sparkTop = m.themePreviewCard.bottom + 14.0f;
-        const float sparkH = 74.0f;
+        const float sparkH = 108.0f;
         m.themeSparkleCard = D2D1::RectF(lix0, sparkTop, lix1, sparkTop + sparkH);
-        const float scy = (m.themeSparkleCard.top + m.themeSparkleCard.bottom) * 0.5f;
-        constexpr float kPillW = 44.0f;
-        constexpr float kPillH = 24.0f;
-        m.themeSparkleBadge = D2D1::RectF(
-            lix1 - 16.0f - kPillW, scy - kPillH * 0.5f, lix1 - 16.0f, scy + kPillH * 0.5f);
+        const float btnY = sparkTop + 56.0f;
+        const float btnH = 34.0f;
+        const float btnGap = 8.0f;
+        const float rightAreaW = 148.0f;
+        const float effectsAreaW = (std::max)(260.0f, (lix1 - lix0) - 32.0f - rightAreaW - 14.0f);
+        const float ebW = (effectsAreaW - btnGap * static_cast<float>(kAmbientEffectCount - 1)) / static_cast<float>(kAmbientEffectCount);
+        for (int i = 0; i < kAmbientEffectCount; ++i) {
+            const float ex = lix0 + 16.0f + static_cast<float>(i) * (ebW + btnGap);
+            m.ambientEffectBtns[static_cast<size_t>(i)] = D2D1::RectF(ex, btnY, ex + ebW, btnY + btnH);
+        }
+        const float intStart = lix1 - 16.0f - rightAreaW;
+        const float intW = (rightAreaW - 6.0f) * 0.5f;
+        m.ambientIntensityBtns[0] = D2D1::RectF(intStart, btnY, intStart + intW, btnY + btnH);
+        m.ambientIntensityBtns[1] = D2D1::RectF(intStart + intW + 6.0f, btnY, intStart + rightAreaW, btnY + btnH);
+        m.themeSparkleBadge = D2D1::RectF(lix1 - 110.0f, sparkTop + 14.0f, lix1 - 16.0f, sparkTop + 44.0f);
+    }
+
+    // Sub-tab 5: Gói & Key (Miễn phí | Pro | Premium + SORA-XXXX-XXXX-XXXX input)
+    {
+        const float licTop = m.leftHeaderDividerY + 18.0f;
+        const float tierGap = 14.0f;
+        const float tierW = (lInnerW - 2.0f * tierGap) / 3.0f;
+        const float tierH = 196.0f;
+        for (int i = 0; i < 3; ++i) {
+            const float tx = lix0 + static_cast<float>(i) * (tierW + tierGap);
+            m.licenseTierCards[static_cast<size_t>(i)] = D2D1::RectF(tx, licTop, tx + tierW, licTop + tierH);
+        }
+        const float cardTop = licTop + tierH + 18.0f;
+        const float cardH = 154.0f;
+        m.licenseCard = D2D1::RectF(lix0, cardTop, lix1, cardTop + cardH);
+        const float rowY = cardTop + 58.0f;
+        const float rowH = 42.0f;
+        const float actW = 152.0f;
+        const float pasteW = 86.0f;
+        m.btnLicenseActivate = D2D1::RectF(lix1 - 18.0f - actW, rowY, lix1 - 18.0f, rowY + rowH);
+        m.btnLicensePaste = D2D1::RectF(m.btnLicenseActivate.left - 10.0f - pasteW, rowY, m.btnLicenseActivate.left - 10.0f, rowY + rowH);
+        m.licenseInputRect = D2D1::RectF(lix0 + 18.0f, rowY, m.btnLicensePaste.left - 10.0f, rowY + rowH);
     }
 
     // Sub-tab 2: Hồ sơ & Hệ thống — balanced 2-column layout
@@ -1716,6 +1822,51 @@ SettingsView::LayoutMetrics SettingsView::ComputeLayout(const D2D1_RECT_F& bound
         m.updateInfoCard = D2D1::RectF(c1L, m.updateAutoToggleCard.bottom + 12.0f, c1R, m.btnCheckUpdatesNow.bottom);
     }
 
+    // Sub-tab 6: BugFixed • An toàn tệp — clean 2-column layout above BottomDock
+    {
+        const float bTop = m.leftHeaderDividerY + 14.0f;
+        const float bBot = m.leftCard.bottom - 14.0f;
+        constexpr float kTwoColGap = 16.0f;
+        const float colW = (lInnerW - kTwoColGap) * 0.5f;
+        const float c0L = lix0;
+        const float c0R = c0L + colW;
+        const float c1L = c0R + kTwoColGap;
+        const float c1R = lix1;
+
+        m.bugFixedHeaderRect = D2D1::RectF(c0L, bTop, c0R, bTop + 30.0f);
+        m.btnBugFixedRefresh = D2D1::RectF(c0R - 92.0f, bTop + 1.0f, c0R, bTop + 29.0f);
+
+        const float cardTop0 = m.bugFixedHeaderRect.bottom + 10.0f;
+        const float cardGap = 12.0f;
+        const float maxCardH = (std::clamp)(std::floor((bBot - cardTop0 - cardGap) * 0.5f), 146.0f, 198.0f);
+        for (int i = 0; i < 2; ++i) {
+            const float ct = cardTop0 + static_cast<float>(i) * (maxCardH + cardGap);
+            const D2D1_RECT_F cr = D2D1::RectF(c0L, ct, c0R, ct + maxCardH);
+            m.bugFixedCards[static_cast<size_t>(i)] = cr;
+            const float btnH = 28.0f;
+            const float btnBot = cr.bottom - 12.0f;
+            const float btnTop = btnBot - btnH;
+            const float btnGap = 8.0f;
+            const float cardInnerW = (cr.right - cr.left) - 24.0f;
+            const float wCopy = std::round(cardInnerW * 0.34f);
+            const float wVt = std::round(cardInnerW * 0.32f);
+            const float bx0 = cr.left + 12.0f;
+            m.bugFixedCopyBtns[static_cast<size_t>(i)] = D2D1::RectF(bx0, btnTop, bx0 + wCopy, btnBot);
+            m.bugFixedVtBtns[static_cast<size_t>(i)] = D2D1::RectF(bx0 + wCopy + btnGap, btnTop, bx0 + wCopy + btnGap + wVt, btnBot);
+            m.bugFixedScanBtns[static_cast<size_t>(i)] = D2D1::RectF(
+                m.bugFixedVtBtns[static_cast<size_t>(i)].right + btnGap, btnTop, cr.right - 12.0f, btnBot);
+        }
+
+        const float discH = (std::min)(184.0f, (bBot - bTop) * 0.48f);
+        m.bugFixedDisclaimerCard = D2D1::RectF(c1L, bTop, c1R, bTop + discH);
+        m.btnBugFixedOpenLegal = D2D1::RectF(c1L + 14.0f, m.bugFixedDisclaimerCard.bottom - 40.0f,
+                                             c1L + 188.0f, m.bugFixedDisclaimerCard.bottom - 12.0f);
+        const float statusH = 44.0f;
+        m.bugFixedScanStatusRect = D2D1::RectF(c1L, bBot - statusH, c1R, bBot);
+        m.bugFixedChangelogCard = D2D1::RectF(c1L, m.bugFixedDisclaimerCard.bottom + 12.0f,
+                                              c1R, m.bugFixedScanStatusRect.top - 10.0f);
+    }
+
     // Right VSS panel intentionally removed — zero unused layout rect
     m.vssCard = D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
     m.maxScroll = 0.0f;
@@ -1827,6 +1978,14 @@ SettingsView::HitResult SettingsView::HitTest(float x, float y, const LayoutMetr
                 return {HitKind::ThemePresetCard, i};
             }
         }
+        for (int i = 0; i < kCustomRoleCount; ++i) {
+            if (draw::PointInRect(x, y, m.themeCustomRoleBtns[static_cast<size_t>(i)])) {
+                return {HitKind::ThemeCustomRoleBtn, i};
+            }
+        }
+        if (draw::PointInRect(x, y, m.btnThemeAutoContrast)) {
+            return {HitKind::BtnThemeAutoContrast, 0};
+        }
         for (int i = 0; i < kCustomSwatchCount; ++i) {
             if (draw::PointInRect(x, y, m.themeCustomSwatches[static_cast<size_t>(i)])) {
                 return {HitKind::ThemeCustomSwatch, i};
@@ -1835,8 +1994,25 @@ SettingsView::HitResult SettingsView::HitTest(float x, float y, const LayoutMetr
         if (draw::PointInRect(x, y, m.btnThemeColorPicker)) {
             return {HitKind::BtnThemeColorPicker, 0};
         }
-        if (draw::PointInRect(x, y, m.themeSparkleCard)) {
-            return {HitKind::ThemeSparkleToggle, 0};
+        for (int i = 0; i < kAmbientEffectCount; ++i) {
+            if (draw::PointInRect(x, y, m.ambientEffectBtns[static_cast<size_t>(i)])) {
+                return {HitKind::ThemeAmbientBtn, i};
+            }
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (draw::PointInRect(x, y, m.ambientIntensityBtns[static_cast<size_t>(i)])) {
+                return {HitKind::ThemeAmbientIntensity, i};
+            }
+        }
+    } else if (leftSubTab_ == 5) {
+        if (draw::PointInRect(x, y, m.licenseInputRect)) {
+            return {HitKind::LicenseKeyInput, 0};
+        }
+        if (draw::PointInRect(x, y, m.btnLicensePaste)) {
+            return {HitKind::BtnLicensePaste, 0};
+        }
+        if (draw::PointInRect(x, y, m.btnLicenseActivate)) {
+            return {HitKind::BtnLicenseActivate, 0};
         }
     } else if (leftSubTab_ == 2) {
         if (draw::PointInRect(x, y, m.btnOpenLegal)) {
@@ -1893,6 +2069,28 @@ SettingsView::HitResult SettingsView::HitTest(float x, float y, const LayoutMetr
         }
         if (!updateChecking_ && draw::PointInRect(x, y, m.btnCheckUpdatesNow)) {
             return {HitKind::BtnCheckUpdatesNow, 0};
+        }
+    } else if (leftSubTab_ == 6) {
+        const bool safetyBusy = fileSafetyLoading_ || defenderScanning_;
+        if (!safetyBusy && draw::PointInRect(x, y, m.btnBugFixedRefresh)) {
+            return {HitKind::BtnBugFixedRefresh, 0};
+        }
+        if (draw::PointInRect(x, y, m.btnBugFixedOpenLegal)) {
+            return {HitKind::BtnBugFixedOpenLegal, 0};
+        }
+        const size_t n = (std::min)(fileSafetyEntries_.size(), size_t{2});
+        for (size_t i = 0; i < n; ++i) {
+            const auto& e = fileSafetyEntries_[i];
+            if (!e.exists) continue;
+            if (!e.sha256Hex.empty() && draw::PointInRect(x, y, m.bugFixedCopyBtns[i])) {
+                return {HitKind::BtnBugFixedCopySha, static_cast<int>(i)};
+            }
+            if (!e.sha256Hex.empty() && draw::PointInRect(x, y, m.bugFixedVtBtns[i])) {
+                return {HitKind::BtnBugFixedVirusTotal, static_cast<int>(i)};
+            }
+            if (!safetyBusy && draw::PointInRect(x, y, m.bugFixedScanBtns[i])) {
+                return {HitKind::BtnBugFixedDefenderScan, static_cast<int>(i)};
+            }
         }
     }
 
@@ -2006,9 +2204,309 @@ void SettingsView::RenderLeftColumnCard(const UiResources& ui, const LayoutMetri
         RenderLeftSubTabProfileSystem(ui, m);
     } else if (leftSubTab_ == 3) {
         RenderLeftSubTabLogs(ui, m);
-    } else {
+    } else if (leftSubTab_ == 4) {
         RenderLeftSubTabUpdates(ui, m);
+    } else if (leftSubTab_ == 5) {
+        RenderLeftSubTabLicense(ui, m);
+    } else {
+        RenderLeftSubTabBugFixed(ui, m);
     }
+}
+
+void SettingsView::RenderLeftSubTabBugFixed(const UiResources& ui, const LayoutMetrics& m) const {
+    IDWriteTextFormat* hdrFmt = fontCardHeader15Bold_ ? fontCardHeader15Bold_ : ui.fontCardTitle;
+    IDWriteTextFormat* titleFmt = fontCardTitle125Semi_ ? fontCardTitle125Semi_ : ui.fontBody;
+    IDWriteTextFormat* subFmt = fontCardSub105_ ? fontCardSub105_ : ui.fontBadge;
+    IDWriteTextFormat* monoFmt = fontLogMono115_ ? fontLogMono115_ : ui.fontSmall;
+
+    // Header + Refresh button
+    draw::DrawTextClipped(
+        ui, L"BugFixed • An toàn tệp", hdrFmt,
+        D2D1::RectF(m.bugFixedHeaderRect.left, m.bugFixedHeaderRect.top,
+                    m.btnBugFixedRefresh.left - 8.0f, m.bugFixedHeaderRect.bottom),
+        Theme::TEXT_PRIMARY, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    draw::DrawSecondaryButton(
+        ui, m.btnBugFixedRefresh,
+        fileSafetyLoading_ ? L"Đang quét..." : L"Làm mới",
+        hover_.kind == HitKind::BtnBugFixedRefresh,
+        pressed_.kind == HitKind::BtnBugFixedRefresh, 7.0f);
+
+    // Left column: Binary integrity cards (SoraUtility.exe + SoraUtility_Setup.exe)
+    if (fileSafetyEntries_.empty()) {
+        const D2D1_RECT_F& cr = m.bugFixedCards[0];
+        draw::FillRoundRect(ui, cr, 12.0f, Theme::BG_CARD_TINT);
+        draw::DrawRoundRect(ui, cr, 12.0f, Theme::BORDER_DEFAULT, 1.0f);
+        draw::DrawTextClipped(
+            ui,
+            fileSafetyLoading_
+                ? L"Đang tính mã SHA-256 & kiểm tra chữ ký số..."
+                : L"Bấm \"Làm mới\" để kiểm tra SHA-256 & Authenticode.",
+            titleFmt, cr, Theme::TEXT_SECONDARY,
+            DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    } else {
+        const size_t n = (std::min)(fileSafetyEntries_.size(), size_t{2});
+        for (size_t i = 0; i < n; ++i) {
+            const auto& e = fileSafetyEntries_[i];
+            const D2D1_RECT_F& cr = m.bugFixedCards[i];
+            draw::FillRoundRect(ui, cr, 12.0f, Theme::BG_CARD_TINT);
+            draw::DrawRoundRect(ui, cr, 12.0f, Theme::BORDER_DEFAULT, 1.0f);
+
+            const D2D1_COLOR_F sigBg = e.isSigned ? Theme::STATUS_OK_BG : Theme::RISK_WARN_BG;
+            const D2D1_COLOR_F sigBd = e.isSigned ? Theme::BTN_OK_BORDER : Theme::VSS_BADGE_BORDER;
+            const D2D1_COLOR_F sigTx = e.isSigned ? Theme::STATUS_OK : Theme::VSS36_MISSING_TEXT;
+            const float sigW = (std::clamp)(
+                draw::MeasureTextWidth(ui, e.signatureStatusText, ui.fontBadge, 180.0f) + 20.0f,
+                84.0f, 180.0f);
+            const D2D1_RECT_F sigPill = D2D1::RectF(
+                cr.right - 12.0f - sigW, cr.top + 11.0f, cr.right - 12.0f, cr.top + 33.0f);
+            draw::DrawPastelBadge(ui, sigPill, e.signatureStatusText, sigBg, sigBd, sigTx, 6.0f);
+
+            draw::DrawTextEllipsis(
+                ui, e.displayName, titleFmt,
+                D2D1::RectF(cr.left + 12.0f, cr.top + 10.0f, sigPill.left - 8.0f, cr.top + 32.0f),
+                Theme::TEXT_PRIMARY, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+
+            wchar_t metaBuf[160]{};
+            const double sizeMB = static_cast<double>(e.sizeBytes) / (1024.0 * 1024.0);
+            swprintf_s(metaBuf, L"Phiên bản %s  •  %.2f MB  •  %s",
+                       e.versionStr.empty() ? L"N/A" : e.versionStr.c_str(),
+                       sizeMB,
+                       e.modifiedTimeStr.empty() ? L"N/A" : e.modifiedTimeStr.c_str());
+            draw::DrawTextEllipsis(
+                ui, metaBuf, subFmt,
+                D2D1::RectF(cr.left + 12.0f, cr.top + 34.0f, cr.right - 12.0f, cr.top + 52.0f),
+                Theme::TEXT_SECONDARY, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+
+            draw::DrawTextEllipsis(
+                ui, e.filePath, subFmt,
+                D2D1::RectF(cr.left + 12.0f, cr.top + 52.0f, cr.right - 12.0f, cr.top + 70.0f),
+                Theme::TEXT_MUTED, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+
+            const std::wstring shaWide(e.sha256Hex.begin(), e.sha256Hex.end());
+            const std::wstring shaL1 = (shaWide.size() > 32) ? (L"SHA-256: " + shaWide.substr(0, 32)) : (L"SHA-256: " + shaWide);
+            const std::wstring shaL2 = (shaWide.size() > 32) ? (L"         " + shaWide.substr(32)) : L"";
+            const D2D1_RECT_F shaBox = D2D1::RectF(
+                cr.left + 12.0f, cr.top + 72.0f, cr.right - 12.0f, m.bugFixedCopyBtns[i].top - 8.0f);
+            draw::FillRoundRect(ui, shaBox, 7.0f, Theme::BG_SURFACE_SUBTLE);
+            draw::DrawRoundRect(ui, shaBox, 7.0f, Theme::BORDER_DEFAULT, 1.0f);
+            draw::DrawTextClipped(
+                ui, shaL1, monoFmt,
+                D2D1::RectF(shaBox.left + 8.0f, shaBox.top + 3.0f, shaBox.right - 8.0f, (shaBox.top + shaBox.bottom) * 0.5f + 1.0f),
+                Theme::TEXT_PRIMARY, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            if (!shaL2.empty()) {
+                draw::DrawTextClipped(
+                    ui, shaL2, monoFmt,
+                    D2D1::RectF(shaBox.left + 8.0f, (shaBox.top + shaBox.bottom) * 0.5f - 1.0f, shaBox.right - 8.0f, shaBox.bottom - 3.0f),
+                    Theme::TEXT_PRIMARY, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            }
+
+            draw::DrawSecondaryButton(
+                ui, m.bugFixedCopyBtns[i], L"Sao chép SHA-256",
+                hover_.kind == HitKind::BtnBugFixedCopySha && hover_.index == static_cast<int>(i),
+                pressed_.kind == HitKind::BtnBugFixedCopySha && pressed_.index == static_cast<int>(i),
+                7.0f);
+            draw::DrawSecondaryButton(
+                ui, m.bugFixedVtBtns[i], L"VirusTotal",
+                hover_.kind == HitKind::BtnBugFixedVirusTotal && hover_.index == static_cast<int>(i),
+                pressed_.kind == HitKind::BtnBugFixedVirusTotal && pressed_.index == static_cast<int>(i),
+                7.0f);
+            draw::DrawSecondaryButton(
+                ui, m.bugFixedScanBtns[i],
+                defenderScanning_ ? L"Đang quét..." : L"Quét Defender",
+                hover_.kind == HitKind::BtnBugFixedDefenderScan && hover_.index == static_cast<int>(i),
+                pressed_.kind == HitKind::BtnBugFixedDefenderScan && pressed_.index == static_cast<int>(i),
+                7.0f);
+        }
+    }
+
+    // Right column 1: Honest disclaimer card (NO fake "0/70" badge!)
+    {
+        const D2D1_RECT_F& dc = m.bugFixedDisclaimerCard;
+        draw::FillRoundRect(ui, dc, 12.0f, Theme::HC52_WARN_BG);
+        draw::DrawRoundRect(ui, dc, 12.0f, Theme::HC52_WARN_BORDER, 1.0f);
+        draw::DrawTextClipped(
+            ui, L"Minh bạch & Miễn trừ trách nhiệm", titleFmt,
+            D2D1::RectF(dc.left + 14.0f, dc.top + 10.0f, dc.right - 14.0f, dc.top + 30.0f),
+            Theme::W53_CORP_TEXT, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        const std::wstring disclaimer =
+            L"Sora Utility không chứa mã độc. Một số phần mềm diệt virus có thể gắn cờ nhầm (false positive) do ứng dụng chưa ký số và có chứa các tinh chỉnh bỏ qua/tắt bảo mật Windows. Mọi tính năng tắt bảo mật đều do người dùng chủ động bật (opt-in); người dùng tự chịu trách nhiệm khi sử dụng các tùy chọn đó. Bấm Kiểm tra trên VirusTotal để đối chiếu trực tiếp mã SHA-256.";
+        draw::DrawTextClipped(
+            ui, disclaimer, subFmt,
+            D2D1::RectF(dc.left + 14.0f, dc.top + 32.0f, dc.right - 14.0f, m.btnBugFixedOpenLegal.top - 8.0f),
+            Theme::TEXT_PRIMARY, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+        draw::DrawSecondaryButton(
+            ui, m.btnBugFixedOpenLegal, L"Điều khoản & Pháp lý",
+            hover_.kind == HitKind::BtnBugFixedOpenLegal,
+            pressed_.kind == HitKind::BtnBugFixedOpenLegal, 7.0f);
+    }
+
+    // Right column 2: Short BugFixed changelog
+    {
+        const D2D1_RECT_F& cc = m.bugFixedChangelogCard;
+        draw::FillRoundRect(ui, cc, 12.0f, Theme::BG_CARD_TINT);
+        draw::DrawRoundRect(ui, cc, 12.0f, Theme::BORDER_DEFAULT, 1.0f);
+        draw::DrawTextClipped(
+            ui, L"Bản vá lỗi mới nhất (v3.3.5)", titleFmt,
+            D2D1::RectF(cc.left + 14.0f, cc.top + 10.0f, cc.right - 14.0f, cc.top + 30.0f),
+            Theme::TEXT_PRIMARY, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        const std::wstring notes =
+            L"• Mở ứng dụng không tự đòi quyền Admin; thêm nút 'Chạy với quyền Admin' cạnh thu nhỏ.\n"
+            L"• Tách manifest setup.manifest (requireAdministrator) riêng cho trình cài đặt.\n"
+            L"• Khóa phạm vi nút batch Zone 7 HyperCore (không áp lây bản nháp Zone 0–6, 8).\n"
+            L"• Sửa parser CSV RFC-4180 cho auditpol.\n"
+            L"• Chỉ ghi nhận gốc Mod 21 Overdrive sau khi ghi Registry thành công & sửa timeout stop service.";
+        draw::DrawTextClipped(
+            ui, notes, subFmt,
+            D2D1::RectF(cc.left + 14.0f, cc.top + 34.0f, cc.right - 14.0f, cc.bottom - 10.0f),
+            Theme::TEXT_SECONDARY, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+    }
+
+    // Right column 3: Real Defender quick scan output strip
+    {
+        const D2D1_RECT_F& sr = m.bugFixedScanStatusRect;
+        const bool hasMsg = !defenderScanStatus_.empty();
+        const D2D1_COLOR_F bg = !hasMsg ? Theme::BG_SURFACE_SUBTLE : (defenderLastOk_ ? Theme::STATUS_OK_BG : Theme::RISK_WARN_BG);
+        const D2D1_COLOR_F bd = !hasMsg ? Theme::BORDER_DEFAULT : (defenderLastOk_ ? Theme::BTN_OK_BORDER : Theme::VSS_BADGE_BORDER);
+        const D2D1_COLOR_F tx = !hasMsg ? Theme::TEXT_SECONDARY : (defenderLastOk_ ? Theme::STATUS_OK : Theme::VSS36_MISSING_TEXT);
+        draw::FillRoundRect(ui, sr, 9.0f, bg);
+        draw::DrawRoundRect(ui, sr, 9.0f, bd, 1.0f);
+        draw::DrawTextEllipsis(
+            ui,
+            hasMsg ? defenderScanStatus_ : L"Sẵn sàng quét nhanh bằng Windows Defender (MpCmdRun.exe, chạy ẩn).",
+            subFmt,
+            D2D1::RectF(sr.left + 12.0f, sr.top, sr.right - 12.0f, sr.bottom),
+            tx, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+    }
+}
+
+void SettingsView::FormatAndSetLicenseKeyInput(const std::wstring& raw) {
+    std::wstring alnum;
+    alnum.reserve(16);
+    for (wchar_t c : raw) {
+        if (c >= L'a' && c <= L'z') c = static_cast<wchar_t>(c - (L'a' - L'A'));
+        if ((c >= L'A' && c <= L'Z') || (c >= L'0' && c <= L'9')) {
+            alnum.push_back(c);
+            if (alnum.size() >= 16u) break;
+        }
+    }
+    std::wstring out;
+    for (size_t i = 0; i < alnum.size(); ++i) {
+        if (i > 0u && (i % 4u) == 0u) out.push_back(L'-');
+        out.push_back(alnum[i]);
+    }
+    licenseKeyInput_ = std::move(out);
+}
+
+void SettingsView::PasteClipboardIntoLicenseKey() {
+    if (!::OpenClipboard(nullptr)) return;
+    if (HANDLE hData = ::GetClipboardData(CF_UNICODETEXT)) {
+        if (const wchar_t* txt = static_cast<const wchar_t*>(::GlobalLock(hData))) {
+            FormatAndSetLicenseKeyInput(txt);
+            ::GlobalUnlock(hData);
+        }
+    }
+    ::CloseClipboard();
+}
+
+void SettingsView::RenderLeftSubTabLicense(const UiResources& ui, const LayoutMetrics& m) const {
+    const auto& pal = Theme::GetActiveTheme();
+    IDWriteTextFormat* secFmt = fontSection135Semi_ ? fontSection135Semi_ : ui.fontCardTitle;
+    IDWriteTextFormat* titleFmt = fontCardTitle125Semi_ ? fontCardTitle125Semi_ : ui.fontBody;
+    IDWriteTextFormat* subFmt = fontCardSub105_ ? fontCardSub105_ : ui.fontBadge;
+    IDWriteTextFormat* btnFmt = fontBtn12Semi_ ? fontBtn12Semi_ : ui.fontSmall;
+    IDWriteTextFormat* badgeFmt = fontBadge11Bold_ ? fontBadge11Bold_ : ui.fontBadge;
+
+    struct TierSpec {
+        const wchar_t* name;
+        const wchar_t* badge;
+        const wchar_t* price;
+        const wchar_t* lines[3];
+        bool highlight;
+    };
+    static constexpr std::array<TierSpec, 3> kTiers = {{
+        {L"Miễn phí", L"Đang dùng", L"0đ",
+         {L"• Đủ mọi tinh chỉnh hệ thống & Overdrive",
+          L"• Dọn dẹp, Phân vùng & Sao lưu VSS",
+          L"• Mở toàn bộ tính năng bản hiện tại"}, false},
+        {L"Pro", L"Phổ biến", L"Sắp ra mắt",
+         {L"• Đồng bộ hồ sơ cá nhân lên mây",
+          L"• Hồ sơ game nâng cao theo từng máy",
+          L"• Ưu tiên hỗ trợ kỹ thuật Discord"}, true},
+        {L"Premium", L"Toàn diện", L"Sắp ra mắt",
+         {L"• Gồm toàn bộ quyền lợi của gói Pro",
+          L"• Preset HYPERCORE chuyên sâu riêng",
+          L"• Cập nhật tính năng sớm nhất"}, false}
+    }};
+
+    for (int i = 0; i < 3; ++i) {
+        const auto& t = kTiers[static_cast<size_t>(i)];
+        const D2D1_RECT_F& r = m.licenseTierCards[static_cast<size_t>(i)];
+        draw::FillRoundRect(ui, r, 14.0f, t.highlight ? pal.accentSoftBg : Theme::BG_CARD_TOP);
+        draw::DrawRoundRect(ui, r, 14.0f, t.highlight ? pal.accent : Theme::BORDER_DEFAULT, t.highlight ? 1.5f : 1.0f);
+
+        // Top badge
+        const D2D1_RECT_F bd = D2D1::RectF(r.right - 92.0f, r.top + 14.0f, r.right - 14.0f, r.top + 34.0f);
+        draw::FillRoundRect(ui, bd, 7.0f, t.highlight ? pal.accent : (i == 0 ? Theme::STATUS_OK_BG : Theme::BG_SURFACE_SUBTLE));
+        DrawTextSingleLineTrimmed(ui, t.badge, badgeFmt, bd,
+            t.highlight ? pal.onAccentText : (i == 0 ? Theme::STATUS_OK : Theme::TEXT_SECONDARY),
+            DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+        DrawTextSingleLineTrimmed(ui, t.name, secFmt,
+            D2D1::RectF(r.left + 16.0f, r.top + 14.0f, bd.left - 8.0f, r.top + 36.0f), Theme::TEXT_PRIMARY);
+        DrawTextSingleLineTrimmed(ui, t.price, fontCardHeader15Bold_ ? fontCardHeader15Bold_ : secFmt,
+            D2D1::RectF(r.left + 16.0f, r.top + 44.0f, r.right - 16.0f, r.top + 68.0f),
+            t.highlight ? pal.accentText : Theme::TEXT_PRIMARY);
+
+        draw::DrawLine(ui, r.left + 16.0f, r.top + 78.0f, r.right - 16.0f, r.top + 78.0f, Theme::DIVIDER_SOFT, 1.0f);
+        for (int li = 0; li < 3; ++li) {
+            const float ly = r.top + 90.0f + static_cast<float>(li) * 28.0f;
+            DrawTextSingleLineTrimmed(ui, t.lines[li], subFmt,
+                D2D1::RectF(r.left + 16.0f, ly, r.right - 16.0f, ly + 22.0f), Theme::TEXT_SECONDARY);
+        }
+    }
+
+    // Activation card
+    const D2D1_RECT_F& lc = m.licenseCard;
+    draw::FillRoundRect(ui, lc, 14.0f, Theme::BG_CARD_TOP);
+    draw::DrawRoundRect(ui, lc, 14.0f, Theme::BORDER_DEFAULT, 1.0f);
+    DrawTextSingleLineTrimmed(ui, L"Kích hoạt mã bản quyền", titleFmt,
+        D2D1::RectF(lc.left + 18.0f, lc.top + 14.0f, lc.right - 18.0f, lc.top + 36.0f), Theme::TEXT_PRIMARY);
+    DrawTextSingleLineTrimmed(ui, L"Nhập mã dạng SORA-XXXX-XXXX-XXXX (chế độ xem trước — chưa khóa tính năng nào).", subFmt,
+        D2D1::RectF(lc.left + 18.0f, lc.top + 34.0f, lc.right - 18.0f, lc.top + 52.0f), Theme::TEXT_SECONDARY);
+
+    // Input box
+    const D2D1_RECT_F& inp = m.licenseInputRect;
+    draw::FillRoundRect(ui, inp, 9.0f, Theme::BG_SURFACE_SUBTLE);
+    draw::DrawRoundRect(ui, inp, 9.0f, licenseKeyFocused_ ? pal.accent : Theme::BORDER_DEFAULT, licenseKeyFocused_ ? 1.5f : 1.0f);
+    const std::wstring shown = licenseKeyInput_.empty() ? L"SORA-XXXX-XXXX-XXXX" : licenseKeyInput_;
+    DrawTextSingleLineTrimmed(ui, shown, fontRow13Semi_ ? fontRow13Semi_ : ui.fontBody,
+        D2D1::RectF(inp.left + 14.0f, inp.top, inp.right - 14.0f, inp.bottom),
+        licenseKeyInput_.empty() ? Theme::TEXT_MUTED : Theme::TEXT_PRIMARY,
+        DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+    // Paste button
+    const bool pasteHov = (activeModal_ == ActiveModal::None && hover_.kind == HitKind::BtnLicensePaste);
+    draw::FillRoundRect(ui, m.btnLicensePaste, 9.0f, pasteHov ? pal.accentSoftBg : Theme::BTN_SEC_BG);
+    draw::DrawRoundRect(ui, m.btnLicensePaste, 9.0f, pasteHov ? pal.accent : pal.cardBorder, 1.0f);
+    DrawTextSingleLineTrimmed(ui, L"Dán", btnFmt, m.btnLicensePaste, pal.accentText,
+        DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+    // Activate button
+    const bool actHov = (activeModal_ == ActiveModal::None && hover_.kind == HitKind::BtnLicenseActivate);
+    draw::FillRoundRect(ui, m.btnLicenseActivate, 9.0f, actHov ? pal.accentHover : pal.accent);
+    DrawTextSingleLineTrimmed(ui, L"Kích hoạt Key", btnFmt, m.btnLicenseActivate, pal.onAccentText,
+        DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+    // Honest preview notice strip
+    const std::wstring_view note = licenseNoticeShown_
+        ? std::wstring_view(licenseNoticeText_)
+        : std::wstring_view(L"Hiện mọi chức năng của Sora Utility đều đang mở miễn phí cho anh trải nghiệm.");
+    const D2D1_RECT_F noteR = D2D1::RectF(lc.left + 18.0f, m.licenseInputRect.bottom + 12.0f, lc.right - 18.0f, lc.bottom - 12.0f);
+    draw::FillRoundRect(ui, noteR, 8.0f, licenseNoticeShown_ ? Theme::STATUS_WARN_BG : pal.accentSoftBg);
+    DrawTextSingleLineTrimmed(ui, note, subFmt,
+        D2D1::RectF(noteR.left + 12.0f, noteR.top, noteR.right - 12.0f, noteR.bottom),
+        licenseNoticeShown_ ? Theme::STATUS_WARN : pal.accentText,
+        DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 }
 
 void SettingsView::RenderLeftSubTabTheme(const UiResources& ui, const LayoutMetrics& m) const {
@@ -2036,38 +2534,38 @@ void SettingsView::RenderLeftSubTabTheme(const UiResources& ui, const LayoutMetr
         const bool selected = (settings_.themePresetId == i);
         const bool hov = (activeModal_ == ActiveModal::None &&
                           hover_.kind == HitKind::ThemePresetCard && hover_.index == i);
-        const auto pal = Theme::BuildThemePalette(i, settings_.customAccentRgb);
+        const auto pal = Theme::BuildFullThemePalette(
+            i, settings_.customBgHex, settings_.customCardHex,
+            settings_.customAccentRgb, settings_.customTextHex);
 
-        // Card shell (mini app background gradient)
+        // Card shell (mini real app background)
         draw::FillRoundRect(ui, r, 14.0f, pal.bgStop1);
         draw::DrawRoundRect(ui, r, 14.0f,
-                            selected ? pal.accent : (hov ? pal.dockBorder : pal.outerBorder),
+                            selected ? pal.accent : (hov ? pal.borderActive : pal.borderDefault),
                             selected ? 2.0f : 1.0f);
 
-        // Mini inner preview bar (gradient strip + accent bar + status dots)
-        const D2D1_RECT_F miniWin = D2D1::RectF(r.left + 10.0f, r.top + 10.0f, r.right - 10.0f, r.bottom - 32.0f);
-        draw::FillRoundRect(ui, miniWin, 8.0f, Theme::HexColor(0xFFFFFF, 0.92f));
-        draw::DrawRoundRect(ui, miniWin, 8.0f, pal.cardBorder, 0.9f);
+        // Mini inner preview bar using REAL card/text/button colors!
+        const D2D1_RECT_F miniWin = D2D1::RectF(r.left + 10.0f, r.top + 10.0f, r.right - 10.0f, r.bottom - 30.0f);
+        draw::FillRoundRect(ui, miniWin, 8.0f, pal.cardBgTop);
+        draw::DrawRoundRect(ui, miniWin, 8.0f, pal.borderDefault, 0.9f);
         draw::FillRoundRect(ui, D2D1::RectF(miniWin.left + 6.0f, miniWin.top + 6.0f, miniWin.left + 10.0f, miniWin.bottom - 6.0f),
                             2.0f, pal.accent);
-        draw::FillCircle(ui, miniWin.left + 20.0f, miniWin.top + 14.0f, 3.2f, pal.accent);
-        draw::FillCircle(ui, miniWin.left + 30.0f, miniWin.top + 14.0f, 3.2f, Theme::STATUS_OK);
-        draw::FillRoundRect(ui, D2D1::RectF(miniWin.left + 17.0f, miniWin.top + 23.0f, miniWin.right - 14.0f, miniWin.top + 28.0f),
-                            2.5f, pal.accentSoftBg);
-        draw::FillRoundRect(ui, D2D1::RectF(miniWin.right - 44.0f, miniWin.top + 9.0f, miniWin.right - 8.0f, miniWin.top + 19.0f),
-                            4.5f, pal.accent);
+        draw::FillCircle(ui, miniWin.left + 20.0f, miniWin.top + 13.0f, 3.0f, pal.accent);
+        draw::FillCircle(ui, miniWin.left + 29.0f, miniWin.top + 13.0f, 3.0f, pal.okFg);
+        draw::FillRoundRect(ui, D2D1::RectF(miniWin.left + 17.0f, miniWin.top + 22.0f, miniWin.right - 14.0f, miniWin.top + 26.5f),
+                            2.2f, Theme::WithAlpha(pal.textPrimary, 0.45f));
+        draw::FillRoundRect(ui, D2D1::RectF(miniWin.right - 40.0f, miniWin.top + 8.0f, miniWin.right - 8.0f, miniWin.top + 17.0f),
+                            4.0f, pal.accent);
 
-        // Title at bottom
         DrawTextSingleLineTrimmed(
             ui,
             kThemePresetLabels[idx],
             titleFmt,
-            D2D1::RectF(r.left + 12.0f, r.bottom - 28.0f, r.right - 12.0f, r.bottom - 6.0f),
-            selected ? pal.accentText : Theme::TEXT_PRIMARY,
+            D2D1::RectF(r.left + 12.0f, r.bottom - 26.0f, r.right - 12.0f, r.bottom - 5.0f),
+            selected ? pal.accentText : pal.textPrimary,
             DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
-        // Selected checkmark badge at top-right
         if (selected) {
             const float bx = r.right - 13.0f;
             const float by = r.top + 13.0f;
@@ -2078,7 +2576,7 @@ void SettingsView::RenderLeftSubTabTheme(const UiResources& ui, const LayoutMetr
         }
     }
 
-    // 2. Custom Color Card (12 pastel/refined dots + gradient strip + ChooseColorW button + Hex code)
+    // 2. Full Custom 4-Color Card (Bg, Card, Accent, Text + Auto Contrast + 12 accent dots)
     {
         const D2D1_RECT_F& cc = m.themePreviewCard;
         draw::FillRoundRect(ui, cc, 14.0f, Theme::BG_CARD_TOP);
@@ -2088,29 +2586,39 @@ void SettingsView::RenderLeftSubTabTheme(const UiResources& ui, const LayoutMetr
         std::swprintf(hexBuf, 16, L"#%06X", static_cast<unsigned int>(curPal.accentHex & 0xFFFFFFu));
         DrawTextSingleLineTrimmed(
             ui,
-            L"Màu nhấn tùy chỉnh",
+            L"Tự phối 4 màu gốc (Nền / Thẻ / Nhấn / Chữ)",
             titleFmt,
-            D2D1::RectF(cc.left + 16.0f, cc.top + 11.0f, cc.left + 210.0f, cc.top + 31.0f),
+            D2D1::RectF(cc.left + 16.0f, cc.top + 11.0f, cc.right - 100.0f, cc.top + 31.0f),
             Theme::TEXT_PRIMARY);
 
-        // Hex pill + mini gradient preview bar
-        const D2D1_RECT_F hexPill = D2D1::RectF(cc.left + 178.0f, cc.top + 11.0f, cc.left + 250.0f, cc.top + 31.0f);
+        const D2D1_RECT_F hexPill = D2D1::RectF(cc.right - 88.0f, cc.top + 11.0f, cc.right - 16.0f, cc.top + 31.0f);
         draw::FillRoundRect(ui, hexPill, 6.0f, curPal.accentSoftBg);
-        DrawTextSingleLineTrimmed(
-            ui,
-            hexBuf,
-            badgeFmt,
-            hexPill,
-            curPal.accentText,
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        DrawTextSingleLineTrimmed(ui, hexBuf, badgeFmt, hexPill, curPal.accentText,
+                                  DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
-        const D2D1_RECT_F gradBar = D2D1::RectF(hexPill.right + 12.0f, cc.top + 16.0f, cc.right - 16.0f, cc.top + 26.0f);
-        draw::FillRoundRect(ui, gradBar, 5.0f, curPal.accentSoftBg);
-        draw::FillRoundRect(ui, D2D1::RectF(gradBar.left, gradBar.top, (gradBar.left + gradBar.right) * 0.55f, gradBar.bottom),
-                            5.0f, curPal.dockCircleTop);
-        draw::FillRoundRect(ui, D2D1::RectF((gradBar.left + gradBar.right) * 0.48f, gradBar.top, gradBar.right, gradBar.bottom),
-                            5.0f, curPal.accent);
+        const std::array<uint32_t, 4> roleHexes = {
+            curPal.bgHex, curPal.cardHex, curPal.accentHex, curPal.textHex
+        };
+        for (int i = 0; i < kCustomRoleCount; ++i) {
+            const size_t idx = static_cast<size_t>(i);
+            const D2D1_RECT_F& rr = m.themeCustomRoleBtns[idx];
+            const bool hovR = (activeModal_ == ActiveModal::None &&
+                               hover_.kind == HitKind::ThemeCustomRoleBtn && hover_.index == i);
+            draw::FillRoundRect(ui, rr, 8.0f, hovR ? Theme::BG_SURFACE_HOVER : Theme::BG_SURFACE_SUBTLE);
+            draw::DrawRoundRect(ui, rr, 8.0f, hovR ? curPal.accent : Theme::BORDER_DEFAULT, 1.0f);
+            draw::FillCircle(ui, rr.left + 14.0f, (rr.top + rr.bottom) * 0.5f, 7.0f, Theme::HexColor(roleHexes[idx]));
+            draw::DrawCircle(ui, rr.left + 14.0f, (rr.top + rr.bottom) * 0.5f, 7.0f, Theme::BORDER_ACTIVE, 1.0f);
+            DrawTextSingleLineTrimmed(
+                ui, kCustomRoleLabels[idx], btnFmt,
+                D2D1::RectF(rr.left + 26.0f, rr.top, rr.right - 6.0f, rr.bottom),
+                Theme::TEXT_PRIMARY, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        }
+
+        const bool hovAuto = (activeModal_ == ActiveModal::None && hover_.kind == HitKind::BtnThemeAutoContrast);
+        draw::FillRoundRect(ui, m.btnThemeAutoContrast, 8.0f, hovAuto ? curPal.accentHover : curPal.accent);
+        DrawTextSingleLineTrimmed(
+            ui, L"Tự cân chữ", btnFmt, m.btnThemeAutoContrast, curPal.onAccentText,
+            DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
         for (int i = 0; i < kCustomSwatchCount; ++i) {
             const size_t idx = static_cast<size_t>(i);
@@ -2123,74 +2631,107 @@ void SettingsView::RenderLeftSubTabTheme(const UiResources& ui, const LayoutMetr
             const float cx = (sr.left + sr.right) * 0.5f;
             const float cy = (sr.top + sr.bottom) * 0.5f;
             if (isActive || hov) {
-                draw::DrawCircle(ui, cx, cy, 13.5f, Theme::HexColor(rgb), isActive ? 2.0f : 1.2f);
+                draw::DrawCircle(ui, cx, cy, 12.5f, Theme::HexColor(rgb), isActive ? 2.0f : 1.2f);
             }
-            draw::FillCircle(ui, cx, cy, 10.5f, Theme::HexColor(rgb));
+            draw::FillCircle(ui, cx, cy, 9.5f, Theme::HexColor(rgb));
             if (isActive) {
-                draw::DrawCircle(ui, cx, cy, 10.5f, Theme::HexColor(0xFFFFFF, 0.9f), 1.4f);
+                draw::DrawCircle(ui, cx, cy, 9.5f, Theme::HexColor(0xFFFFFF, 0.9f), 1.4f);
             }
         }
 
         const bool hov = (activeModal_ == ActiveModal::None && hover_.kind == HitKind::BtnThemeColorPicker);
         draw::FillRoundRect(ui, m.btnThemeColorPicker, 9.0f, hov ? Theme::BTN_SEC_HOVER_BG : Theme::BTN_SEC_BG);
         draw::DrawRoundRect(ui, m.btnThemeColorPicker, 9.0f, hov ? curPal.accent : Theme::BTN_SEC_BORDER, 1.0f);
-        // Tiny color wheel dot inside button
-        draw::FillCircle(ui, m.btnThemeColorPicker.left + 18.0f, (m.btnThemeColorPicker.top + m.btnThemeColorPicker.bottom) * 0.5f, 5.5f, curPal.accent);
+        draw::FillCircle(ui, m.btnThemeColorPicker.left + 16.0f, (m.btnThemeColorPicker.top + m.btnThemeColorPicker.bottom) * 0.5f, 5.0f, curPal.accent);
         DrawTextSingleLineTrimmed(
             ui,
-            L"Bảng chọn màu...",
+            L"Chọn màu nhấn...",
             btnFmt,
-            D2D1::RectF(m.btnThemeColorPicker.left + 26.0f, m.btnThemeColorPicker.top, m.btnThemeColorPicker.right - 8.0f, m.btnThemeColorPicker.bottom),
+            D2D1::RectF(m.btnThemeColorPicker.left + 24.0f, m.btnThemeColorPicker.top, m.btnThemeColorPicker.right - 8.0f, m.btnThemeColorPicker.bottom),
             curPal.accentText,
             DWRITE_TEXT_ALIGNMENT_CENTER,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     }
 
-    // 3. Sparkle Effect toggle card with mini sparkle preview + pill switch
+    // 3. Ambient Background Effect selector card (5 modes + Nhẹ/Vừa + live preview)
     {
-        const bool isOn = settings_.sparkleEnabled;
-        const bool hov = (activeModal_ == ActiveModal::None && hover_.kind == HitKind::ThemeSparkleToggle);
+        const int curEff = (std::clamp)(settings_.ambientEffect, 0, kAmbientEffectCount - 1);
+        const int curInt = (std::clamp)(settings_.ambientIntensity, 0, 1);
         const D2D1_RECT_F& sc = m.themeSparkleCard;
-        draw::FillRoundRect(ui, sc, 14.0f, isOn ? curPal.accentSoftBg : Theme::BG_CARD_TOP);
-        draw::DrawRoundRect(ui, sc, 14.0f, hov ? curPal.accent : (isOn ? curPal.dockBorder : Theme::BORDER_DEFAULT), 1.0f);
+        draw::FillRoundRect(ui, sc, 14.0f, Theme::BG_CARD_TOP);
+        draw::DrawRoundRect(ui, sc, 14.0f, Theme::BORDER_DEFAULT, 1.0f);
 
-        // Mini sparkle preview box on the left of toggle
-        const D2D1_RECT_F spPrev = D2D1::RectF(m.themeSparkleBadge.left - 86.0f, sc.top + 16.0f, m.themeSparkleBadge.left - 16.0f, sc.bottom - 16.0f);
-        draw::FillRoundRect(ui, spPrev, 9.0f, curPal.bgStop1);
-        draw::DrawRoundRect(ui, spPrev, 9.0f, curPal.cardBorder, 0.9f);
-        const D2D1_COLOR_F spCol = isOn ? curPal.sparkleColor : Theme::WithAlpha(Theme::TEXT_MUTED, 0.4f);
-        icons::DrawSparkleMini(ui, D2D1::RectF(spPrev.left + 10.0f, spPrev.top + 8.0f, spPrev.left + 22.0f, spPrev.top + 20.0f), spCol);
-        icons::DrawSparkleMini(ui, D2D1::RectF(spPrev.left + 32.0f, spPrev.top + 18.0f, spPrev.left + 41.0f, spPrev.top + 27.0f), Theme::WithAlpha(curPal.accent, isOn ? 0.65f : 0.3f));
-        icons::DrawSparkleMini(ui, D2D1::RectF(spPrev.right - 22.0f, spPrev.top + 10.0f, spPrev.right - 12.0f, spPrev.top + 20.0f), spCol);
+        // Mini preview box on the top-right
+        const D2D1_RECT_F& spPrev = m.themeSparkleBadge;
+        draw::FillRoundRect(ui, spPrev, 8.0f, curPal.bgStop1);
+        draw::DrawRoundRect(ui, spPrev, 8.0f, curPal.cardBorder, 0.9f);
+        const D2D1_COLOR_F spCol = (curEff > 0) ? curPal.sparkleColor : Theme::WithAlpha(Theme::TEXT_MUTED, 0.35f);
+        if (curEff == 1) {
+            icons::DrawSparkleMini(ui, D2D1::RectF(spPrev.left + 10.0f, spPrev.top + 6.0f, spPrev.left + 21.0f, spPrev.top + 17.0f), spCol);
+            icons::DrawSparkleMini(ui, D2D1::RectF(spPrev.left + 38.0f, spPrev.top + 13.0f, spPrev.left + 48.0f, spPrev.top + 23.0f), Theme::WithAlpha(curPal.accent, 0.72f));
+            icons::DrawSparkleMini(ui, D2D1::RectF(spPrev.right - 22.0f, spPrev.top + 5.0f, spPrev.right - 12.0f, spPrev.top + 15.0f), spCol);
+        } else if (curEff == 2) {
+            draw::FillCircle(ui, spPrev.left + 18.0f, spPrev.top + 11.0f, 2.2f, spCol);
+            draw::FillCircle(ui, spPrev.left + 46.0f, spPrev.top + 19.0f, 2.8f, Theme::WithAlpha(curPal.accent, 0.45f));
+            draw::FillCircle(ui, spPrev.right - 20.0f, spPrev.top + 10.0f, 1.9f, spCol);
+        } else if (curEff == 3) {
+            draw::FillRoundRect(ui, D2D1::RectF(spPrev.left + 8.0f, spPrev.top + 4.0f, spPrev.right - 34.0f, spPrev.top + 18.0f), 7.0f, Theme::WithAlpha(curPal.accent, 0.22f));
+            draw::FillRoundRect(ui, D2D1::RectF(spPrev.left + 34.0f, spPrev.top + 8.0f, spPrev.right - 8.0f, spPrev.top + 22.0f), 7.0f, Theme::WithAlpha(curPal.dockCircleTop, 0.22f));
+        } else if (curEff == 4) {
+            draw::DrawLine(ui, spPrev.left + 8.0f, spPrev.bottom - 9.0f, spPrev.left + 38.0f, spPrev.bottom - 14.0f, Theme::WithAlpha(curPal.accent, 0.55f), 1.4f);
+            draw::DrawLine(ui, spPrev.left + 38.0f, spPrev.bottom - 14.0f, spPrev.right - 8.0f, spPrev.bottom - 8.0f, Theme::WithAlpha(curPal.accent, 0.55f), 1.4f);
+        }
 
         DrawTextSingleLineTrimmed(
             ui,
-            L"Hiệu ứng lấp lánh dịu nhẹ",
+            L"Hiệu ứng nền dịu nhẹ",
             titleFmt,
-            D2D1::RectF(sc.left + 16.0f, sc.top + 15.0f, spPrev.left - 12.0f, sc.top + 36.0f),
+            D2D1::RectF(sc.left + 16.0f, sc.top + 12.0f, spPrev.left - 12.0f, sc.top + 32.0f),
             Theme::TEXT_PRIMARY);
         DrawTextSingleLineTrimmed(
             ui,
-            L"Tự dừng hoàn toàn khi thu nhỏ xuống khay hệ thống (0.0% CPU Idle).",
+            L"Tự dừng hoàn toàn khi ẩn / thu nhỏ xuống khay (0.0% CPU Idle).",
             subFmt,
-            D2D1::RectF(sc.left + 16.0f, sc.top + 38.0f, spPrev.left - 12.0f, sc.top + 57.0f),
+            D2D1::RectF(sc.left + 16.0f, sc.top + 31.0f, spPrev.left - 12.0f, sc.top + 48.0f),
             Theme::TEXT_SECONDARY);
 
-        // Smooth Pill Switch
-        const D2D1_RECT_F& bd = m.themeSparkleBadge;
-        const float ph = bd.bottom - bd.top;
-        draw::FillRoundRect(ui, bd, ph * 0.5f, isOn ? curPal.accent : Theme::TOGGLE_OFF_BG);
-        if (!isOn) {
-            draw::DrawRoundRect(ui, bd, ph * 0.5f, Theme::TOGGLE_OFF_BORDER, 1.0f);
+        static constexpr std::array<std::wstring_view, kAmbientEffectCount> kEffLabels = {
+            L"Tắt", L"Lấp lánh", L"Bụi băng", L"Cực quang", L"Sóng sáng"
+        };
+        for (int i = 0; i < kAmbientEffectCount; ++i) {
+            const D2D1_RECT_F& br = m.ambientEffectBtns[static_cast<size_t>(i)];
+            const bool active = (curEff == i);
+            const bool hov = (activeModal_ == ActiveModal::None && hover_.kind == HitKind::ThemeAmbientBtn && hover_.index == i);
+            draw::FillRoundRect(ui, br, 8.0f, active ? curPal.accent : (hov ? curPal.accentSoftBg : Theme::BG_SURFACE_SUBTLE));
+            draw::DrawRoundRect(ui, br, 8.0f, active ? curPal.accent : (hov ? curPal.dockBorder : Theme::BORDER_DEFAULT), 1.0f);
+            DrawTextSingleLineTrimmed(ui, kEffLabels[static_cast<size_t>(i)], btnFmt, br,
+                active ? curPal.onAccentText : Theme::TEXT_PRIMARY,
+                DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
         }
-        const float kx = isOn ? (bd.right - ph * 0.5f) : (bd.left + ph * 0.5f);
-        draw::FillCircle(ui, kx, (bd.top + bd.bottom) * 0.5f, ph * 0.5f - 3.0f, Theme::HexColor(0xFFFFFF));
+
+        static constexpr std::array<std::wstring_view, 2> kIntLabels = { L"Nhẹ", L"Vừa" };
+        for (int i = 0; i < 2; ++i) {
+            const D2D1_RECT_F& ir = m.ambientIntensityBtns[static_cast<size_t>(i)];
+            const bool active = (curInt == i);
+            const bool hov = (activeModal_ == ActiveModal::None && hover_.kind == HitKind::ThemeAmbientIntensity && hover_.index == i);
+            draw::FillRoundRect(ui, ir, 8.0f, active ? curPal.accentSoftBg : (hov ? Theme::BG_SURFACE_HOVER : Theme::BG_SURFACE_SUBTLE));
+            draw::DrawRoundRect(ui, ir, 8.0f, active ? curPal.accent : Theme::BORDER_DEFAULT, active ? 1.2f : 1.0f);
+            DrawTextSingleLineTrimmed(ui, kIntLabels[static_cast<size_t>(i)], btnFmt, ir,
+                active ? curPal.accentText : Theme::TEXT_SECONDARY,
+                DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        }
     }
 }
 
 void SettingsView::RenderLeftSubTabApp(const UiResources& ui, const LayoutMetrics& m) const {
     IDWriteTextFormat* titleFmt = fontCardTitle125Semi_ ? fontCardTitle125Semi_ : ui.fontBody;
     IDWriteTextFormat* subFmt = fontCardSub105_ ? fontCardSub105_ : ui.fontBadge;
+
+    // Hard clip strictly inside Settings card so cards NEVER bleed behind BottomDock or AccountWidget
+    const D2D1_RECT_F clipR = D2D1::RectF(
+        m.leftCard.left + 1.0f, m.leftHeaderDividerY + 2.0f,
+        m.leftCard.right - 1.0f, m.leftCard.bottom - 4.0f);
+    ui.rt->PushAxisAlignedClip(clipR, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
     for (int i = 0; i < kSettingCount; ++i) {
         const size_t idx = static_cast<size_t>(i);
@@ -2270,6 +2811,7 @@ void SettingsView::RenderLeftSubTabApp(const UiResources& ui, const LayoutMetric
         const float kx = isOn ? (badgeR.right - ph * 0.5f) : (badgeR.left + ph * 0.5f);
         draw::FillCircle(ui, kx, (badgeR.top + badgeR.bottom) * 0.5f, ph * 0.5f - 3.0f, Theme::HexColor(0xFFFFFF));
     }
+    ui.rt->PopAxisAlignedClip();
 }
 
 void SettingsView::RenderLeftSubTabProfileSystem(const UiResources& ui, const LayoutMetrics& m) const {
@@ -4236,10 +4778,60 @@ bool SettingsView::OnMouseUp(float x, float y, const D2D1_RECT_F& bounds) {
             }
             return true;
 
+        case HitKind::BtnBugFixedRefresh:
+            if (!fileSafetyLoading_ && !defenderScanning_ && onInspectFileSafety_) {
+                onInspectFileSafety_();
+            }
+            return true;
+
+        case HitKind::BtnBugFixedOpenLegal:
+            if (onOpenLegal_) {
+                onOpenLegal_();
+            }
+            return true;
+
+        case HitKind::BtnBugFixedCopySha:
+            if (releaseHit.index >= 0 && static_cast<size_t>(releaseHit.index) < fileSafetyEntries_.size()) {
+                const auto& hex = fileSafetyEntries_[static_cast<size_t>(releaseHit.index)].sha256Hex;
+                if (!hex.empty() && onCopySha256_) {
+                    onCopySha256_(hex);
+                }
+            }
+            return true;
+
+        case HitKind::BtnBugFixedVirusTotal:
+            if (releaseHit.index >= 0 && static_cast<size_t>(releaseHit.index) < fileSafetyEntries_.size()) {
+                const auto& hex = fileSafetyEntries_[static_cast<size_t>(releaseHit.index)].sha256Hex;
+                if (!hex.empty() && onOpenVirusTotal_) {
+                    onOpenVirusTotal_(hex);
+                }
+            }
+            return true;
+
+        case HitKind::BtnBugFixedDefenderScan:
+            if (!fileSafetyLoading_ && !defenderScanning_ && releaseHit.index >= 0 &&
+                static_cast<size_t>(releaseHit.index) < fileSafetyEntries_.size()) {
+                const auto& path = fileSafetyEntries_[static_cast<size_t>(releaseHit.index)].filePath;
+                if (!path.empty() && onScanDefenderFile_) {
+                    onScanDefenderFile_(path);
+                }
+            }
+            return true;
+
         case HitKind::ThemePresetCard:
             if (releaseHit.index >= 0 && releaseHit.index < kThemePresetCount) {
                 settings_.themePresetId = releaseHit.index;
-                Theme::SetActiveTheme(settings_.themePresetId, settings_.customAccentRgb, settings_.sparkleEnabled);
+                if (releaseHit.index == static_cast<int>(Theme::ThemePresetId::Custom)) {
+                    Theme::SetFullCustomTheme(settings_.themePresetId, settings_.customBgHex,
+                                              settings_.customCardHex, settings_.customAccentRgb,
+                                              settings_.customTextHex, settings_.sparkleEnabled);
+                } else {
+                    const auto p = Theme::BuildFullThemePalette(
+                        releaseHit.index, settings_.customBgHex, settings_.customCardHex,
+                        settings_.customAccentRgb, settings_.customTextHex);
+                    Theme::SetFullCustomTheme(releaseHit.index, p.bgHex, p.cardHex, p.accentHex,
+                                              p.textHex, settings_.sparkleEnabled);
+                }
                 if (onThemeChanged_) {
                     onThemeChanged_(settings_.themePresetId, settings_.customAccentRgb, settings_.sparkleEnabled);
                 } else if (onSettingsChanged_) {
@@ -4249,11 +4841,37 @@ bool SettingsView::OnMouseUp(float x, float y, const D2D1_RECT_F& bounds) {
             }
             return false;
 
+        case HitKind::ThemeCustomRoleBtn:
+            if (releaseHit.index >= 0 && releaseHit.index < kCustomRoleCount) {
+                OpenCustomColorDialog(releaseHit.index);
+                return true;
+            }
+            return false;
+
+        case HitKind::BtnThemeAutoContrast: {
+            const D2D1_COLOR_F cardC = Theme::HexColor(settings_.customCardHex & 0xFFFFFFu);
+            const D2D1_COLOR_F autoTxt = Theme::EnsureReadableTextOnSurface(
+                Theme::HexColor(settings_.customTextHex & 0xFFFFFFu), cardC);
+            settings_.themePresetId = static_cast<int>(Theme::ThemePresetId::Custom);
+            settings_.customTextHex = Theme::ColorToRgb24(autoTxt);
+            Theme::SetFullCustomTheme(settings_.themePresetId, settings_.customBgHex,
+                                      settings_.customCardHex, settings_.customAccentRgb,
+                                      settings_.customTextHex, settings_.sparkleEnabled);
+            if (onThemeChanged_) {
+                onThemeChanged_(settings_.themePresetId, settings_.customAccentRgb, settings_.sparkleEnabled);
+            } else if (onSettingsChanged_) {
+                onSettingsChanged_(settings_);
+            }
+            return true;
+        }
+
         case HitKind::ThemeCustomSwatch:
             if (releaseHit.index >= 0 && releaseHit.index < kCustomSwatchCount) {
                 settings_.themePresetId = static_cast<int>(Theme::ThemePresetId::Custom);
                 settings_.customAccentRgb = kCustomAccentSwatches[static_cast<size_t>(releaseHit.index)];
-                Theme::SetActiveTheme(settings_.themePresetId, settings_.customAccentRgb, settings_.sparkleEnabled);
+                Theme::SetFullCustomTheme(settings_.themePresetId, settings_.customBgHex,
+                                          settings_.customCardHex, settings_.customAccentRgb,
+                                          settings_.customTextHex, settings_.sparkleEnabled);
                 if (onThemeChanged_) {
                     onThemeChanged_(settings_.themePresetId, settings_.customAccentRgb, settings_.sparkleEnabled);
                 } else if (onSettingsChanged_) {
@@ -4264,16 +4882,68 @@ bool SettingsView::OnMouseUp(float x, float y, const D2D1_RECT_F& bounds) {
             return false;
 
         case HitKind::BtnThemeColorPicker:
-            OpenCustomColorDialog();
+            OpenCustomColorDialog(2);
             return true;
 
         case HitKind::ThemeSparkleToggle:
             settings_.sparkleEnabled = !settings_.sparkleEnabled;
-            Theme::SetActiveTheme(settings_.themePresetId, settings_.customAccentRgb, settings_.sparkleEnabled);
+            settings_.ambientEffect = settings_.sparkleEnabled ? 1 : 0;
+            Theme::SetFullCustomTheme(settings_.themePresetId, settings_.customBgHex,
+                                      settings_.customCardHex, settings_.customAccentRgb,
+                                      settings_.customTextHex, settings_.sparkleEnabled);
+            Theme::SetAmbientEffect(settings_.ambientEffect, settings_.ambientIntensity);
             if (onThemeChanged_) {
                 onThemeChanged_(settings_.themePresetId, settings_.customAccentRgb, settings_.sparkleEnabled);
             } else if (onSettingsChanged_) {
                 onSettingsChanged_(settings_);
+            }
+            return true;
+
+        case HitKind::ThemeAmbientBtn:
+            if (releaseHit.index >= 0 && releaseHit.index < kAmbientEffectCount) {
+                settings_.ambientEffect = releaseHit.index;
+                settings_.sparkleEnabled = (releaseHit.index > 0);
+                Theme::SetFullCustomTheme(settings_.themePresetId, settings_.customBgHex,
+                                          settings_.customCardHex, settings_.customAccentRgb,
+                                          settings_.customTextHex, settings_.sparkleEnabled);
+                Theme::SetAmbientEffect(settings_.ambientEffect, settings_.ambientIntensity);
+                if (onThemeChanged_) {
+                    onThemeChanged_(settings_.themePresetId, settings_.customAccentRgb, settings_.sparkleEnabled);
+                } else if (onSettingsChanged_) {
+                    onSettingsChanged_(settings_);
+                }
+                return true;
+            }
+            return false;
+
+        case HitKind::ThemeAmbientIntensity:
+            if (releaseHit.index >= 0 && releaseHit.index <= 1) {
+                settings_.ambientIntensity = releaseHit.index;
+                Theme::SetAmbientEffect(settings_.ambientEffect, settings_.ambientIntensity);
+                if (onThemeChanged_) {
+                    onThemeChanged_(settings_.themePresetId, settings_.customAccentRgb, settings_.sparkleEnabled);
+                } else if (onSettingsChanged_) {
+                    onSettingsChanged_(settings_);
+                }
+                return true;
+            }
+            return false;
+
+        case HitKind::LicenseKeyInput:
+            licenseKeyFocused_ = true;
+            searchFocused_ = false;
+            return true;
+
+        case HitKind::BtnLicensePaste:
+            PasteClipboardIntoLicenseKey();
+            licenseKeyFocused_ = true;
+            return true;
+
+        case HitKind::BtnLicenseActivate:
+            licenseNoticeShown_ = true;
+            licenseNoticeText_ = L"Tính năng kích hoạt Key đang ở chế độ xem trước — hiện mọi chức năng của Sora Utility đều đang mở miễn phí.";
+            if (onShowInfoToast_) {
+                onShowInfoToast_(licenseNoticeText_);
             }
             return true;
 
@@ -4439,6 +5109,11 @@ bool SettingsView::OnChar(wchar_t ch) {
         return true;
     }
 
+    if (activeModal_ == ActiveModal::None && licenseKeyFocused_ && leftSubTab_ == 5) {
+        FormatAndSetLicenseKeyInput(licenseKeyInput_ + std::wstring(1, ch));
+        return true;
+    }
+
     if (activeModal_ != ActiveModal::None || !searchFocused_) {
         return false;
     }
@@ -4519,6 +5194,37 @@ bool SettingsView::OnKeyDown(WPARAM vk) {
         }
         if (vk == VK_RETURN) {
             activeModal_ = ActiveModal::ConfirmDefaults;
+            return true;
+        }
+        return false;
+    }
+
+    if (licenseKeyFocused_ && leftSubTab_ == 5 && activeModal_ == ActiveModal::None) {
+        if (vk == VK_ESCAPE) {
+            licenseKeyFocused_ = false;
+            return true;
+        }
+        if (vk == VK_BACK || vk == VK_DELETE) {
+            if (ctrl) {
+                licenseKeyInput_.clear();
+            } else if (!licenseKeyInput_.empty()) {
+                licenseKeyInput_.pop_back();
+                if (!licenseKeyInput_.empty() && licenseKeyInput_.back() == L'-') {
+                    licenseKeyInput_.pop_back();
+                }
+            }
+            return true;
+        }
+        if (ctrl && vk == 'V') {
+            PasteClipboardIntoLicenseKey();
+            return true;
+        }
+        if (vk == VK_RETURN) {
+            licenseNoticeShown_ = true;
+            licenseNoticeText_ = L"Tính năng kích hoạt Key đang ở chế độ xem trước — hiện mọi chức năng của Sora Utility đều đang mở miễn phí.";
+            if (onShowInfoToast_) {
+                onShowInfoToast_(licenseNoticeText_);
+            }
             return true;
         }
         return false;
@@ -4607,6 +5313,15 @@ bool SettingsView::WantsHandCursor() const noexcept {
         case HitKind::ThemeCustomSwatch:
         case HitKind::BtnThemeColorPicker:
         case HitKind::ThemeSparkleToggle:
+        case HitKind::ThemeAmbientBtn:
+        case HitKind::ThemeAmbientIntensity:
+        case HitKind::BtnLicensePaste:
+        case HitKind::BtnLicenseActivate:
+        case HitKind::BtnBugFixedRefresh:
+        case HitKind::BtnBugFixedCopySha:
+        case HitKind::BtnBugFixedVirusTotal:
+        case HitKind::BtnBugFixedDefenderScan:
+        case HitKind::BtnBugFixedOpenLegal:
         case HitKind::SearchClear:
         case HitKind::BtnDeleteSelected:
         case HitKind::BtnCreatePoint:
@@ -4627,21 +5342,22 @@ bool SettingsView::WantsHandCursor() const noexcept {
 }
 
 UiCursor SettingsView::GetDesiredCursor() const noexcept {
-    if (hover_.kind == HitKind::SearchBox || hover_.kind == HitKind::ModalInput) {
+    if (hover_.kind == HitKind::SearchBox || hover_.kind == HitKind::ModalInput || hover_.kind == HitKind::LicenseKeyInput) {
         return UiCursor::IBeam;
     }
     return WantsHandCursor() ? UiCursor::Hand : UiCursor::Arrow;
 }
 
 bool SettingsView::HasFocusedSearch() const noexcept {
-    return searchFocused_ && activeModal_ == ActiveModal::None;
+    return (searchFocused_ || licenseKeyFocused_) && activeModal_ == ActiveModal::None;
 }
 
 bool SettingsView::BlurFocusedSearch() noexcept {
-    if (!searchFocused_) {
+    if (!searchFocused_ && !licenseKeyFocused_) {
         return false;
     }
     searchFocused_ = false;
+    licenseKeyFocused_ = false;
     return true;
 }
 

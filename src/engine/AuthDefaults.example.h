@@ -7,4 +7,7 @@
 namespace volt::auth_defaults {
 inline constexpr const wchar_t* kGoogleClientId     = L"YOUR_GOOGLE_CLIENT_ID.apps.googleusercontent.com";
 inline constexpr const wchar_t* kGoogleClientSecret = L"YOUR_GOOGLE_CLIENT_SECRET";
+// Optional HTTPS endpoint (e.g., your Discord Webhook or Cloudflare Worker proxy).
+// NEVER commit a real webhook or bot token to Git!
+inline constexpr const wchar_t* kFeedbackEndpointUrl = L"";
 } // namespace volt::auth_defaults

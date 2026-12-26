@@ -19,7 +19,7 @@ enum class UiCursor : int {
 
 struct UiResources {
     ID2D1Factory* factory = nullptr;
-    ID2D1HwndRenderTarget* rt = nullptr;
+    ID2D1RenderTarget* rt = nullptr;
     IDWriteFactory* dw = nullptr;
     ID2D1SolidColorBrush* brush = nullptr;
     IDWriteTextFormat* fontTitle = nullptr;      // 20-22px SemiBold/Bold
@@ -54,7 +54,7 @@ inline D2D1_RECT_F SnapRect(const UiResources& ui, const D2D1_RECT_F& r) noexcep
 }
 
 struct ScopedScrollTextMode {
-    ID2D1HwndRenderTarget* rt = nullptr;
+    ID2D1RenderTarget* rt = nullptr;
     D2D1_TEXT_ANTIALIAS_MODE prevMode = D2D1_TEXT_ANTIALIAS_MODE_DEFAULT;
     bool active = false;
     bool scrolling = false;
@@ -64,9 +64,8 @@ struct ScopedScrollTextMode {
         , scrolling(isScrollingNow) {
         if (rt != nullptr) {
             prevMode = rt->GetTextAntialiasMode();
-            rt->SetTextAntialiasMode(
-                scrolling ? D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE
-                          : D2D1_TEXT_ANTIALIAS_MODE_DEFAULT);
+            // Keep GRAYSCALE consistently to avoid ClearType <-> Grayscale sharpness flash when scroll settles.
+            rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             active = true;
         }
     }

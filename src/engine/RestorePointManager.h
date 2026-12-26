@@ -48,6 +48,7 @@ public:
 
     static RestorePointOpResult RepairVssPipelineSync();
     static RestorePointOpResult AutoRepairVssSync();
+    static bool EnableSystemRestoreCSync(const std::string& actionId);
     static std::vector<RestorePointEntry> ListRestorePointsSync();
     static RestorePointOpResult CreateRestorePointSync(const std::wstring& customName = L"");
     static RestorePointOpResult RestoreToSequenceSync(uint32_t sequenceNumber);

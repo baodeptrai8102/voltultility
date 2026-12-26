@@ -14,6 +14,7 @@
 #include "engine/TweakTypes.h"
 #include "ui/SmoothScrollController.h"
 #include "views/AppManagerSubView.h"
+#include "views/AppOptimizerSubView.h"
 #include "views/CleanerSubView.h"
 #include "views/DriverBackupSubView.h"
 #include "views/DuplicateFinderSubView.h"
@@ -33,7 +34,7 @@ namespace volt {
 
 class TweaksView final : public ViewBase {
 public:
-    static constexpr int kSidebarCount                = 19;
+    static constexpr int kSidebarCount                = 20;
     static constexpr int kSidebarHyperCoreIndex       = 0;
     static constexpr int kSidebarOverviewIndex        = 1;
     static constexpr int kSidebarHardwareIndex        = 2;
@@ -53,6 +54,7 @@ public:
     static constexpr int kSidebarGameConfigIndex      = 16;
     static constexpr int kSidebarHealthIndex          = 17;
     static constexpr int kSidebarInventoryIndex       = 18;
+    static constexpr int kSidebarAppOptimizerIndex    = 19;
 
     TweaksView();
     ~TweaksView() override;
@@ -147,6 +149,7 @@ public:
     GameConfigSubView& GameConfigView() noexcept { return gameConfigSubView_; }
     HealthCheckSubView& HealthCheckView() noexcept { return healthCheckSubView_; }
     InventorySubView& InventoryView() noexcept { return inventorySubView_; }
+    AppOptimizerSubView& AppOptimizerView() noexcept { return appOptimizerSubView_; }
     bool IsInventoryFullscreenOverlayActive() const noexcept;
     void CloseInventoryFullscreenOverlay() noexcept;
     void RenderInventoryFullscreenOverlay(const UiResources& ui, const D2D1_RECT_F& fullBounds) const;
@@ -193,6 +196,7 @@ private:
         NewOnlyFilterBtn,
         MarkAllNewSeenBtn,
         WifiApplyNowBtn,
+        OpenWinSecBtn,
         CardBody,
         CardRiskPill,
         CardToggle,
@@ -234,6 +238,11 @@ private:
         IDWriteTextLayout* descLayout = nullptr;
         float titleMaxW = 0.0f;
         float descMaxW = 0.0f;
+        float newChipW = 0.0f;
+        float rawTitleW = 0.0f;
+        float titleSpanW = 0.0f;
+        float badgePillW = -1.0f;
+        std::wstring badgePillText;
 
         CardTextLayoutEntry() noexcept = default;
         ~CardTextLayoutEntry() noexcept { Release(); }
@@ -241,7 +250,12 @@ private:
             : titleLayout(other.titleLayout),
               descLayout(other.descLayout),
               titleMaxW(other.titleMaxW),
-              descMaxW(other.descMaxW) {
+              descMaxW(other.descMaxW),
+              newChipW(other.newChipW),
+              rawTitleW(other.rawTitleW),
+              titleSpanW(other.titleSpanW),
+              badgePillW(other.badgePillW),
+              badgePillText(std::move(other.badgePillText)) {
             other.titleLayout = nullptr;
             other.descLayout = nullptr;
         }
@@ -252,6 +266,11 @@ private:
                 descLayout = other.descLayout;
                 titleMaxW = other.titleMaxW;
                 descMaxW = other.descMaxW;
+                newChipW = other.newChipW;
+                rawTitleW = other.rawTitleW;
+                titleSpanW = other.titleSpanW;
+                badgePillW = other.badgePillW;
+                badgePillText = std::move(other.badgePillText);
                 other.titleLayout = nullptr;
                 other.descLayout = nullptr;
             }
@@ -271,6 +290,11 @@ private:
             }
             titleMaxW = 0.0f;
             descMaxW = 0.0f;
+            newChipW = 0.0f;
+            rawTitleW = 0.0f;
+            titleSpanW = 0.0f;
+            badgePillW = -1.0f;
+            badgePillText.clear();
         }
     };
 
@@ -314,6 +338,8 @@ private:
         D2D1_RECT_F revertGroupBtn{};
         bool hasWifiApplyNowBtn = false;
         D2D1_RECT_F wifiApplyNowBtnRect{};
+        bool hasOpenWinSecBtn = false;
+        D2D1_RECT_F openWinSecBtnRect{};
 
         bool hasSubTabs = false;
         int subTabCount = 0;
@@ -433,6 +459,15 @@ private:
     void RenderNewFilterStrip(const UiResources& ui, const LayoutMetrics& m) const;
     void RenderSafetyNoticeBar(const UiResources& ui, const LayoutMetrics& m) const;
     void RenderCardGrid(const UiResources& ui, const LayoutMetrics& m) const;
+    void RenderCardGridRows(const UiResources& scrollUi,
+                            const LayoutMetrics& m,
+                            float originX,
+                            float originY,
+                            float viewTopY,
+                            float viewBottomY,
+                            ID2D1LinearGradientBrush* cardOnBr,
+                            ID2D1LinearGradientBrush* toggleOnBr,
+                            ID2D1LinearGradientBrush* toggleOnHoverBr) const;
     void RenderDnsPanel(const UiResources& ui, const LayoutMetrics& m) const;
     void RenderBottomFade(const UiResources& ui, const LayoutMetrics& m) const;
     void RenderScrollbar(const UiResources& ui, const LayoutMetrics& m) const;
@@ -570,6 +605,7 @@ private:
     DriverBackupSubView driverBackupSubView_;
     KeyRemapSubView keyRemapSubView_;
     AppManagerSubView appManagerSubView_;
+    AppOptimizerSubView appOptimizerSubView_;
     StartupSubView startupSubView_;
     PowerSubView powerSubView_;
     ShutdownSubView shutdownSubView_;

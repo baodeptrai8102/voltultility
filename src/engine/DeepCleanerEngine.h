@@ -9,7 +9,7 @@ namespace volt {
 enum class CleanCategoryGroup : int {
     WindowsSystem = 0,
     BrowsersAndApps = 1,
-    AccountData = 2
+    AppCache = 2
 };
 
 struct CleanItemSpec {

@@ -134,7 +134,7 @@ private:
     HitTarget pressed_{};
 
     // Cached device-dependent D2D brushes
-    ID2D1HwndRenderTarget* cachedRt_ = nullptr;
+    ID2D1RenderTarget* cachedRt_ = nullptr;
     ID2D1LinearGradientBrush* brModalBg_ = nullptr;
     ID2D1LinearGradientBrush* brIceBtn_ = nullptr;
     ID2D1LinearGradientBrush* brIceBtnHover_ = nullptr;

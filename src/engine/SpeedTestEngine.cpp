@@ -14,6 +14,7 @@
 
 #include "core/BackupManager.h"
 #include "core/Win32Guards.h"
+#include "core/WinCompat.h"
 
 #include <algorithm>
 #include <array>
@@ -865,6 +866,7 @@ bool SpeedTestEngine::RunMetaAndPingPhase(
                 0));
         }
         if (raw) {
+            (void)compat::EnableWinHttpTls12Safe(raw.Get());
             ::WinHttpSetTimeouts(raw.Get(), 5000, 5000, 6000, 6000);
         }
         return ScopedHInternet(this, raw.Release(), phaseTag);
@@ -1125,6 +1127,7 @@ bool SpeedTestEngine::RunDownloadPhase(
                     0));
             }
             if (rawSession) {
+                (void)compat::EnableWinHttpTls12Safe(rawSession.Get());
                 ::WinHttpSetTimeouts(rawSession.Get(), 4000, 4000, 5000, 5000);
             }
             ScopedHInternet hSess(this, rawSession.Release(), 2);
@@ -1295,6 +1298,7 @@ bool SpeedTestEngine::RunUploadPhase(
             0));
     }
     if (rawSession) {
+        (void)compat::EnableWinHttpTls12Safe(rawSession.Get());
         ::WinHttpSetTimeouts(rawSession.Get(), 4000, 4000, 5000, 5000);
     }
     ScopedHInternet hSess(this, rawSession.Release(), 3);

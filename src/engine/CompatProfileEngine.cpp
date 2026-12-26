@@ -535,6 +535,14 @@ void FinalizeRecommendations(CompatProfile& prof) {
         return;
     }
 
+    if (prof.osMajor < 10u || prof.ramTotalGB <= 4.5 ||
+        (prof.logicalThreads > 0u && prof.logicalThreads <= 4u)) {
+        prof.recommendedPreset = HyperCorePreset::LowSpecLegacy;
+        prof.recommendationSummaryVi =
+            L"Phát hiện Windows cũ hoặc máy cấu hình nhẹ — gợi ý chế độ Win 7–8 / Máy yếu an toàn.";
+        return;
+    }
+
     if (!prof.isLaptop && (prof.hasNvidiaGpu || prof.hasAmdGpu) && prof.ramTotalGB >= 15.0) {
         prof.recommendedPreset = HyperCorePreset::DesktopPc;
         prof.recommendationSummaryVi =
@@ -648,6 +656,7 @@ CompatProfile CompatProfileEngine::CaptureLiveProfileSync() {
     prof.isIntelCpu = (prof.cpuVendor == "GenuineIntel");
     prof.isAmdCpu = (prof.cpuVendor == "AuthenticAMD");
     prof.isHybridCpu = DynamicPriorityEngine::IsHybridCpuSupported();
+    prof.logicalThreads = ::GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
     EnumerateSupportedPowerGuids(prof.supportedPowerGuids);
 
     // 3. GPU Topology (DXGI, excluding WARP/software)
@@ -707,6 +716,20 @@ bool CompatProfileEngine::EvaluateTweakCompatibility(const TweakDef& def,
 
     if (prof.readOnlyDueToUnsupportedOs) {
         return fail(L"Hệ điều hành máy chủ hoặc ARM64 đang ở chế độ chỉ đọc an toàn");
+    }
+
+    if (prof.osBuild > 0u) {
+        if (def.minOsBuild > 0u && prof.osBuild < def.minOsBuild) {
+            if (outReason != nullptr) {
+                *outReason = (def.minOsBuild >= 10240u)
+                    ? L"Chỉ hỗ trợ Windows 10 / 11 trở lên"
+                    : L"Phiên bản Windows hiện tại quá cũ cho mục này";
+            }
+            return false;
+        }
+        if (def.maxOsBuild > 0u && prof.osBuild > def.maxOsBuild) {
+            return fail(L"Chỉ áp dụng cho Windows 7 / 8 / 8.1");
+        }
     }
 
     // Corporate Managed PC: never allow policy/security/boot/network-disruptive tweaks automatically
@@ -773,13 +796,27 @@ bool CompatProfileEngine::EvaluateTweakCompatibility(const TweakDef& def,
         return fail(L"Laptop hoặc máy dùng Wi-Fi khóa bảo vệ kết nối không dây");
     }
 
-    // OS Build gates (HAGS >= 19041, DirectX Global >= 22621)
+    // OS Build gates (Win10+ / HAGS >= 19041 / DirectX Global >= 22621)
     if (prof.osBuild > 0) {
         if (def.id == "hw_gpu_hags" && prof.osBuild < 19041U) {
             return fail(L"Cần Windows 10 2004 trở lên để hỗ trợ lập lịch phần cứng GPU");
         }
         if (def.id == "hw_gpu_dx_global_opt" && prof.osBuild < 22621U) {
             return fail(L"Cần Windows 11 22H2 trở lên cho tối ưu hiển thị DirectX toàn hệ thống");
+        }
+        if (prof.osBuild < 10240U) {
+            const std::string idLow = def.id;
+            if (idLow == "hw_ram_compression" || idLow == "adv_mmagent_all_off" ||
+                idLow.find("copilot") != std::string::npos || idLow.find("widgets") != std::string::npos ||
+                idLow.find("recall") != std::string::npos || idLow.find("gamebar") != std::string::npos ||
+                idLow.find("gamedvr") != std::string::npos || idLow.find("vbs") != std::string::npos ||
+                idLow.find("hvci") != std::string::npos || idLow.find("svchost") != std::string::npos ||
+                idLow.find("modern_standby") != std::string::npos || idLow.find("core_isolation") != std::string::npos) {
+                return fail(L"Tính năng chỉ có trên Windows 10 / 11");
+            }
+        }
+        if (prof.osBuild < 9200U && def.id.find("net_lan_") != std::string::npos) {
+            return fail(L"Cần Windows 8 / 10 / 11 để cấu hình adapter mạng qua PowerShell");
         }
     }
 

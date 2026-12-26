@@ -33,6 +33,7 @@
 #include <vector>
 
 #include "core/AppBrand.h"
+#include "core/WinCompat.h"
 #include "core/AppStateManager.h"
 #include "core/AppVersion.h"
 #include "core/AtomicFile.h"
@@ -118,6 +119,7 @@ struct ParsedCliArgs {
     bool         wave54HyperCoreTest = false;
     bool         waveUpdateFixTest   = false;
     bool         waveV33SelfTest     = false;
+    bool         relaunchElevated    = false;
     std::wstring openHyperCoreCapturePng;
     std::wstring captureWave53Dir;
     std::wstring captureWave54Dir;
@@ -128,6 +130,12 @@ struct ParsedCliArgs {
     int          captureOverrideDpi  = 0;
     std::wstring wave48MockBaseUrl;
     std::wstring updatedToVersion;
+    bool         cleanupOldUpdate  = false;
+    bool         applyUpdateMode   = false;
+    std::wstring applyNewExe;
+    std::wstring applyTargetExe;
+    std::wstring applyVersion;
+    uint32_t     applyParentPid    = 0;
 };
 
 ParsedCliArgs ParseCommandLineArgs() {
@@ -189,6 +197,8 @@ ParsedCliArgs ParseCommandLineArgs() {
             out.waveUpdateFixTest = true;
         } else if (low == L"--wave-v33-selftest") {
             out.waveV33SelfTest = true;
+        } else if (low == L"--relaunch-elevated") {
+            out.relaunchElevated = true;
         } else if (low.rfind(L"--capture-v33-views=", 0) == 0) {
             const std::wstring rawArg(argv[i]);
             const size_t eqPos = rawArg.find(L'=');
@@ -275,6 +285,23 @@ ParsedCliArgs ParseCommandLineArgs() {
             out.openHyperCoreCapturePng = argv[++i];
         } else if (low == L"--updated-to" && i + 1 < argc) {
             out.updatedToVersion = argv[++i];
+        } else if (low == L"--cleanup-old") {
+            out.cleanupOldUpdate = true;
+        } else if (low == L"--apply-update") {
+            out.applyUpdateMode = true;
+            if (i + 3 < argc) {
+                out.applyNewExe    = argv[++i];
+                out.applyTargetExe = argv[++i];
+                out.applyVersion   = argv[++i];
+                if (i + 1 < argc && argv[i + 1][0] != L'-') {
+                    wchar_t* endPtr = nullptr;
+                    const unsigned long parsedPid = std::wcstoul(argv[i + 1], &endPtr, 10);
+                    if (endPtr && *endPtr == L'\0' && parsedPid > 0UL) {
+                        out.applyParentPid = static_cast<uint32_t>(parsedPid);
+                        ++i;
+                    }
+                }
+            }
         }
     }
     ::LocalFree(argv);
@@ -2151,7 +2178,7 @@ bool RunWave52Stage1TestSync() {
         }
     }
 
-    // [5] TweakEngine Full 267-Tweak Audit (0 Stub / 0 Dup / 0 Whitelist Violations / 0 Exposed CLI)
+    // [5] TweakEngine Full 340-Tweak Audit (0 Stub / 0 Dup / 0 Whitelist Violations / 0 Exposed CLI)
     (void)volt::HardwareProfileDetector::Refresh();
     const auto hw = volt::HardwareProbe::CaptureSync();
     volt::TweakEngine engine;
@@ -2161,16 +2188,16 @@ bool RunWave52Stage1TestSync() {
     const std::string auditText = volt::ReadUtf8FileSafe(configDir + L"tweak_audit.log").value_or("");
 
     const int  totalTweaks      = engine.GetTotalCount();
-    const bool auditHas267      = (totalTweaks == 267) && (auditText.find("TotalTweaks = 267") != std::string::npos);
+    const bool auditHas340      = (totalTweaks == 340) && (auditText.find("TotalTweaks = 340") != std::string::npos);
     const bool auditZeroStub    = (auditText.find("StubTweaks = 0") != std::string::npos);
     const bool auditZeroDup     = (auditText.find("DuplicateIds = 0") != std::string::npos);
     const bool auditZeroWl      = (auditText.find("SafetyWhitelistViolations = 0") != std::string::npos);
     const bool auditZeroExposed = (auditText.find("ExposedCommandStringsInUI = 0") != std::string::npos);
     const bool step5TweakAuditOk =
-        auditWriteOk && auditHas267 && auditZeroStub && auditZeroDup && auditZeroWl && auditZeroExposed;
-    log << "[5] TweakEngine Audit (267): " << (step5TweakAuditOk ? "PASS" : "FAIL")
+        auditWriteOk && auditHas340 && auditZeroStub && auditZeroDup && auditZeroWl && auditZeroExposed;
+    log << "[5] TweakEngine Audit (340): " << (step5TweakAuditOk ? "PASS" : "FAIL")
         << " (TotalTweaks=" << totalTweaks
-        << ", has267=" << (auditHas267 ? "1" : "0")
+        << ", has340=" << (auditHas340 ? "1" : "0")
         << ", stub0=" << (auditZeroStub ? "1" : "0")
         << ", dup0=" << (auditZeroDup ? "1" : "0")
         << ", wl0=" << (auditZeroWl ? "1" : "0")
@@ -3112,15 +3139,15 @@ bool RunWave52FinalTestSync() {
         << ", txtPath=" << WideToUtf8(keptTxtPath) << ")\n";
 
     // ------------------------------------------------------------------------
-    // [Gate 6] Refresh config\tweak_audit.log (267/0/0/0/0) + Clean State + Write config\wave52_audit.log
+    // [Gate 6] Refresh config\tweak_audit.log (340/0/0/0/0) + Clean State + Write config\wave52_audit.log
     // ------------------------------------------------------------------------
     (void)engine.VerifyAllStatesFast();
     const bool tweakAuditWriteOk = engine.WriteAuditLog();
     const std::string tweakAuditTxt = volt::ReadUtf8FileSafe(configDir + L"tweak_audit.log").value_or("");
-    const bool tweakAudit267Ok =
+    const bool tweakAudit340Ok =
         tweakAuditWriteOk &&
-        (engine.GetTotalCount() == 267) &&
-        (tweakAuditTxt.find("TotalTweaks = 267") != std::string::npos) &&
+        (engine.GetTotalCount() == 340) &&
+        (tweakAuditTxt.find("TotalTweaks = 340") != std::string::npos) &&
         (tweakAuditTxt.find("StubTweaks = 0") != std::string::npos) &&
         (tweakAuditTxt.find("DuplicateIds = 0") != std::string::npos) &&
         (tweakAuditTxt.find("SafetyWhitelistViolations = 0") != std::string::npos) &&
@@ -3132,11 +3159,11 @@ bool RunWave52FinalTestSync() {
     orch.ReleaseTimer05MsLease("protools");
     const bool cleanStateOk = !orch.IsTimer05MsHeldByAny();
 
-    const bool gate6AuditCleanOk = tweakAudit267Ok && cleanStateOk;
-    log << "[Gate 6] TweakEngine Audit (267/0/0/0/0) + Clean System State: "
+    const bool gate6AuditCleanOk = tweakAudit340Ok && cleanStateOk;
+    log << "[Gate 6] TweakEngine Audit (340/0/0/0/0) + Clean System State: "
         << (gate6AuditCleanOk ? "PASS" : "FAIL")
         << " (total=" << engine.GetTotalCount()
-        << ", audit267=" << (tweakAudit267Ok ? "1" : "0")
+        << ", audit340=" << (tweakAudit340Ok ? "1" : "0")
         << ", timer05MsHeld=" << (orch.IsTimer05MsHeldByAny() ? "1" : "0") << ")\n";
 
     const bool overallPass =
@@ -3283,14 +3310,14 @@ bool RunWave53PartATestSync() {
         << ", bogusGuids=" << (hasBogusGuid ? "1" : "0") << ")\n";
 
     // ------------------------------------------------------------------------
-    // [Gate 2] Catalog (274) + Fail-Safe SafeSet Invariant + RAM Gate + SystemResponsiveness=10
+    // [Gate 2] Catalog (340) + Fail-Safe SafeSet Invariant + RAM Gate + SystemResponsiveness=10
     // ------------------------------------------------------------------------
     const std::string auditTxt = volt::ReadUtf8FileSafe(configDir + L"tweak_audit.log").value_or("");
     const int totalTweaks = engine.GetTotalCount();
-    const bool audit274Ok =
+    const bool audit340Ok =
         auditWritten &&
-        (totalTweaks == 274) &&
-        (auditTxt.find("TotalTweaks = 274") != std::string::npos) &&
+        (totalTweaks == 340) &&
+        (auditTxt.find("TotalTweaks = 340") != std::string::npos) &&
         (auditTxt.find("StubTweaks = 0") != std::string::npos) &&
         (auditTxt.find("DuplicateIds = 0") != std::string::npos) &&
         (auditTxt.find("SafetyWhitelistViolations = 0") != std::string::npos) &&
@@ -3365,11 +3392,11 @@ bool RunWave53PartATestSync() {
         }
     }
 
-    const bool gate2CatalogOk = audit274Ok && ramPagingGateOk && sysRespIs10 && (safeSetViolations == 0);
-    log << "[Gate 2] Catalog (274) + SafeSet Invariant + RAM Gate + SysResp=10: "
+    const bool gate2CatalogOk = audit340Ok && ramPagingGateOk && sysRespIs10 && (safeSetViolations == 0);
+    log << "[Gate 2] Catalog (340) + SafeSet Invariant + RAM Gate + SysResp=10: "
         << (gate2CatalogOk ? "PASS" : "FAIL")
         << " (total=" << totalTweaks
-        << ", audit274=" << (audit274Ok ? "1" : "0")
+        << ", audit340=" << (audit340Ok ? "1" : "0")
         << ", ramPagingGate=" << (ramPagingGateOk ? "1" : "0")
         << ", sysResp10=" << (sysRespIs10 ? "1" : "0")
         << ", safeSetViolations=" << safeSetViolations << ")\n";
@@ -3991,7 +4018,7 @@ bool RunNewBadgeSelfTestSync() {
         << ", autoUpd3.2>3.1=" << (upd32_31 ? "1" : "0")
         << ", downgradePreserved=" << (downgradePreserved ? "1" : "0") << ")\n";
 
-    // (h) Baseline Coverage Unit Test (B1): all 274 tweaks vs GetBaseline267TweakIds()
+    // (h) Baseline Coverage Unit Test (B1): all 340 tweaks vs GetBaseline267TweakIds() (262 after 4 retired Defender IDs + adv_vbs_hvci)
     const auto baselineVec = volt::TweakEngine::GetBaseline267TweakIds();
     const std::unordered_set<std::string> baseline267(baselineVec.begin(), baselineVec.end());
     int foundBaseline = 0;
@@ -4013,9 +4040,9 @@ bool RunNewBadgeSelfTestSync() {
         }
     }
     const bool gateH =
-        (items.size() == 274u) &&
-        (baseline267.size() == 267u) &&
-        (foundBaseline == 267) &&
+        (items.size() == 340u) &&
+        (baseline267.size() == 262u) &&
+        (foundBaseline == 262) &&
         (baselineWrongVer == 0) &&
         (nonBaselineValid == 7) &&
         (nonBaselineInvalid == 0);
@@ -4851,7 +4878,57 @@ bool RunWaveV33SelfTestSync() {
         << ", buildChanged=" << (driftRep.windowsBuildChanged ? "1" : "0")
         << ", driftedCount=" << driftRep.driftedItemIds.size() << ")\n";
 
-    const bool overallPass = sdOk && perfOk && timerOk && driftOk;
+    // [5] Security opt-in helpers self-test (CFG bitmask + RFC-4180 CSV auditpol parser)
+    std::string secErr;
+    const bool secOk = volt::TweakEngine::RunSecurityHelpersSelfTest(secErr);
+    log << "[5] SecurityHelpers Self-Test: " << (secOk ? "PASS" : "FAIL");
+    if (!secOk && !secErr.empty()) {
+        log << " (" << secErr << ")";
+    }
+    log << "\n";
+
+    // [6] Mod 21 turbo_session.json round-trip (restores prior session state if any)
+    const auto priorSession = backup.LoadTurboSession();
+    volt::TurboSessionRecord testSess{};
+    testSess.active = true;
+    testSess.hasOrigSmartScreenWeb = true;
+    testSess.origSmartScreenWebExisted = false;
+    testSess.origSmartScreenWebVal = 1U;
+    testSess.pausedSecurityServices = {"wscsvc"};
+    bool mod21Ok = backup.SaveTurboSessionAtomic(testSess);
+    if (mod21Ok) {
+        const auto loaded = backup.LoadTurboSession();
+        mod21Ok = loaded.has_value() &&
+                  loaded->hasOrigSmartScreenWeb && !loaded->origSmartScreenWebExisted && loaded->origSmartScreenWebVal == 1U &&
+                  loaded->pausedSecurityServices.size() == 1 &&
+                  loaded->pausedSecurityServices[0] == "wscsvc";
+    }
+    if (priorSession.has_value()) {
+        (void)backup.SaveTurboSessionAtomic(*priorSession);
+    } else {
+        (void)backup.DeleteTurboSession();
+    }
+    log << "[6] Mod 21 TurboSession Round-Trip: " << (mod21Ok ? "PASS" : "FAIL") << "\n";
+
+    // [7] BinarySafety Self-Test (self-hash + Authenticode inspection)
+    bool safetyOk = false;
+    std::wstring selfExePath(MAX_PATH, L'\0');
+    const DWORD modLen = ::GetModuleFileNameW(nullptr, selfExePath.data(), MAX_PATH);
+    if (modLen > 0 && modLen < MAX_PATH) {
+        selfExePath.resize(modLen);
+        const volt::FileSafetyEntry entry =
+            volt::AutoUpdateEngine::InspectBinarySafetySync(selfExePath, L"SoraUtility.exe");
+        safetyOk = entry.exists &&
+                   entry.sha256Hex.size() == size_t{64} &&
+                   !entry.signatureStatusText.empty();
+        log << "[7] BinarySafety Self-Test: " << (safetyOk ? "PASS" : "FAIL")
+            << " (exists=" << (entry.exists ? "1" : "0")
+            << ", sha256Len=" << entry.sha256Hex.size() << ")\n";
+    } else {
+        log << "[7] BinarySafety Self-Test: FAIL (GetModuleFileNameW failed)\n";
+    }
+
+    const bool overallPass = sdOk && perfOk && timerOk && driftOk && secOk && mod21Ok && safetyOk;
     log << "WaveV33SelfTestOverall = " << (overallPass ? "PASS" : "FAIL") << "\n";
 
     std::wstring cfgDir = backup.GetConfigDir();
@@ -4878,10 +4955,29 @@ void ReleaseSingleInstanceMutex() noexcept {
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdShow) {
     (void)lpCmdLine;
 
-    // 1. PerMonitorV2 DPI awareness for razor-sharp Direct2D/DirectWrite text
-    ::SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    // 1. PerMonitorV2 DPI awareness with Win 8.1 / Win 7 fallback
+    volt::compat::EnablePerMonitorDpiAwareSafe();
 
     const ParsedCliArgs cli = ParseCommandLineArgs();
+
+    // 1a. Native Win32 auto-update applier mode (elevated fallback, zero .cmd/cmd.exe, exits before UI/mutex)
+    if (cli.applyUpdateMode) {
+        std::wstring applyErr;
+        const bool ok = volt::AutoUpdateEngine::PerformNativeApplyUpdateSync(
+            cli.applyNewExe,
+            cli.applyTargetExe,
+            WideToUtf8(cli.applyVersion),
+            cli.applyParentPid,
+            &applyErr);
+        if (!ok && !applyErr.empty()) {
+            volt::BackupManager::Instance().LogError(
+                "AutoUpdate",
+                "PerformNativeApplyUpdateSync(--apply-update)",
+                ERROR_GEN_FAILURE,
+                WideToUtf8(applyErr));
+        }
+        return ok ? 0 : 1;
+    }
 
     // 1b. Wave 45 headless Gate 5 self-test CLI handler (--wave45-selftest) before GUI startup
     if (cli.wave45SelfTest) {
@@ -5079,9 +5175,21 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
 
     if (!isCaptureCli) {
         const UINT wakeMsg = ::RegisterWindowMessageW(volt::kWakeMessageName);
-        gInstanceMutex.Reset(::CreateMutexW(nullptr, TRUE, volt::kSingleInstanceMutex));
-        if (::GetLastError() == ERROR_ALREADY_EXISTS) {
+        DWORD lastErr = ERROR_SUCCESS;
+        const ULONGLONG waitStart = ::GetTickCount64();
+        for (;;) {
+            gInstanceMutex.Reset(::CreateMutexW(nullptr, TRUE, volt::kSingleInstanceMutex));
+            lastErr = ::GetLastError();
+            if (lastErr != ERROR_ALREADY_EXISTS) {
+                break;
+            }
             gInstanceMutex.Reset();
+            if (!cli.relaunchElevated || (::GetTickCount64() - waitStart >= 5000ULL)) {
+                break;
+            }
+            ::Sleep(120);
+        }
+        if (lastErr == ERROR_ALREADY_EXISTS) {
             HWND existing = ::FindWindowW(volt::kMainWindowClass, nullptr);
             ::AllowSetForegroundWindow(ASFW_ANY);
             if (existing) {
@@ -5091,6 +5199,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nCmdSho
             }
             return 0;
         }
+    }
+
+    // 2b. Clean leftover .bak / .new.tmp / %TEMP%\VOLT_Update\ only after we own the single-instance mutex
+    if (!isCaptureCli && (cli.cleanupOldUpdate || !cli.updatedToVersion.empty())) {
+        volt::AutoUpdateEngine::CleanupOldUpdateFilesBestEffort();
     }
 
     // 3. Enable required startup privileges (SeDebug/Backup/Restore/IncreaseBasePriority)

@@ -11,24 +11,23 @@ namespace {
 constexpr float kPi = 3.14159265358979323846f;
 constexpr float kDegToRad = kPi / 180.0f;
 
-// Dial geometry constants (local coordinates around (0, 0))
-constexpr float kBezelRadius = 118.0f;
-constexpr float kDialRadius = 112.0f;
-constexpr float kTickOuterR = 105.0f;
-constexpr float kTickMajorInnerR = 96.0f;
-constexpr float kTickMinorInnerR = 99.5f;
-constexpr float kArcRadius = 88.0f;
-constexpr float kArcStrokeW = 7.5f;
-constexpr float kLabelRadius = 71.0f;
-constexpr float kDialStartDeg = 150.0f; // 8 o'clock
-constexpr float kDialSweepDeg = 240.0f; // CW through 12 o'clock (270 deg) to 4 o'clock (390/30 deg)
+// Large sleek semicircle (210 deg) gauge constants (local coordinates around pivot (0, 0))
+constexpr float kBezelRadius = 140.0f;
+constexpr float kTickOuterR = 134.0f;
+constexpr float kTickMajorInnerR = 126.0f;
+constexpr float kTickMinorInnerR = 129.5f;
+constexpr float kArcRadius = 116.0f;
+constexpr float kArcStrokeW = 10.5f;
+constexpr float kLabelRadius = 96.0f;
+constexpr float kDialStartDeg = 165.0f; // Wide 210 deg arc: lower-left -> 12 o'clock -> lower-right
+constexpr float kDialSweepDeg = 210.0f;
 
-constexpr std::array<double, 9> kScaleStops = {
-    0.0, 5.0, 10.0, 50.0, 100.0, 250.0, 500.0, 750.0, 1000.0
+constexpr std::array<double, 7> kScaleStops = {
+    0.0, 10.0, 50.0, 100.0, 250.0, 500.0, 1000.0
 };
 
-constexpr std::array<const wchar_t*, 9> kScaleLabels = {
-    L"0", L"5", L"10", L"50", L"100", L"250", L"500", L"750", L"1000"
+constexpr std::array<const wchar_t*, 7> kScaleLabels = {
+    L"0", L"10", L"50", L"100", L"250", L"500", L"1000"
 };
 
 // Spring-damper physics constants (60 FPS smooth supercar needle)
@@ -62,14 +61,6 @@ void ApplyEllipsisTrimming(IDWriteFactory* dw,
 D2D1_POINT_2F PolarPoint(float radius, float angleDeg) noexcept {
     const float rad = angleDeg * kDegToRad;
     return D2D1::Point2F(std::cos(rad) * radius, std::sin(rad) * radius);
-}
-
-D2D1_COLOR_F SamplePlasmaArcColor(float t) noexcept {
-    const float k = (std::clamp)(t, 0.0f, 1.0f);
-    if (k <= 0.5f) {
-        return Theme::LerpColor(Theme::ST32_ARC_S0, Theme::ST32_ARC_S1, k * 2.0f);
-    }
-    return Theme::LerpColor(Theme::ST32_ARC_S1, Theme::ST32_ARC_S2, (k - 0.5f) * 2.0f);
 }
 
 ID2D1PathGeometry* BuildArcGeometry(ID2D1Factory* factory,
@@ -636,11 +627,12 @@ SpeedTestSubView::LayoutMetrics SpeedTestSubView::ComputeLayout(const D2D1_RECT_
     const float dialAreaH = (std::max)(160.0f, dialAreaBot - dialAreaTop);
     m.dialCenter = D2D1::Point2F(
         (m.leftCardRect.left + m.leftCardRect.right) * 0.5f,
-        (dialAreaTop + dialAreaBot) * 0.5f + 2.0f);
+        dialAreaTop + dialAreaH * 0.62f);
 
-    const float neededDiameter = (kBezelRadius + 8.0f) * 2.0f;
-    const float fitScale = (std::min)(dialAreaW / neededDiameter, dialAreaH / neededDiameter);
-    m.dialScale = (std::clamp)(fitScale, 0.72f, 1.0f);
+    const float neededW = (kBezelRadius + 8.0f) * 2.0f;
+    const float neededH = kBezelRadius + 64.0f;
+    const float fitScale = (std::min)(dialAreaW / neededW, dialAreaH / neededH);
+    m.dialScale = (std::clamp)(fitScale, 0.72f, 1.18f);
 
     // Right Card: 2x2 Big Metric Cards + Section Heading + 2x2 Star Rating Cards
     constexpr float kRightPad = 16.0f;
@@ -727,10 +719,10 @@ void SpeedTestSubView::EnsureFactoryResources(const UiResources& ui) noexcept {
             ID2D1GeometrySink* majorSink = nullptr;
             if (SUCCEEDED(minorGeo->Open(&minorSink)) && minorSink &&
                 SUCCEEDED(majorGeo->Open(&majorSink)) && majorSink) {
-                constexpr int kTotalIntervals = 64; // 8 major intervals * 8 subdivisions = 65 ticks
+                constexpr int kTotalIntervals = 60; // 6 major intervals * 10 subdivisions
                 for (int i = 0; i <= kTotalIntervals; ++i) {
                     const float deg = kDialStartDeg + (kDialSweepDeg * static_cast<float>(i)) / static_cast<float>(kTotalIntervals);
-                    const bool isMajor = ((i % 8) == 0);
+                    const bool isMajor = ((i % 10) == 0);
                     const D2D1_POINT_2F pIn = PolarPoint(isMajor ? kTickMajorInnerR : kTickMinorInnerR, deg);
                     const D2D1_POINT_2F pOut = PolarPoint(kTickOuterR, deg);
                     ID2D1GeometrySink* s = isMajor ? majorSink : minorSink;
@@ -766,9 +758,9 @@ void SpeedTestSubView::EnsureFactoryResources(const UiResources& ui) noexcept {
             ui.factory, kArcRadius, a0, (std::min)(kDialStartDeg + kDialSweepDeg, a1));
     }
 
-    // 4. Pre-baked Supercar Needle geometries (pointing along +X at 0 deg) & 5-point Star
-    needleGlowGeo_ = BuildNeedleGeometry(ui.factory, 82.0f, -15.0f, 3.8f, 1.8f);
-    needleCoreGeo_ = BuildNeedleGeometry(ui.factory, 84.5f, -13.5f, 2.2f, 1.1f);
+    // 4. Pre-baked sleek slim needle (pointing along +X at 0 deg) & 5-point Star
+    needleGlowGeo_ = BuildNeedleGeometry(ui.factory, 102.0f, -14.0f, 3.2f, 1.2f);
+    needleCoreGeo_ = BuildNeedleGeometry(ui.factory, 106.0f, -12.0f, 1.8f, 0.8f);
     starGeo_ = BuildStarGeometry(ui.factory, 7.2f, 3.1f);
 
     // 5. Cached DirectWrite Text Formats (ZERO per-frame creation!)
@@ -804,26 +796,6 @@ void SpeedTestSubView::EnsureDeviceResources(ID2D1RenderTarget* rt) noexcept {
         return;
     }
 
-    brBezel_ = CreateLinearBrush2(rt, Theme::ST32_BEZEL_S0, Theme::ST32_BEZEL_S1);
-
-    // Radial gradient for Obsidian-Carbon dial disk
-    {
-        const D2D1_GRADIENT_STOP stops[2] = {
-            {0.0f, Theme::ST32_DIAL_BG_CENTER},
-            {1.0f, Theme::ST32_DIAL_BG_EDGE}
-        };
-        ID2D1GradientStopCollection* col = nullptr;
-        if (SUCCEEDED(rt->CreateGradientStopCollection(stops, 2, &col)) && col) {
-            const D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES props = D2D1::RadialGradientBrushProperties(
-                D2D1::Point2F(0.0f, -14.0f),
-                D2D1::Point2F(0.0f, -10.0f),
-                kDialRadius,
-                kDialRadius);
-            rt->CreateRadialGradientBrush(props, col, &brDialDisk_);
-            col->Release();
-        }
-    }
-
     brProgressFill_ = CreateLinearBrush3(rt, Theme::ST32_ARC_S0, Theme::ST32_ARC_S1, Theme::ST32_ARC_S2);
     brProgressShimmer_ = CreateLinearBrush3(
         rt,
@@ -841,8 +813,6 @@ void SpeedTestSubView::EnsureDeviceResources(ID2D1RenderTarget* rt) noexcept {
 }
 
 void SpeedTestSubView::ReleaseDeviceResources() noexcept {
-    SafeRelease(brBezel_);
-    SafeRelease(brDialDisk_);
     SafeRelease(brProgressFill_);
     SafeRelease(brProgressShimmer_);
     SafeRelease(brCtaNormal_);
@@ -1084,6 +1054,7 @@ void SpeedTestSubView::RenderDial(const UiResources& ui, const LayoutMetrics& m)
         return;
     }
 
+    const auto& pal = Theme::GetActiveTheme();
     D2D1_MATRIX_3X2_F savedTransform{};
     ui.rt->GetTransform(&savedTransform);
 
@@ -1092,41 +1063,22 @@ void SpeedTestSubView::RenderDial(const UiResources& ui, const LayoutMetrics& m)
         D2D1::Matrix3x2F::Translation(m.dialCenter.x, m.dialCenter.y);
     ui.rt->SetTransform(dialTransform * savedTransform);
 
-    // 1. Subtle elevation halo + Outer CNC Brushed Aluminum Bezel (r = 118px)
-    draw::FillCircle(ui, 0.0f, 3.0f, kBezelRadius + 3.0f, Theme::TURBO_ELEV_SHADOW_1);
-    if (brBezel_) {
-        brBezel_->SetStartPoint(D2D1::Point2F(-kBezelRadius * 0.7f, -kBezelRadius * 0.7f));
-        brBezel_->SetEndPoint(D2D1::Point2F(kBezelRadius * 0.7f, kBezelRadius * 0.7f));
-        brBezel_->SetOpacity(op);
-        ui.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(0.0f, 0.0f), kBezelRadius, kBezelRadius), brBezel_);
-    } else {
-        draw::FillCircle(ui, 0.0f, 0.0f, kBezelRadius, Theme::ST32_BEZEL_S1);
-    }
-    draw::DrawCircle(ui, 0.0f, 0.0f, kBezelRadius - 0.5f, Theme::BORDER_DEFAULT, 1.0f);
-
-    // 2. Deep Obsidian-Carbon Cockpit Disk (r = 112px)
-    if (brDialDisk_) {
-        brDialDisk_->SetOpacity(op);
-        ui.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(0.0f, 0.0f), kDialRadius, kDialRadius), brDialDisk_);
-    } else {
-        draw::FillCircle(ui, 0.0f, 0.0f, kDialRadius, Theme::ST32_DIAL_BG_EDGE);
-    }
-    draw::DrawCircle(ui, 0.0f, 0.0f, kDialRadius - 0.5f, Theme::ST32_DIAL_TRACK, 1.0f);
-
-    // 3. Pre-baked 65 Precision Speed Ticks
+    // 1. Clean open semicircle ticks (theme-aware — zero heavy dark disk!)
     if (minorTicksGeo_) {
-        ui.brush->SetColor(draw::ApplyContentAlpha(ui, Theme::ST32_DIAL_TICK_MINOR));
-        ui.rt->DrawGeometry(minorTicksGeo_, ui.brush, 1.05f, flatStroke_);
+        ui.brush->SetColor(draw::ApplyContentAlpha(ui, Theme::BORDER_DEFAULT));
+        ui.rt->DrawGeometry(minorTicksGeo_, ui.brush, 1.0f, flatStroke_);
     }
     if (majorTicksGeo_) {
-        ui.brush->SetColor(draw::ApplyContentAlpha(ui, Theme::ST32_DIAL_TICK_MAJOR));
+        ui.brush->SetColor(draw::ApplyContentAlpha(ui, Theme::BORDER_ACTIVE));
         ui.rt->DrawGeometry(majorTicksGeo_, ui.brush, 1.75f, flatStroke_);
     }
 
-    // 4. Dynamic Plasma Speed Arc (r = 88px, 7.5px round cap)
+    // 2. Wide smooth semicircle track + Theme accent -> cyan gradient progress arc
     if (arcTrackGeo_) {
-        ui.brush->SetColor(draw::ApplyContentAlpha(ui, Theme::ST32_DIAL_TRACK));
+        ui.brush->SetColor(draw::ApplyContentAlpha(ui, Theme::BG_SURFACE_SUBTLE));
         ui.rt->DrawGeometry(arcTrackGeo_, ui.brush, kArcStrokeW, roundStroke_);
+        ui.brush->SetColor(draw::ApplyContentAlpha(ui, pal.cardBorder));
+        ui.rt->DrawGeometry(arcTrackGeo_, ui.brush, 1.0f, roundStroke_);
     }
 
     const float clampedNorm = (std::clamp)(needleNorm_, 0.0f, 1.0f);
@@ -1139,48 +1091,68 @@ void SpeedTestSubView::RenderDial(const UiResources& ui, const LayoutMetrics& m)
                 continue;
             }
             const float t = (static_cast<float>(i) + 0.5f) / static_cast<float>(kArcSegments);
-            const D2D1_COLOR_F segCol = SamplePlasmaArcColor(t);
+            const D2D1_COLOR_F segCol = Theme::LerpColor(pal.accent, Theme::BRAND_LOGO_END, t);
             ui.brush->SetColor(draw::ApplyContentAlpha(ui, segCol));
             ui.rt->DrawGeometry(arcSegGeos_[i], ui.brush, kArcStrokeW, roundStroke_);
         }
 
-        // Leading glowing tip dot at exact live needle angle
         const float tipDeg = kDialStartDeg + kDialSweepDeg * clampedNorm;
         const D2D1_POINT_2F tipPt = PolarPoint(kArcRadius, tipDeg);
-        const D2D1_COLOR_F tipCol = SamplePlasmaArcColor(clampedNorm);
-        draw::FillCircle(ui, tipPt.x, tipPt.y, 6.2f, Theme::WithAlpha(tipCol, 0.34f));
-        draw::FillCircle(ui, tipPt.x, tipPt.y, 3.2f, Theme::ST32_NEEDLE_CORE);
+        const D2D1_COLOR_F tipCol = Theme::LerpColor(pal.accent, Theme::BRAND_LOGO_END, clampedNorm);
+        draw::FillCircle(ui, tipPt.x, tipPt.y, 7.2f, Theme::WithAlpha(tipCol, 0.28f));
+        draw::FillCircle(ui, tipPt.x, tipPt.y, 3.8f, Theme::BG_CARD_TOP);
     }
 
-    // 5. 9 Piecewise-Logarithmic Numeric Scale Labels (0..1000)
+    // 3. 7 evenly spaced scale labels (0 | 10 | 50 | 100 | 250 | 500 | 1000)
     IDWriteTextFormat* scaleFmt = fontDialScale_ ? fontDialScale_ : ui.fontBadge;
     constexpr size_t kIntervals = kScaleStopCount - 1u;
     for (size_t i = 0; i < kScaleStopCount; ++i) {
         const float u = static_cast<float>(i) / static_cast<float>(kIntervals);
         const float deg = kDialStartDeg + kDialSweepDeg * u;
-        const float rLab = (i == 0u || i == kIntervals) ? (kLabelRadius + 2.0f) : kLabelRadius;
-        const D2D1_POINT_2F p = PolarPoint(rLab, deg);
-        const D2D1_RECT_F lr = D2D1::RectF(p.x - 16.0f, p.y - 7.5f, p.x + 16.0f, p.y + 7.5f);
+        const D2D1_POINT_2F p = PolarPoint(kLabelRadius, deg);
+        const D2D1_RECT_F lr = D2D1::RectF(p.x - 18.0f, p.y - 8.0f, p.x + 18.0f, p.y + 8.0f);
         const bool passed = (clampedNorm + 0.004f >= u) && (clampedNorm > 0.002f);
         draw::DrawTextClipped(
             ui,
             kScaleLabels[i],
             scaleFmt,
             lr,
-            passed ? Theme::ST32_NEEDLE_CORE : Theme::ST32_DIAL_LABEL,
+            passed ? pal.accentText : Theme::TEXT_SECONDARY,
             DWRITE_TEXT_ALIGNMENT_CENTER,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     }
 
-    // 6. Digital Readout inside Bottom 120-deg Cockpit Opening
+    // 4. Slim theme-aware needle + crisp center hub
+    {
+        const float needleDeg = kDialStartDeg + kDialSweepDeg * clampedNorm;
+        const D2D1_MATRIX_3X2_F needleTransform =
+            D2D1::Matrix3x2F::Rotation(needleDeg) * dialTransform;
+        ui.rt->SetTransform(needleTransform * savedTransform);
+
+        if (needleGlowGeo_) {
+            ui.brush->SetColor(draw::ApplyContentAlpha(ui, Theme::WithAlpha(pal.accent, 0.25f)));
+            ui.rt->FillGeometry(needleGlowGeo_, ui.brush);
+        }
+        if (needleCoreGeo_) {
+            ui.brush->SetColor(draw::ApplyContentAlpha(ui, pal.accent));
+            ui.rt->FillGeometry(needleCoreGeo_, ui.brush);
+        }
+
+        ui.rt->SetTransform(dialTransform * savedTransform);
+        draw::FillCircle(ui, 0.0f, 0.0f, 9.5f, Theme::BG_CARD_TOP);
+        draw::DrawCircle(ui, 0.0f, 0.0f, 9.5f, pal.accent, 2.0f);
+        draw::FillCircle(ui, 0.0f, 0.0f, 3.6f, pal.accent);
+    }
+
+    // 5. Large crisp Digital Readout centered inside the open lower cavity of the semicircle
     {
         const std::wstring speedStr = FormatTwoDecimals(displayedMbps_);
         draw::DrawTextClipped(
             ui,
             speedStr,
             fontDialHero_ ? fontDialHero_ : ui.fontHeroNum,
-            D2D1::RectF(-56.0f, 39.0f, 56.0f, 71.0f),
-            Theme::ST32_NEEDLE_CORE,
+            D2D1::RectF(-82.0f, 18.0f, 82.0f, 52.0f),
+            Theme::TEXT_PRIMARY,
             DWRITE_TEXT_ALIGNMENT_CENTER,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
@@ -1188,8 +1160,8 @@ void SpeedTestSubView::RenderDial(const UiResources& ui, const LayoutMetrics& m)
             ui,
             L"Mbps",
             fontDialUnit_ ? fontDialUnit_ : ui.fontBadge,
-            D2D1::RectF(-40.0f, 69.0f, 40.0f, 84.0f),
-            Theme::ST32_NEEDLE_GLOW,
+            D2D1::RectF(-44.0f, 49.0f, 44.0f, 66.0f),
+            pal.accentText,
             DWRITE_TEXT_ALIGNMENT_CENTER,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
@@ -1198,7 +1170,7 @@ void SpeedTestSubView::RenderDial(const UiResources& ui, const LayoutMetrics& m)
             case SpeedTestPhase::MetaPing:  phaseCaption = L"DNS & Ping"; break;
             case SpeedTestPhase::Download:  phaseCaption = L"Tải xuống"; break;
             case SpeedTestPhase::Upload:    phaseCaption = L"Tải lên"; break;
-            case SpeedTestPhase::Completed: phaseCaption = L"Tải xuống"; break;
+            case SpeedTestPhase::Completed: phaseCaption = L"Hoàn tất"; break;
             case SpeedTestPhase::Cancelled: phaseCaption = L"Đã dừng"; break;
             case SpeedTestPhase::Failed:    phaseCaption = L"Lỗi kết nối"; break;
             case SpeedTestPhase::Idle:
@@ -1208,34 +1180,10 @@ void SpeedTestSubView::RenderDial(const UiResources& ui, const LayoutMetrics& m)
             ui,
             phaseCaption,
             fontMicroCaps_ ? fontMicroCaps_ : ui.fontBadge,
-            D2D1::RectF(-54.0f, 84.0f, 54.0f, 100.0f),
-            Theme::ST32_DIAL_LABEL,
+            D2D1::RectF(-68.0f, 65.0f, 68.0f, 82.0f),
+            Theme::TEXT_SECONDARY,
             DWRITE_TEXT_ALIGNMENT_CENTER,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-    }
-
-    // 7. 60 FPS Spring-Damper Supercar Needle + Machined Hub Cap
-    {
-        const float needleDeg = kDialStartDeg + kDialSweepDeg * clampedNorm;
-        const D2D1_MATRIX_3X2_F needleTransform =
-            D2D1::Matrix3x2F::Rotation(needleDeg) * dialTransform;
-        ui.rt->SetTransform(needleTransform * savedTransform);
-
-        if (needleGlowGeo_) {
-            ui.brush->SetColor(draw::ApplyContentAlpha(ui, Theme::WithAlpha(Theme::ST32_NEEDLE_GLOW, 0.42f)));
-            ui.rt->FillGeometry(needleGlowGeo_, ui.brush);
-        }
-        if (needleCoreGeo_) {
-            ui.brush->SetColor(draw::ApplyContentAlpha(ui, Theme::ST32_NEEDLE_CORE));
-            ui.rt->FillGeometry(needleCoreGeo_, ui.brush);
-        }
-
-        // Machined Center Hub Cap (drawn in dial space)
-        ui.rt->SetTransform(dialTransform * savedTransform);
-        draw::FillCircle(ui, 0.0f, 0.0f, 11.0f, Theme::ST32_BEZEL_S1);
-        draw::FillCircle(ui, 0.0f, 0.0f, 8.0f, Theme::ST32_DIAL_BG_EDGE);
-        draw::DrawCircle(ui, 0.0f, 0.0f, 8.0f, Theme::ST32_NEEDLE_GLOW, 1.2f);
-        draw::FillCircle(ui, 0.0f, 0.0f, 3.2f, Theme::ST32_NEEDLE_GLOW);
     }
 
     ui.rt->SetTransform(savedTransform);

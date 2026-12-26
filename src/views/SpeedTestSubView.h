@@ -42,8 +42,8 @@ public:
     void SetActiveDnsLabel(const std::wstring& dnsLabel);
     bool IsRunning() const noexcept;
 
-    // Piecewise-logarithmic scale mapper matching the 9 dial stops:
-    // [0, 5, 10, 50, 100, 250, 500, 750, 1000] Mbps -> [0.0 .. 1.0].
+    // Piecewise-logarithmic scale mapper matching the 7 dial stops:
+    // [0, 10, 50, 100, 250, 500, 1000] Mbps -> [0.0 .. 1.0].
     static float SpeedToNormalized(double mbps) noexcept;
 
     // ViewBase overrides
@@ -59,7 +59,7 @@ public:
 
 private:
     static constexpr size_t kArcSegments = 64u;
-    static constexpr size_t kScaleStopCount = 9u;
+    static constexpr size_t kScaleStopCount = 7u;
 
     enum class HitKind : int {
         None = 0,
@@ -154,8 +154,6 @@ private:
 
     // Device-dependent cached brushes (rebuilt cleanly on device loss)
     bool deviceResReady_ = false;
-    ID2D1LinearGradientBrush* brBezel_ = nullptr;
-    ID2D1RadialGradientBrush* brDialDisk_ = nullptr;
     ID2D1LinearGradientBrush* brProgressFill_ = nullptr;
     ID2D1LinearGradientBrush* brProgressShimmer_ = nullptr;
     ID2D1LinearGradientBrush* brCtaNormal_ = nullptr;

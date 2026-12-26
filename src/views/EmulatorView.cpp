@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <utility>
 
 #include "ui/IconRenderer.h"
@@ -39,9 +40,6 @@ constexpr float kDeepGridPadX = 16.0f;
 constexpr size_t kMaxSearchLen = 64u;
 constexpr size_t kMaxPortLen = 5u;
 
-constexpr std::wstring_view kCoreLockTooltip =
-    L"Bảo vệ khởi động: Thành phần cốt lõi Android/GMS/BlueStacks — đã khóa cứng để chống lỗi treo 99%";
-
 struct PillSpec {
     std::wstring_view label;
     float width;
@@ -56,8 +54,8 @@ constexpr std::array<PillSpec, 5> kAppFilterPills = {{
 }};
 
 constexpr std::array<PillSpec, 2> kSvcFilterPills = {{
-    {L"Cơ bản",   76.0f},
-    {L"Chi tiết", 78.0f}
+    {L"Theo ứng dụng",  112.0f},
+    {L"Tất cả dịch vụ", 112.0f}
 }};
 
 template <typename T>
@@ -191,49 +189,28 @@ void DrawSoftOkButton(const UiResources& ui,
         DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 }
 
-bool IsPackageBootOrCoreLocked(const AndroidPackageEntry& entry) noexcept {
+bool IsPackageSensitiveWarning(const AndroidPackageEntry& entry) noexcept {
     return entry.tier == AndroidPkgTier::CoreLocked ||
            EmulatorSafetyGuard::IsEmulatorBootProtected(entry.pkg);
 }
 
-bool IsServiceGroupBootLocked(const AndroidServiceGroup& grp) noexcept {
+bool IsServiceGroupSensitiveWarning(const AndroidServiceGroup& grp) noexcept {
     return grp.forceStopBlocked ||
            grp.disableGroupBlocked ||
            EmulatorSafetyGuard::IsEmulatorBootProtected(grp.packageName);
 }
 
-bool IsServiceItemBootLocked(const AndroidServiceEntry& svc) noexcept {
+bool IsServiceItemSensitiveWarning(const AndroidServiceEntry& svc) noexcept {
     return svc.coreProtected ||
            EmulatorSafetyGuard::IsEmulatorBootProtected(svc.packageName);
 }
 
-void DrawBootProtectedPill(const UiResources& ui,
-                           const D2D1_RECT_F& rect,
-                           bool hovered) noexcept {
-    draw::FillRoundRect(ui, rect, 8.0f, Theme::EMU_BOOT_LOCK_BG);
-    draw::DrawRoundRect(
-        ui, rect, 8.0f,
-        hovered ? Theme::EMU_BOOT_LOCK_TEXT : Theme::EMU_BOOT_LOCK_BORDER,
-        1.0f);
-    const float cy = (rect.top + rect.bottom) * 0.5f;
-    const D2D1_RECT_F iconR = D2D1::RectF(rect.left + 8.0f, cy - 6.0f, rect.left + 20.0f, cy + 6.0f);
-    icons::DrawShieldCheckMini(ui, iconR, Theme::EMU_BOOT_LOCK_TEXT);
-    draw::DrawTextClipped(
-        ui,
-        L"Bảo vệ khởi động",
-        ui.fontBadge,
-        D2D1::RectF(iconR.right + 4.0f, rect.top, rect.right - 6.0f, rect.bottom),
-        Theme::EMU_BOOT_LOCK_TEXT,
-        DWRITE_TEXT_ALIGNMENT_CENTER,
-        DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-}
-
 // Shared row button geometry helpers (ensuring HitTest and Render match 100%)
+// ALL rows are actionable (ZERO dead hard-locked pills!).
 struct AppRowButtons {
     D2D1_RECT_F btnDisable{};
     D2D1_RECT_F btnUninstall{};
     D2D1_RECT_F btnEnable{};
-    D2D1_RECT_F lockedPill{};
     float leftEdge = 0.0f;
 };
 
@@ -245,11 +222,7 @@ AppRowButtons ComputeAppRowButtons(const D2D1_RECT_F& rowR, const AndroidPackage
     const float bot = cy + btnH * 0.5f;
     const float right = rowR.right - 16.0f;
 
-    if (IsPackageBootOrCoreLocked(entry)) {
-        const float w = 138.0f;
-        b.lockedPill = D2D1::RectF(right - w, top, right, bot);
-        b.leftEdge = b.lockedPill.left - 12.0f;
-    } else if (!entry.enabled || entry.uninstalledForUser) {
+    if (!entry.enabled || entry.uninstalledForUser) {
         const float w = 78.0f;
         b.btnEnable = D2D1::RectF(right - w, top, right, bot);
         b.leftEdge = b.btnEnable.left - 12.0f;
@@ -267,12 +240,11 @@ AppRowButtons ComputeAppRowButtons(const D2D1_RECT_F& rowR, const AndroidPackage
 struct SvcGroupButtons {
     D2D1_RECT_F btnStop{};
     D2D1_RECT_F btnDisable{};
-    D2D1_RECT_F lockedPill{};
     D2D1_RECT_F btnChevron{};
     float leftEdge = 0.0f;
 };
 
-SvcGroupButtons ComputeSvcGroupButtons(const D2D1_RECT_F& rowR, bool bootLocked) noexcept {
+SvcGroupButtons ComputeSvcGroupButtons(const D2D1_RECT_F& rowR) noexcept {
     SvcGroupButtons b{};
     const float cy = (rowR.top + rowR.bottom) * 0.5f;
     const float btnH = 30.0f;
@@ -282,15 +254,9 @@ SvcGroupButtons ComputeSvcGroupButtons(const D2D1_RECT_F& rowR, bool bootLocked)
     const float gap = 6.0f;
 
     b.btnChevron = D2D1::RectF(right - 30.0f, top, right, bot);
-    if (bootLocked) {
-        const float lockW = 138.0f;
-        b.lockedPill = D2D1::RectF(b.btnChevron.left - gap - lockW, top, b.btnChevron.left - gap, bot);
-        b.leftEdge = b.lockedPill.left - 12.0f;
-    } else {
-        b.btnDisable = D2D1::RectF(b.btnChevron.left - gap - 56.0f, top, b.btnChevron.left - gap, bot);
-        b.btnStop = D2D1::RectF(b.btnDisable.left - gap - 62.0f, top, b.btnDisable.left - gap, bot);
-        b.leftEdge = b.btnStop.left - 12.0f;
-    }
+    b.btnDisable = D2D1::RectF(b.btnChevron.left - gap - 56.0f, top, b.btnChevron.left - gap, bot);
+    b.btnStop = D2D1::RectF(b.btnDisable.left - gap - 62.0f, top, b.btnDisable.left - gap, bot);
+    b.leftEdge = b.btnStop.left - 12.0f;
     return b;
 }
 
@@ -298,7 +264,6 @@ struct SvcItemButtons {
     D2D1_RECT_F btnStop{};
     D2D1_RECT_F btnDisable{};
     D2D1_RECT_F btnEnable{};
-    D2D1_RECT_F lockedPill{};
     float leftEdge = 0.0f;
 };
 
@@ -312,11 +277,7 @@ SvcItemButtons ComputeSvcItemButtons(const D2D1_RECT_F& rowR,
     const float bot = cy + btnH * 0.5f;
     const float right = rowR.right - 16.0f;
 
-    if (IsServiceItemBootLocked(svc)) {
-        const float w = compactChild ? 134.0f : 138.0f;
-        b.lockedPill = D2D1::RectF(right - w, top, right, bot);
-        b.leftEdge = b.lockedPill.left - 12.0f;
-    } else if (svc.disabled) {
+    if (svc.disabled) {
         const float w = compactChild ? 74.0f : 78.0f;
         b.btnEnable = D2D1::RectF(right - w, top, right, bot);
         b.leftEdge = b.btnEnable.left - 12.0f;
@@ -593,6 +554,9 @@ void EmulatorView::SetActiveMgmtTab(int idx) {
         if (hasLastBounds_) {
             SyncMaxScroll(lastBounds_);
         }
+        if (activeMgmtTab_ == 2 && !confLoaded_ && !busy_ && onReadConf_) {
+            onReadConf_(selectedBrand_, GetSelectedInstanceId());
+        }
     }
 }
 
@@ -732,12 +696,17 @@ void EmulatorView::SetOnFixStartup(std::function<void(EmulatorBrand, const std::
     onFixStartup_ = std::move(cb);
 }
 
+void EmulatorView::SetOnPurgeAndroidRam(std::function<void(EmulatorBrand, const std::wstring&, int)> cb) {
+    onPurgeAndroidRam_ = std::move(cb);
+}
+
 void EmulatorView::SetOnTogglePackage(
     std::function<void(EmulatorBrand,
                        const std::wstring&,
                        int,
                        const std::string&,
                        const std::wstring&,
+                       bool,
                        bool)> cb) {
     onTogglePackage_ = std::move(cb);
 }
@@ -748,6 +717,7 @@ void EmulatorView::SetOnUninstallPackage(
                        int,
                        const std::string&,
                        const std::wstring&,
+                       bool,
                        bool)> cb) {
     onUninstallPackage_ = std::move(cb);
 }
@@ -758,7 +728,8 @@ void EmulatorView::SetOnStopService(
                        int,
                        const std::string&,
                        const std::string&,
-                       const std::wstring&)> cb) {
+                       const std::wstring&,
+                       bool)> cb) {
     onStopService_ = std::move(cb);
 }
 
@@ -769,6 +740,7 @@ void EmulatorView::SetOnToggleService(
                        const std::string&,
                        const std::string&,
                        const std::wstring&,
+                       bool,
                        bool)> cb) {
     onToggleService_ = std::move(cb);
 }
@@ -779,7 +751,8 @@ void EmulatorView::SetOnStopServiceGroup(
                        int,
                        const std::string&,
                        const std::wstring&,
-                       std::vector<AndroidServiceEntry>)> cb) {
+                       std::vector<AndroidServiceEntry>,
+                       bool)> cb) {
     onStopServiceGroup_ = std::move(cb);
 }
 
@@ -789,7 +762,8 @@ void EmulatorView::SetOnDisableServiceGroup(
                        int,
                        const std::string&,
                        const std::wstring&,
-                       std::vector<AndroidServiceEntry>)> cb) {
+                       std::vector<AndroidServiceEntry>,
+                       bool)> cb) {
     onDisableServiceGroup_ = std::move(cb);
 }
 
@@ -808,6 +782,47 @@ void EmulatorView::SetOnConfirmForceRestart(
     onConfirmForceRestart_ = std::move(cb);
 }
 
+void EmulatorView::SetOnRunRecommended(
+    std::function<void(EmulatorBrand, const std::wstring&, int, std::vector<AndroidPackageEntry>)> cb) {
+    onRunRecommended_ = std::move(cb);
+}
+void EmulatorView::SetOnRestoreRecommended(
+    std::function<void(EmulatorBrand, const std::wstring&, int)> cb) {
+    onRestoreRecommended_ = std::move(cb);
+}
+void EmulatorView::SetOnSetPointerSpeed(
+    std::function<void(EmulatorBrand, const std::wstring&, int, int)> cb) {
+    onSetPointerSpeed_ = std::move(cb);
+}
+void EmulatorView::SetOnSetResDpiPreset(
+    std::function<void(EmulatorBrand, const std::wstring&, int, const std::wstring&, int)> cb) {
+    onSetResDpiPreset_ = std::move(cb);
+}
+void EmulatorView::SetOnRunMaintenance(
+    std::function<void(EmulatorBrand, const std::wstring&, int, bool)> cb) {
+    onRunMaintenance_ = std::move(cb);
+}
+void EmulatorView::SetOnSetStrictBgCap(
+    std::function<void(EmulatorBrand, const std::wstring&, int, int)> cb) {
+    onSetStrictBgCap_ = std::move(cb);
+}
+void EmulatorView::SetOnReadConf(
+    std::function<void(EmulatorBrand, const std::wstring&)> cb) {
+    onReadConf_ = std::move(cb);
+}
+void EmulatorView::SetOnApplyConf(
+    std::function<void(EmulatorBrand, const std::wstring&, bool, int, int, int, bool)> cb) {
+    onApplyConf_ = std::move(cb);
+}
+void EmulatorView::SetOnRestoreConfOrig(
+    std::function<void(EmulatorBrand, const std::wstring&)> cb) {
+    onRestoreConfOrig_ = std::move(cb);
+}
+void EmulatorView::SetBlueStacksConfSettings(const BlueStacksConfSettings& s) {
+    confState_ = s;
+    confLoaded_ = true;
+}
+
 bool EmulatorView::IsDeepTweakToggleable(const EmulatorDeepTweakItem& item) const noexcept {
     if (busy_ || IsItemPending("deep:" + item.id) || IsItemPending(item.id)) {
         return false;
@@ -815,7 +830,7 @@ bool EmulatorView::IsDeepTweakToggleable(const EmulatorDeepTweakItem& item) cons
     if (!item.supportedOnDevice) {
         return false;
     }
-    if (item.layer == EmuTweakLayer::AndroidAdb && !adbConnected_) {
+    if (item.layer != EmuTweakLayer::WindowsHost && !adbConnected_) {
         return false;
     }
     if (item.requiresRoot && !hasRoot_) {
@@ -1110,17 +1125,19 @@ EmulatorView::LayoutMetrics EmulatorView::ComputeLayout(const D2D1_RECT_F& bound
         const float ir = m.topCard.right - 14.0f;
         const float btnH = 34.0f;
         const float btnY = m.topCard.top + (58.0f - btnH) * 0.5f;
-        const float discW = 114.0f;
-        const float rescanW = 84.0f;
-        const float autoW = 138.0f;
-        const float fixW = 164.0f;
-        const float restW = 92.0f;
+        const float discW = 104.0f;
+        const float rescanW = 76.0f;
+        const float autoW = 122.0f;
+        const float fixW = 132.0f;
+        const float restW = 84.0f;
+        const float purgeW = 110.0f;
 
         m.disconnectBtn = D2D1::RectF(ir - discW, btnY, ir, btnY + btnH);
         m.connectBtn    = D2D1::RectF(m.disconnectBtn.left - btnGap - rescanW, btnY, m.disconnectBtn.left - btnGap, btnY + btnH);
         m.autoOptBtn    = D2D1::RectF(m.connectBtn.left - btnGap - autoW, btnY, m.connectBtn.left - btnGap, btnY + btnH);
         m.fixStartupBtn = D2D1::RectF(m.autoOptBtn.left - btnGap - fixW, btnY, m.autoOptBtn.left - btnGap, btnY + btnH);
         m.restoreBtn    = D2D1::RectF(m.fixStartupBtn.left - btnGap - restW, btnY, m.fixStartupBtn.left - btnGap, btnY + btnH);
+        m.purgeRamBtn   = D2D1::RectF(m.restoreBtn.left - btnGap - purgeW, btnY, m.restoreBtn.left - btnGap, btnY + btnH);
     }
 
     // 3. 3-Segment Management Card (HIDDEN 100% until ADB Connected!)
@@ -1136,9 +1153,9 @@ EmulatorView::LayoutMetrics EmulatorView::ComputeLayout(const D2D1_RECT_F& bound
         const float segH = 34.0f;
         const float segTop = m.mgmtTopBar.top + (kMgmtTopBarH - segH) * 0.5f;
         const float segPad = 3.0f;
-        const float segAppsW = 128.0f;
+        const float segAppsW = 132.0f;
         const float segSvcsW = 148.0f;
-        const float segDeepW = 132.0f;
+        const float segDeepW = 136.0f;
         const float segLeft = m.mgmtTopBar.left + 14.0f;
 
         m.segWrapRect = D2D1::RectF(
@@ -1262,13 +1279,24 @@ EmulatorView::LayoutMetrics EmulatorView::ComputeLayout(const D2D1_RECT_F& bound
 
             layoutSection(
                 EmuTweakLayer::AndroidAdb,
-                L"Tầng Android (ADB)",
-                adbConnected_
-                    ? (hasRoot_ ? L"ADB Đã kết nối • Root" : L"ADB Đã kết nối")
-                    : L"Cần kết nối ADB",
+                L"Tầng Android (ADB) — Khuyến nghị & Tùy chỉnh",
+                adbConnected_ ? L"ADB Đã kết nối • Sao lưu gốc" : L"Cần kết nối ADB",
                 adbConnected_);
 
-            rawListH = curY;
+            layoutSection(
+                EmuTweakLayer::ManualDeep,
+                L"Tự tắt / Tùy chỉnh sâu hơn (Sâu / Rủi ro — mặc định TẮT)",
+                L"Người dùng tự bật",
+                false);
+
+            layoutSection(
+                EmuTweakLayer::RootDeep,
+                L"Siêu sâu Root (tự mở khóa khi có Root)",
+                hasRoot_ ? L"Root sẵn sàng" : L"Cần Root",
+                hasRoot_);
+
+            m.deepPanelsTopY = curY;
+            rawListH = curY + 332.0f;
         } else if (activeMgmtTab_ == 0) {
             rawListH = static_cast<float>(filteredAppIndices_.size()) * kAppRowH;
         } else if (svcFilterIdx_ == 0) {
@@ -1312,7 +1340,8 @@ EmulatorView::LayoutMetrics EmulatorView::ComputeLayout(const D2D1_RECT_F& bound
         const float btnY = m.modalRect.bottom - 18.0f - btnH;
         const float confirmW = isRescue
                                    ? 156.0f
-                                   : ((activeModal_ == ModalKind::ConfirmRestore) ? 146.0f : 118.0f);
+                                   : ((activeModal_ == ModalKind::ConfirmRestore ||
+                                       activeModal_ == ModalKind::ConfirmSensitiveAction) ? 148.0f : 128.0f);
         const float cancelW = 92.0f;
         m.modalConfirmRect = D2D1::RectF(
             m.modalRect.right - 20.0f - confirmW,
@@ -1446,6 +1475,9 @@ EmulatorView::HitResult EmulatorView::HitTest(float x, float y, const LayoutMetr
         if (draw::PointInRect(x, y, m.restoreBtn)) {
             return {HitKind::BtnRestore, 0};
         }
+        if (draw::PointInRect(x, y, m.purgeRamBtn)) {
+            return {HitKind::BtnPurgeAndroidRam, 0};
+        }
         if (draw::PointInRect(x, y, m.fixStartupBtn)) {
             return {HitKind::BtnFixStartup, 0};
         }
@@ -1461,7 +1493,7 @@ EmulatorView::HitResult EmulatorView::HitTest(float x, float y, const LayoutMetr
         return {};
     }
 
-    // Management Card Top Bar (3 Segments: Apps | Services | Deep Tweaks)
+    // Management Card Top Bar (3 Segments: Ứng dụng | Dịch vụ nền | Tối ưu sâu)
     if (draw::PointInRect(x, y, m.segAppsRect)) {
         return {HitKind::SegApps, 0};
     }
@@ -1531,6 +1563,13 @@ EmulatorView::HitResult EmulatorView::HitTest(float x, float y, const LayoutMetr
                 return {}; // Non-clickable when Cần Root / Cần kết nối ADB / busy
             }
         }
+        if (!busy_) {
+            for (auto it = deepPanelHits_.rbegin(); it != deepPanelHits_.rend(); ++it) {
+                if (x >= it->rect.left && x <= it->rect.right && relY >= it->rect.top && relY <= it->rect.bottom) {
+                    return {it->kind, it->index};
+                }
+            }
+        }
         return {};
     }
 
@@ -1539,7 +1578,7 @@ EmulatorView::HitResult EmulatorView::HitTest(float x, float y, const LayoutMetr
     }
 
     if (activeMgmtTab_ == 0) {
-        // Ứng dụng list
+        // Ứng dụng list (ALL rows actionable; sensitive items open confirmation modal!)
         const size_t pos = static_cast<size_t>(relY / kAppRowH);
         if (pos >= filteredAppIndices_.size()) {
             return {};
@@ -1548,15 +1587,7 @@ EmulatorView::HitResult EmulatorView::HitTest(float x, float y, const LayoutMetr
         const D2D1_RECT_F rowR = D2D1::RectF(m.listViewport.left, top, m.listViewport.right, top + kAppRowH);
         const AndroidPackageEntry& entry = scan_.packages[filteredAppIndices_[pos]];
         const AppRowButtons b = ComputeAppRowButtons(rowR, entry);
-        const bool locked = busy_ || IsItemPending(entry.pkg);
-
-        if (IsPackageBootOrCoreLocked(entry)) {
-            if (draw::PointInRect(x, y, b.lockedPill)) {
-                return {HitKind::AppCoreLockBadge, static_cast<int>(pos)};
-            }
-            return {};
-        }
-        if (locked) {
+        if (busy_ || IsItemPending(entry.pkg)) {
             return {};
         }
         if (!entry.enabled || entry.uninstalledForUser) {
@@ -1575,7 +1606,7 @@ EmulatorView::HitResult EmulatorView::HitTest(float x, float y, const LayoutMetr
     }
 
     if (svcFilterIdx_ == 0) {
-        // Dịch vụ nền -> Cơ bản (expandable groups)
+        // Dịch vụ nền -> Theo ứng dụng (expandable groups — ALL actionable!)
         for (size_t i = 0; i < basicSvcRows_.size(); ++i) {
             const BasicSvcDisplayRow& row = basicSvcRows_[i];
             if (relY < row.yTop || relY >= row.yTop + row.height) {
@@ -1586,22 +1617,11 @@ EmulatorView::HitResult EmulatorView::HitTest(float x, float y, const LayoutMetr
 
             if (!row.isChild) {
                 const AndroidServiceGroup& grp = scan_.serviceGroups[row.groupIdx];
-                const bool bootLocked = IsServiceGroupBootLocked(grp);
-                const SvcGroupButtons b = ComputeSvcGroupButtons(rowR, bootLocked);
+                const SvcGroupButtons b = ComputeSvcGroupButtons(rowR);
                 const bool grpPending = busy_ || IsItemPending(GroupKey(grp.packageName)) || IsItemPending(grp.packageName);
 
                 if (draw::PointInRect(x, y, b.btnChevron)) {
                     return {HitKind::SvcGroupToggleExpand, static_cast<int>(i)};
-                }
-                if (bootLocked) {
-                    if (draw::PointInRect(x, y, b.lockedPill)) {
-                        return {HitKind::SvcGroupDisableLocked, static_cast<int>(i)};
-                    }
-                    // Clicking left side of parent row still expands read-only child view
-                    if (x < b.leftEdge) {
-                        return {HitKind::SvcGroupToggleExpand, static_cast<int>(i)};
-                    }
-                    return {};
                 }
                 if (!grpPending && draw::PointInRect(x, y, b.btnDisable)) {
                     return {HitKind::SvcGroupDisable, static_cast<int>(i)};
@@ -1618,13 +1638,6 @@ EmulatorView::HitResult EmulatorView::HitTest(float x, float y, const LayoutMetr
                 const SvcItemButtons b = ComputeSvcItemButtons(rowR, svc, true);
                 const bool svcPending = busy_ || IsItemPending(ServiceKey(svc.packageName, svc.fullClassName)) ||
                     IsItemPending(GroupKey(svc.packageName));
-
-                if (IsServiceItemBootLocked(svc)) {
-                    if (draw::PointInRect(x, y, b.lockedPill)) {
-                        return {HitKind::SvcChildCoreLocked, static_cast<int>(i)};
-                    }
-                    return {};
-                }
                 if (svcPending) {
                     return {};
                 }
@@ -1646,7 +1659,7 @@ EmulatorView::HitResult EmulatorView::HitTest(float x, float y, const LayoutMetr
         return {};
     }
 
-    // Dịch vụ nền -> Chi tiết (flat list)
+    // Dịch vụ nền -> Tất cả dịch vụ (flat list — ALL actionable!)
     const size_t pos = static_cast<size_t>(relY / kSvcAdvRowH);
     if (pos >= filteredAdvSvcIndices_.size()) {
         return {};
@@ -1657,13 +1670,6 @@ EmulatorView::HitResult EmulatorView::HitTest(float x, float y, const LayoutMetr
     const SvcItemButtons b = ComputeSvcItemButtons(rowR, svc, false);
     const bool svcPending = busy_ || IsItemPending(ServiceKey(svc.packageName, svc.fullClassName)) ||
         IsItemPending(GroupKey(svc.packageName));
-
-    if (IsServiceItemBootLocked(svc)) {
-        if (draw::PointInRect(x, y, b.lockedPill)) {
-            return {HitKind::SvcAdvCoreLocked, static_cast<int>(pos)};
-        }
-        return {};
-    }
     if (svcPending) {
         return {};
     }
@@ -1709,14 +1715,6 @@ void EmulatorView::Render(const UiResources& ui, const D2D1_RECT_F& bounds) {
 
     if (brandDropdownOpen_) {
         RenderBrandPopup(ui, m);
-    }
-
-    if (m.showMgmtCard && activeModal_ == ModalKind::None && !brandDropdownOpen_ &&
-        (hover_.kind == HitKind::AppCoreLockBadge ||
-         hover_.kind == HitKind::SvcGroupDisableLocked ||
-         hover_.kind == HitKind::SvcChildCoreLocked ||
-         hover_.kind == HitKind::SvcAdvCoreLocked)) {
-        RenderCoreLockTooltip(ui, bounds, m);
     }
 
     if (activeModal_ != ModalKind::None) {
@@ -1916,9 +1914,11 @@ void EmulatorView::RenderTopCard(const UiResources& ui, const LayoutMetrics& m) 
                                   L"  •  Cổng " + std::to_wstring(scan_.port);
     draw::DrawTextEllipsis(
         ui, connText, ui.fontBody,
-        D2D1::RectF(card.left + 30.0f, card.top, m.restoreBtn.left - 12.0f, card.bottom),
+        D2D1::RectF(card.left + 30.0f, card.top, m.purgeRamBtn.left - 10.0f, card.bottom),
         Theme::TEXT_PRIMARY, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
+    draw::DrawSecondaryButton(ui, m.purgeRamBtn, L"Xả RAM Android",
+                              hover_.kind == HitKind::BtnPurgeAndroidRam, pressed_.kind == HitKind::BtnPurgeAndroidRam, 8.0f);
     draw::DrawSecondaryButton(ui, m.restoreBtn, L"Khôi phục",
                               hover_.kind == HitKind::BtnRestore, pressed_.kind == HitKind::BtnRestore, 8.0f);
     draw::DrawSecondaryButton(ui, m.fixStartupBtn, L"Sửa lỗi khởi động",
@@ -1959,8 +1959,8 @@ void EmulatorView::RenderManagementCard(const UiResources& ui, const LayoutMetri
         ? (L"Dịch vụ nền  " + std::to_wstring((std::max)(0, scan_.totalServices)))
         : L"Dịch vụ nền";
     const std::wstring deepLabel = !deepTweaks_.empty()
-        ? (L"Chuyên sâu  " + std::to_wstring(deepTweaks_.size()))
-        : L"Chuyên sâu";
+        ? (L"Tối ưu sâu  " + std::to_wstring(deepTweaks_.size()))
+        : L"Tối ưu sâu";
 
     auto drawSeg = [&](const D2D1_RECT_F& r, const std::wstring& lbl, int tabIdx, HitKind hk) {
         const bool active = (activeMgmtTab_ == tabIdx);
@@ -2233,6 +2233,15 @@ void EmulatorView::RenderDeepTweaksGrid(const UiResources& ui, const LayoutMetri
             true);
 
         // Bottom Status Pill (Đang bật | Sẵn sàng | Cần Root | Cần kết nối ADB | Đang áp dụng...)
+        const std::wstring lvlLbl = (t.badgeLevel == EmuTweakBadgeLevel::Recommended)
+            ? L"Khuyến nghị"
+            : ((t.badgeLevel == EmuTweakBadgeLevel::Custom) ? L"Tùy chỉnh" : L"Sâu / Rủi ro");
+        const D2D1_COLOR_F lvlBg = (t.badgeLevel == EmuTweakBadgeLevel::Recommended)
+            ? Theme::STATUS_OK_BG
+            : ((t.badgeLevel == EmuTweakBadgeLevel::Custom) ? Theme::ACCENT_SOFT_BG : Theme::STATUS_WARN_BG);
+        const D2D1_COLOR_F lvlFg = (t.badgeLevel == EmuTweakBadgeLevel::Recommended)
+            ? Theme::STATUS_OK
+            : ((t.badgeLevel == EmuTweakBadgeLevel::Custom) ? Theme::ACCENT_TEXT : Theme::STATUS_WARN);
         std::wstring statusText;
         D2D1_COLOR_F stBg = Theme::BG_SURFACE_SUBTLE;
         D2D1_COLOR_F stBd = Theme::BORDER_DEFAULT;
@@ -2248,7 +2257,7 @@ void EmulatorView::RenderDeepTweaksGrid(const UiResources& ui, const LayoutMetri
             stBg = Theme::EMU_ROOT_BADGE_BG;
             stBd = Theme::VSS_BADGE_BORDER;
             stFg = Theme::EMU_ROOT_BADGE_TEXT;
-        } else if (t.layer == EmuTweakLayer::AndroidAdb && !adbConnected_) {
+        } else if (t.layer != EmuTweakLayer::WindowsHost && !adbConnected_) {
             statusText = L"Cần kết nối ADB";
             stBg = Theme::BADGE_DISABLED_BG;
             stBd = Theme::BORDER_DEFAULT;
@@ -2275,10 +2284,18 @@ void EmulatorView::RenderDeepTweaksGrid(const UiResources& ui, const LayoutMetri
             textX, cardR.bottom - 26.0f, (std::min)(cardR.right - 14.0f, textX + pillW), cardR.bottom - 7.0f);
         draw::DrawPastelBadge(ui, pillR, statusText, stBg, stBd, stFg, 6.0f);
 
-        // Optional secondary engine badge (e.g. "Cần Root" or live freed MB detail) if distinct
-        if (!t.statusBadge.empty() && t.statusBadge != statusText) {
-            const float exLeft = pillR.right + 8.0f;
-            if (exLeft + 40.0f < cardR.right - 14.0f) {
+        // Level badge pill (Khuyến nghị | Tùy chỉnh | Sâu / Rủi ro)
+        const float lvlW = MeasureBadgeWidth(ui, lvlLbl, 14.0f);
+        const D2D1_RECT_F lvlR = D2D1::RectF(
+            pillR.right + 6.0f, pillR.top, (std::min)(cardR.right - 14.0f, pillR.right + 6.0f + lvlW), pillR.bottom);
+        if (lvlR.right - lvlR.left > 34.0f) {
+            draw::DrawPastelBadge(ui, lvlR, lvlLbl, lvlBg, Theme::WithAlpha(lvlFg, 0.35f), lvlFg, 6.0f);
+        }
+
+        // Optional secondary engine badge (e.g. live freed MB or game count) if room remains
+        if (!t.statusBadge.empty() && t.statusBadge != statusText && t.statusBadge != lvlLbl) {
+            const float exLeft = lvlR.right + 8.0f;
+            if (exLeft + 44.0f < cardR.right - 14.0f) {
                 draw::DrawTextEllipsis(
                     ui,
                     t.statusBadge,
@@ -2289,6 +2306,161 @@ void EmulatorView::RenderDeepTweaksGrid(const UiResources& ui, const LayoutMetri
                     DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             }
         }
+    }
+
+    // 3. Interactive Preset Panels (Recommended 1-Click + ADB Controls + bluestacks.conf Core Editor)
+    deepPanelHits_.clear();
+    const float lx = m.listViewport.left + kDeepGridPadX;
+    const float rx = m.listViewport.right - kDeepGridPadX;
+    const float pw = (std::max)(260.0f, rx - lx);
+    auto addHit = [&](const D2D1_RECT_F& screenR, HitKind hk, int idx) {
+        deepPanelHits_.push_back({D2D1::RectF(screenR.left, screenR.top - vpTop + scrollY,
+                                              screenR.right, screenR.bottom - vpTop + scrollY), hk, idx});
+    };
+    auto drawMiniPill = [&](const D2D1_RECT_F& r, const std::wstring& txt, bool active, HitKind hk, int idx, bool enabled = true) {
+        const bool hov = enabled && (hover_.kind == hk && hover_.index == idx);
+        const bool prs = enabled && (pressed_.kind == hk && pressed_.index == idx);
+        if (active) {
+            draw::FillRoundRect(ui, r, 7.0f, Theme::ACCENT_SOFT_BG);
+            draw::DrawRoundRect(ui, r, 7.0f, Theme::ACCENT_PRIMARY, 1.1f);
+            draw::DrawTextClipped(ui, txt, ui.fontBadge, r, Theme::ACCENT_TEXT,
+                                  DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        } else {
+            draw::DrawSecondaryButton(ui, r, txt, hov, prs, 7.0f);
+        }
+        if (enabled) addHit(r, hk, idx);
+    };
+
+    float py = vpTop + m.deepPanelsTopY - scrollY;
+    // Card A: Recommended Smart Profile + ADB Custom Presets
+    const D2D1_RECT_F cardA = D2D1::RectF(lx, py, rx, py + 178.0f);
+    if (cardA.bottom >= vpTop && cardA.top <= vpBot) {
+        draw::FillRoundRect(ui, cardA, 12.0f, Theme::BG_CARD_TOP);
+        draw::DrawRoundRect(ui, cardA, 12.0f, Theme::BORDER_DEFAULT, 1.0f);
+
+        // Row 1: 1-Click Recommended Profile
+        float ry = cardA.top + 12.0f;
+        draw::DrawTextClipped(ui, L"Hồ sơ Khuyến nghị (1-Click tự dò CPU / RAM / SDK / Root):", ui.fontCardTitle,
+                              D2D1::RectF(lx + 14.0f, ry, rx - 310.0f, ry + 28.0f),
+                              Theme::HEADER_TITLE_DEEP, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        const D2D1_RECT_F rRecRev = D2D1::RectF(rx - 14.0f - 146.0f, ry, rx - 14.0f, ry + 28.0f);
+        const D2D1_RECT_F rRecRun = D2D1::RectF(rRecRev.left - 8.0f - 140.0f, ry, rRecRev.left - 8.0f, ry + 28.0f);
+        ID2D1LinearGradientBrush* recBr = (pressed_.kind == HitKind::BtnRunRecommended)
+            ? brPrimaryBtnPressed_
+            : ((hover_.kind == HitKind::BtnRunRecommended) ? brPrimaryBtnHover_ : brPrimaryBtn_);
+        FillRoundRectCached(ui, recBr, rRecRun, 8.0f, Theme::BTN_PRIMARY_TOP);
+        draw::DrawTextClipped(ui, L"Tối ưu khuyến nghị", ui.fontBadge, rRecRun, Theme::TEXT_ON_ACCENT,
+                              DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        addHit(rRecRun, HitKind::BtnRunRecommended, 0);
+        draw::DrawSecondaryButton(ui, rRecRev, L"Khôi phục khuyến nghị",
+                                  hover_.kind == HitKind::BtnRestoreRecommended, pressed_.kind == HitKind::BtnRestoreRecommended, 8.0f);
+        addHit(rRecRev, HitKind::BtnRestoreRecommended, 0);
+
+        // Row 2: Resolution & DPI presets
+        ry += 38.0f;
+        const std::wstring resInfo = L"Độ phân giải / DPI" +
+            (!scan_.resolution.empty() ? (L" (" + scan_.resolution + L" / " + scan_.dpi + L"):") : L":");
+        draw::DrawTextClipped(ui, resInfo, ui.fontSmall,
+                              D2D1::RectF(lx + 14.0f, ry, lx + 250.0f, ry + 26.0f),
+                              Theme::TEXT_SECONDARY, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        static constexpr const wchar_t* kResLabels[4] = {L"Gốc (Reset)", L"960×540 (160)", L"1280×720 (240)", L"1600×900 (240)"};
+        float rxp = lx + 254.0f;
+        for (int i = 0; i < 4; ++i) {
+            const float bw = (i == 0) ? 88.0f : 108.0f;
+            drawMiniPill(D2D1::RectF(rxp, ry, rxp + bw, ry + 26.0f), kResLabels[i], false, HitKind::ResDpiPreset, i, adbConnected_);
+            rxp += bw + 6.0f;
+        }
+
+        // Row 3: Pointer speed (0..7)
+        ry += 36.0f;
+        draw::DrawTextClipped(ui, L"Nhạy trỏ chuột (pointer_speed):", ui.fontSmall,
+                              D2D1::RectF(lx + 14.0f, ry, lx + 250.0f, ry + 26.0f),
+                              Theme::TEXT_SECONDARY, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        static constexpr int kPtrVals[5] = {0, 2, 4, 6, 7};
+        float pxp = lx + 254.0f;
+        for (int i = 0; i < 5; ++i) {
+            drawMiniPill(D2D1::RectF(pxp, ry, pxp + 46.0f, ry + 26.0f), std::to_wstring(kPtrVals[i]), false, HitKind::PointerSpeedPill, kPtrVals[i], adbConnected_);
+            pxp += 52.0f;
+        }
+
+        // Row 4: Strict background process cap
+        ry += 36.0f;
+        draw::DrawTextClipped(ui, L"Giới hạn tiến trình nền gắt (Rủi ro):", ui.fontSmall,
+                              D2D1::RectF(lx + 14.0f, ry, lx + 250.0f, ry + 26.0f),
+                              Theme::TEXT_SECONDARY, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        static constexpr int kCapVals[4] = {0, 4, 6, 8};
+        static constexpr const wchar_t* kCapLabels[4] = {L"Mặc định", L"4", L"6", L"8"};
+        float cxp = lx + 254.0f;
+        for (int i = 0; i < 4; ++i) {
+            const float bw = (i == 0) ? 74.0f : 44.0f;
+            drawMiniPill(D2D1::RectF(cxp, ry, cxp + bw, ry + 26.0f), kCapLabels[i], false, HitKind::StrictBgCapPill, kCapVals[i], adbConnected_);
+            cxp += bw + 6.0f;
+        }
+        // Maintenance buttons on right of Row 4
+        const D2D1_RECT_F rDex = D2D1::RectF(rx - 14.0f - 144.0f, ry, rx - 14.0f, ry + 26.0f);
+        const D2D1_RECT_F rTrim = D2D1::RectF(rDex.left - 8.0f - 118.0f, ry, rDex.left - 8.0f, ry + 26.0f);
+        drawMiniPill(rTrim, L"Xóa log & fstrim", false, HitKind::BtnMaintLogTrim, 0, adbConnected_);
+        drawMiniPill(rDex, L"bg-dexopt (30–60s)", false, HitKind::BtnMaintDexopt, 1, adbConnected_);
+    }
+
+    // Card B: bluestacks.conf Core Editor (locked when emulator is running!)
+    py += 190.0f;
+    const D2D1_RECT_F cardB = D2D1::RectF(lx, py, rx, py + 130.0f);
+    if (cardB.bottom >= vpTop && cardB.top <= vpBot) {
+        draw::FillRoundRect(ui, cardB, 12.0f, Theme::BG_CARD_TOP);
+        draw::DrawRoundRect(ui, cardB, 12.0f, confState_.emulatorRunning ? Theme::STATUS_WARN : Theme::BORDER_DEFAULT, 1.0f);
+        const bool canEditConf = confLoaded_ && confState_.exists && !confState_.emulatorRunning;
+
+        float ry = cardB.top + 12.0f;
+        const std::wstring cTitle = confState_.emulatorRunning
+            ? L"Cấu hình lõi bluestacks.conf (ĐANG KHÓA — hãy đóng hẳn giả lập để sửa)"
+            : (confLoaded_ && confState_.exists
+                ? L"Cấu hình lõi bluestacks.conf — " + confState_.instanceId
+                : L"Cấu hình lõi bluestacks.conf (chỉ sửa khi giả lập đã tắt)");
+        draw::DrawTextClipped(ui, cTitle, ui.fontCardTitle,
+                              D2D1::RectF(lx + 14.0f, ry, rx - 290.0f, ry + 26.0f),
+                              confState_.emulatorRunning ? Theme::STATUS_WARN : Theme::HEADER_TITLE_DEEP,
+                              DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+        const D2D1_RECT_F rConfRes = D2D1::RectF(rx - 14.0f - 96.0f, ry, rx - 14.0f, ry + 26.0f);
+        const D2D1_RECT_F rConfApp = D2D1::RectF(rConfRes.left - 6.0f - 96.0f, ry, rConfRes.left - 6.0f, ry + 26.0f);
+        const D2D1_RECT_F rConfRead = D2D1::RectF(rConfApp.left - 6.0f - 70.0f, ry, rConfApp.left - 6.0f, ry + 26.0f);
+        drawMiniPill(rConfRead, L"Đọc lại", false, HitKind::ConfBtnRead, 0, true);
+        drawMiniPill(rConfApp, L"Áp dụng conf", canEditConf, HitKind::ConfBtnApply, 0, canEditConf);
+        drawMiniPill(rConfRes, L"Khôi phục gốc", false, HitKind::ConfBtnRestore, 0, confState_.hasBackup && !confState_.emulatorRunning);
+
+        ry += 38.0f;
+        draw::DrawTextClipped(ui, L"Trần FPS:", ui.fontSmall,
+                              D2D1::RectF(lx + 14.0f, ry, lx + 82.0f, ry + 26.0f),
+                              Theme::TEXT_SECONDARY, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        static constexpr int kFpsVals[5] = {60, 90, 120, 144, 240};
+        float fxp = lx + 86.0f;
+        for (int i = 0; i < 5; ++i) {
+            drawMiniPill(D2D1::RectF(fxp, ry, fxp + 48.0f, ry + 26.0f),
+                         std::to_wstring(kFpsVals[i]), confState_.maxFps == kFpsVals[i], HitKind::ConfFpsPill, kFpsVals[i], canEditConf);
+            fxp += 54.0f;
+        }
+        if (confState_.promoKeysFound > 0) {
+            const D2D1_RECT_F pBtn = D2D1::RectF(rx - 14.0f - 178.0f, ry, rx - 14.0f, ry + 26.0f);
+            drawMiniPill(pBtn, confState_.disablePromo ? L"Tắt quảng cáo: BẬT" : L"Tắt quảng cáo: TẮT",
+                         confState_.disablePromo, HitKind::ConfPromoToggle, 0, canEditConf);
+        }
+
+        ry += 36.0f;
+        const std::wstring cpuLbl = L"CPU VM: " + std::to_wstring(confState_.cpus) + L" / " + std::to_wstring(confState_.maxSafeCpus);
+        draw::DrawTextClipped(ui, cpuLbl, ui.fontSmall,
+                              D2D1::RectF(lx + 14.0f, ry, lx + 142.0f, ry + 26.0f),
+                              Theme::TEXT_SECONDARY, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        drawMiniPill(D2D1::RectF(lx + 146.0f, ry, lx + 178.0f, ry + 26.0f), L"-", false, HitKind::ConfCpuMinus, 0, canEditConf);
+        drawMiniPill(D2D1::RectF(lx + 184.0f, ry, lx + 216.0f, ry + 26.0f), L"+", false, HitKind::ConfCpuPlus, 0, canEditConf);
+
+        const std::wstring ramLbl = L"RAM VM: " + std::to_wstring(confState_.ramMb) + L" / " + std::to_wstring(confState_.maxSafeRamMb) + L" MB";
+        draw::DrawTextClipped(ui, ramLbl, ui.fontSmall,
+                              D2D1::RectF(lx + 244.0f, ry, lx + 432.0f, ry + 26.0f),
+                              Theme::TEXT_SECONDARY, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        drawMiniPill(D2D1::RectF(lx + 436.0f, ry, lx + 468.0f, ry + 26.0f), L"-", false, HitKind::ConfRamMinus, 0, canEditConf);
+        drawMiniPill(D2D1::RectF(lx + 474.0f, ry, lx + 506.0f, ry + 26.0f), L"+", false, HitKind::ConfRamPlus, 0, canEditConf);
+        (void)pw;
     }
 }
 
@@ -2348,21 +2520,13 @@ void EmulatorView::RenderAppsList(const UiResources& ui, const LayoutMetrics& m)
         const float badgeTop = line1Top + 1.0f;
         const float badgeBot = line1Bot - 1.0f;
 
-        const bool bootLocked = IsPackageBootOrCoreLocked(entry);
-        if (bootLocked) {
-            constexpr std::wstring_view kLbl = L"Bảo vệ khởi động";
-            const float bw = MeasureBadgeWidth(ui, kLbl, 24.0f);
+        const bool isSensitive = IsPackageSensitiveWarning(entry);
+        if (isSensitive) {
+            constexpr std::wstring_view kLbl = L"Cảnh báo";
+            const float bw = MeasureBadgeWidth(ui, kLbl, 14.0f);
             if (badgeX + bw <= maxTextRight) {
                 const D2D1_RECT_F br = D2D1::RectF(badgeX, badgeTop, badgeX + bw, badgeBot);
-                draw::FillRoundRect(ui, br, Theme::RADIUS_BADGE, Theme::EMU_BOOT_LOCK_BG);
-                draw::DrawRoundRect(ui, br, Theme::RADIUS_BADGE, Theme::EMU_BOOT_LOCK_BORDER, 1.0f);
-                const float bcy = (br.top + br.bottom) * 0.5f;
-                const D2D1_RECT_F lockR = D2D1::RectF(br.left + 6.0f, bcy - 5.0f, br.left + 16.0f, bcy + 5.0f);
-                icons::DrawShieldCheckMini(ui, lockR, Theme::EMU_BOOT_LOCK_TEXT);
-                draw::DrawTextClipped(
-                    ui, kLbl, ui.fontBadge,
-                    D2D1::RectF(lockR.right + 3.0f, br.top, br.right - 5.0f, br.bottom),
-                    Theme::EMU_BOOT_LOCK_TEXT, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                draw::DrawPastelBadge(ui, br, kLbl, Theme::STATUS_WARN_BG, Theme::STATUS_WARN, Theme::RADIUS_BADGE);
                 badgeX = br.right + 6.0f;
             }
         } else {
@@ -2391,14 +2555,14 @@ void EmulatorView::RenderAppsList(const UiResources& ui, const LayoutMetrics& m)
                     badgeX = br.right + 6.0f;
                 }
             }
+        }
 
-            if (isOff) {
-                constexpr std::wstring_view kOffLbl = L"Đã tắt";
-                const float bw = MeasureBadgeWidth(ui, kOffLbl, 14.0f);
-                if (badgeX + bw <= maxTextRight) {
-                    const D2D1_RECT_F br = D2D1::RectF(badgeX, badgeTop, badgeX + bw, badgeBot);
-                    draw::DrawPastelBadge(ui, br, kOffLbl, Theme::BADGE_DISABLED_BG, Theme::BADGE_DISABLED_TEXT, Theme::RADIUS_BADGE);
-                }
+        if (isOff) {
+            constexpr std::wstring_view kOffLbl = L"Đã tắt";
+            const float bw = MeasureBadgeWidth(ui, kOffLbl, 14.0f);
+            if (badgeX + bw <= maxTextRight) {
+                const D2D1_RECT_F br = D2D1::RectF(badgeX, badgeTop, badgeX + bw, badgeBot);
+                draw::DrawPastelBadge(ui, br, kOffLbl, Theme::BADGE_DISABLED_BG, Theme::BADGE_DISABLED_TEXT, Theme::RADIUS_BADGE);
             }
         }
 
@@ -2413,12 +2577,9 @@ void EmulatorView::RenderAppsList(const UiResources& ui, const LayoutMetrics& m)
             DWRITE_TEXT_ALIGNMENT_LEADING,
             DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
-        // Right Action Buttons
+        // Right Action Buttons (ALL rows actionable — sensitive items confirm once before applying!)
         const bool pending = busy_ || IsItemPending(entry.pkg);
-        if (bootLocked) {
-            const bool lockHov = (hover_.kind == HitKind::AppCoreLockBadge && hover_.index == static_cast<int>(pos));
-            DrawBootProtectedPill(ui, btns.lockedPill, lockHov);
-        } else if (isOff) {
+        if (isOff) {
             DrawSoftOkButton(
                 ui, btns.btnEnable, L"Bật lại",
                 hover_.kind == HitKind::AppBtnEnable && hover_.index == static_cast<int>(pos),
@@ -2486,8 +2647,8 @@ void EmulatorView::RenderServicesBasicList(const UiResources& ui, const LayoutMe
             }
             draw::DrawLine(ui, rowR.left + 14.0f, rowR.bottom - 0.5f, rowR.right - 10.0f, rowR.bottom - 0.5f, Theme::ROW_DIVIDER, 1.0f);
 
-            const bool bootLocked = IsServiceGroupBootLocked(grp);
-            const SvcGroupButtons btns = ComputeSvcGroupButtons(rowR, bootLocked);
+            const bool grpSensitive = IsServiceGroupSensitiveWarning(grp);
+            const SvcGroupButtons btns = ComputeSvcGroupButtons(rowR);
             const float ix = rowR.left + 16.0f;
             const float maxTextRight = (std::max)(ix + 80.0f, btns.leftEdge);
 
@@ -2506,12 +2667,21 @@ void EmulatorView::RenderServicesBasicList(const UiResources& ui, const LayoutMe
                 Theme::HEADER_TITLE_DEEP,
                 DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
+            float badgeX = ix + nameW + 8.0f;
             const std::wstring cntText = std::to_wstring((std::max)(0, grp.totalCount)) + L" dịch vụ";
             const float cntW = MeasureBadgeWidth(ui, cntText, 14.0f);
-            if (ix + nameW + 8.0f + cntW <= maxTextRight) {
-                const D2D1_RECT_F cntR = D2D1::RectF(
-                    ix + nameW + 8.0f, line1Top + 1.0f, ix + nameW + 8.0f + cntW, line1Bot - 1.0f);
+            if (badgeX + cntW <= maxTextRight) {
+                const D2D1_RECT_F cntR = D2D1::RectF(badgeX, line1Top + 1.0f, badgeX + cntW, line1Bot - 1.0f);
                 draw::DrawPastelBadge(ui, cntR, cntText, Theme::BADGE_SYS_BG, Theme::BADGE_SYS_TEXT, Theme::RADIUS_BADGE);
+                badgeX = cntR.right + 6.0f;
+            }
+            if (grpSensitive) {
+                constexpr std::wstring_view kWarn = L"Cảnh báo";
+                const float ww = MeasureBadgeWidth(ui, kWarn, 14.0f);
+                if (badgeX + ww <= maxTextRight) {
+                    const D2D1_RECT_F wr = D2D1::RectF(badgeX, line1Top + 1.0f, badgeX + ww, line1Bot - 1.0f);
+                    draw::DrawPastelBadge(ui, wr, kWarn, Theme::STATUS_WARN_BG, Theme::STATUS_WARN, Theme::RADIUS_BADGE);
+                }
             }
 
             draw::DrawTextEllipsis(
@@ -2525,33 +2695,28 @@ void EmulatorView::RenderServicesBasicList(const UiResources& ui, const LayoutMe
 
             const bool grpPending = busy_ || IsItemPending(GroupKey(grp.packageName)) || IsItemPending(grp.packageName);
 
-            if (bootLocked) {
-                const bool lockHov = (hover_.kind == HitKind::SvcGroupDisableLocked && hover_.index == static_cast<int>(i));
-                DrawBootProtectedPill(ui, btns.lockedPill, lockHov);
+            // Button 1: Dừng
+            if (grpPending) {
+                draw::FillRoundRect(ui, btns.btnStop, Theme::RADIUS_CONTROL, Theme::BG_SURFACE_SUBTLE);
+                draw::DrawRoundRect(ui, btns.btnStop, Theme::RADIUS_CONTROL, Theme::BORDER_DEFAULT, 1.0f);
+                draw::DrawTextClipped(
+                    ui, L"Dừng", ui.fontSmall, btns.btnStop, Theme::TEXT_MUTED,
+                    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             } else {
-                // Button 1: Dừng
-                if (grpPending) {
-                    draw::FillRoundRect(ui, btns.btnStop, Theme::RADIUS_CONTROL, Theme::BG_SURFACE_SUBTLE);
-                    draw::DrawRoundRect(ui, btns.btnStop, Theme::RADIUS_CONTROL, Theme::BORDER_DEFAULT, 1.0f);
-                    draw::DrawTextClipped(
-                        ui, L"Dừng", ui.fontSmall, btns.btnStop, Theme::TEXT_MUTED,
-                        DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                } else {
-                    draw::DrawSecondaryButton(
-                        ui, btns.btnStop, L"Dừng",
-                        hover_.kind == HitKind::SvcGroupStop && hover_.index == static_cast<int>(i),
-                        pressed_.kind == HitKind::SvcGroupStop && pressed_.index == static_cast<int>(i),
-                        Theme::RADIUS_CONTROL);
-                }
-
-                // Button 2: Tắt
-                DrawSoftDangerButton(
-                    ui, btns.btnDisable, L"Tắt",
-                    hover_.kind == HitKind::SvcGroupDisable && hover_.index == static_cast<int>(i),
-                    pressed_.kind == HitKind::SvcGroupDisable && pressed_.index == static_cast<int>(i),
-                    grpPending,
+                draw::DrawSecondaryButton(
+                    ui, btns.btnStop, L"Dừng",
+                    hover_.kind == HitKind::SvcGroupStop && hover_.index == static_cast<int>(i),
+                    pressed_.kind == HitKind::SvcGroupStop && pressed_.index == static_cast<int>(i),
                     Theme::RADIUS_CONTROL);
             }
+
+            // Button 2: Tắt
+            DrawSoftDangerButton(
+                ui, btns.btnDisable, L"Tắt",
+                hover_.kind == HitKind::SvcGroupDisable && hover_.index == static_cast<int>(i),
+                pressed_.kind == HitKind::SvcGroupDisable && pressed_.index == static_cast<int>(i),
+                grpPending,
+                Theme::RADIUS_CONTROL);
 
             // Button 3: 30x30 Chevron Toggle
             const bool expanded = expandedServiceGroups_.find(grp.packageName) != expandedServiceGroups_.end();
@@ -2594,13 +2759,13 @@ void EmulatorView::RenderServicesBasicList(const UiResources& ui, const LayoutMe
                 svc.disabled ? Theme::TEXT_SECONDARY : Theme::TEXT_PRIMARY,
                 DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
-            const bool childBootLocked = IsServiceItemBootLocked(svc);
-            if (childBootLocked) {
-                constexpr std::wstring_view kLbl = L"Bảo vệ khởi động";
+            const bool childSensitive = IsServiceItemSensitiveWarning(svc);
+            if (childSensitive) {
+                constexpr std::wstring_view kLbl = L"Cảnh báo";
                 const float bw = MeasureBadgeWidth(ui, kLbl, 14.0f);
                 if (ix + nameW + 8.0f + bw <= maxTextRight) {
                     const D2D1_RECT_F br = D2D1::RectF(ix + nameW + 8.0f, line1Top + 1.0f, ix + nameW + 8.0f + bw, line1Bot - 1.0f);
-                    draw::DrawPastelBadge(ui, br, kLbl, Theme::EMU_BOOT_LOCK_BG, Theme::EMU_BOOT_LOCK_BORDER, Theme::EMU_BOOT_LOCK_TEXT, Theme::RADIUS_BADGE);
+                    draw::DrawPastelBadge(ui, br, kLbl, Theme::STATUS_WARN_BG, Theme::STATUS_WARN, Theme::RADIUS_BADGE);
                 }
             } else if (svc.disabled) {
                 constexpr std::wstring_view kLbl = L"Đã tắt";
@@ -2622,10 +2787,7 @@ void EmulatorView::RenderServicesBasicList(const UiResources& ui, const LayoutMe
 
             const bool pending = busy_ || IsItemPending(ServiceKey(svc.packageName, svc.fullClassName)) ||
                 IsItemPending(GroupKey(svc.packageName));
-            if (childBootLocked) {
-                const bool lockHov = (hover_.kind == HitKind::SvcChildCoreLocked && hover_.index == static_cast<int>(i));
-                DrawBootProtectedPill(ui, btns.lockedPill, lockHov);
-            } else if (svc.disabled) {
+            if (svc.disabled) {
                 DrawSoftOkButton(
                     ui, btns.btnEnable, L"Bật lại",
                     hover_.kind == HitKind::SvcChildEnable && hover_.index == static_cast<int>(i),
@@ -2701,13 +2863,13 @@ void EmulatorView::RenderServicesAdvancedList(const UiResources& ui, const Layou
             svc.disabled ? Theme::TEXT_SECONDARY : Theme::HEADER_TITLE_DEEP,
             DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
-        const bool advBootLocked = IsServiceItemBootLocked(svc);
-        if (advBootLocked) {
-            constexpr std::wstring_view kLbl = L"Bảo vệ khởi động";
+        const bool advSensitive = IsServiceItemSensitiveWarning(svc);
+        if (advSensitive) {
+            constexpr std::wstring_view kLbl = L"Cảnh báo";
             const float bw = MeasureBadgeWidth(ui, kLbl, 14.0f);
             if (ix + nameW + 8.0f + bw <= maxTextRight) {
                 const D2D1_RECT_F br = D2D1::RectF(ix + nameW + 8.0f, line1Top + 1.0f, ix + nameW + 8.0f + bw, line1Bot - 1.0f);
-                draw::DrawPastelBadge(ui, br, kLbl, Theme::EMU_BOOT_LOCK_BG, Theme::EMU_BOOT_LOCK_BORDER, Theme::EMU_BOOT_LOCK_TEXT, Theme::RADIUS_BADGE);
+                draw::DrawPastelBadge(ui, br, kLbl, Theme::STATUS_WARN_BG, Theme::STATUS_WARN, Theme::RADIUS_BADGE);
             }
         } else if (svc.disabled) {
             constexpr std::wstring_view kLbl = L"Đã tắt";
@@ -2733,10 +2895,7 @@ void EmulatorView::RenderServicesAdvancedList(const UiResources& ui, const Layou
 
         const bool pending = busy_ || IsItemPending(ServiceKey(svc.packageName, svc.fullClassName)) ||
             IsItemPending(GroupKey(svc.packageName));
-        if (advBootLocked) {
-            const bool lockHov = (hover_.kind == HitKind::SvcAdvCoreLocked && hover_.index == static_cast<int>(pos));
-            DrawBootProtectedPill(ui, btns.lockedPill, lockHov);
-        } else if (svc.disabled) {
+        if (svc.disabled) {
             DrawSoftOkButton(
                 ui, btns.btnEnable, L"Bật lại",
                 hover_.kind == HitKind::SvcAdvEnable && hover_.index == static_cast<int>(pos),
@@ -2843,39 +3002,6 @@ void EmulatorView::RenderBrandPopup(const UiResources& ui, const LayoutMetrics& 
     }
 }
 
-void EmulatorView::RenderCoreLockTooltip(const UiResources& ui,
-                                         const D2D1_RECT_F& bounds,
-                                         const LayoutMetrics& m) const {
-    (void)m;
-    const float textW = draw::MeasureTextWidth(ui, kCoreLockTooltip, ui.fontBadge, 480.0f);
-    const float tipW = (std::clamp)(textW + 22.0f, 180.0f, (std::max)(220.0f, (bounds.right - bounds.left) - 24.0f));
-    const float tipH = 28.0f;
-
-    float left = lastMouseX_ - tipW + 16.0f;
-    if (left < bounds.left + 8.0f) {
-        left = bounds.left + 8.0f;
-    }
-    if (left + tipW > bounds.right - 8.0f) {
-        left = bounds.right - 8.0f - tipW;
-    }
-    float top = lastMouseY_ - tipH - 12.0f;
-    if (top < bounds.top + 8.0f) {
-        top = lastMouseY_ + 18.0f;
-    }
-
-    const D2D1_RECT_F tipRect = D2D1::RectF(left, top, left + tipW, top + tipH);
-    draw::FillRoundRect(ui, tipRect, 8.0f, Theme::BG_CARD);
-    draw::DrawRoundRect(ui, tipRect, 8.0f, Theme::BORDER_ACTIVE, 1.0f);
-    draw::DrawTextClipped(
-        ui,
-        kCoreLockTooltip,
-        ui.fontBadge,
-        D2D1::RectF(tipRect.left + 10.0f, tipRect.top, tipRect.right - 10.0f, tipRect.bottom),
-        Theme::TEXT_PRIMARY,
-        DWRITE_TEXT_ALIGNMENT_CENTER,
-        DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-}
-
 void EmulatorView::RenderConfirmModal(const UiResources& ui,
                                       const D2D1_RECT_F& bounds,
                                       const LayoutMetrics& m) const {
@@ -2897,7 +3023,8 @@ void EmulatorView::RenderConfirmModal(const UiResources& ui,
     std::wstring message;
     std::wstring cancelLbl = L"Hủy bỏ";
     std::wstring confirmLbl;
-    const bool isDanger = (activeModal_ == ModalKind::ConfirmUninstallUserApp);
+    const bool isDanger = (activeModal_ == ModalKind::ConfirmUninstallUserApp ||
+                           activeModal_ == ModalKind::ConfirmSensitiveAction);
 
     if (activeModal_ == ModalKind::ConfirmRestore) {
         title = L"Khôi phục cài đặt gốc giả lập?";
@@ -2910,6 +3037,11 @@ void EmulatorView::RenderConfirmModal(const UiResources& ui,
             : L"Phát hiện giả lập đang treo không phản hồi ADB. Đóng sạch tiến trình treo, xả RAM đệm và khởi động lại BlueStacks?";
         cancelLbl = L"Hủy";
         confirmLbl = L"Khởi động lại sạch";
+    } else if (activeModal_ == ModalKind::ConfirmSensitiveAction) {
+        const std::wstring target = pendingSensLabel_.empty() ? Utf8ToWide(pendingSensPkg_) : pendingSensLabel_;
+        title = L"Xác nhận thao tác mục nhạy cảm?";
+        message = L"Mục \"" + target + L"\" thuộc nhóm hệ thống/GMS/khởi động. Dừng, tắt hoặc gỡ nhầm có thể gây mất mạng Google Play hoặc lỗi giao diện Android.\nSora đã tự sao lưu — nếu gặp lỗi, bấm Sửa lỗi khởi động hoặc Khôi phục để hoàn tác 100%.";
+        confirmLbl = L"Tôi hiểu & Thực hiện";
     } else {
         title = L"Gỡ cài đặt " + (modalUninstallName_.empty() ? Utf8ToWide(modalUninstallPkg_) : modalUninstallName_) + L"?";
         message = L"Ứng dụng người dùng này cùng dữ liệu cục bộ của nó trên giả lập sẽ bị gỡ bỏ. Bạn có chắc chắn muốn tiếp tục?";
@@ -2992,13 +3124,8 @@ bool EmulatorView::OnMouseMove(float x, float y, const D2D1_RECT_F& bounds) {
         hoveredListRow_ = -1;
     }
 
-    const bool lockTooltipMoving =
-        (hover_.kind == HitKind::AppCoreLockBadge) ||
-        (hover_.kind == HitKind::SvcGroupDisableLocked) ||
-        (hover_.kind == HitKind::SvcChildCoreLocked) ||
-        (hover_.kind == HitKind::SvcAdvCoreLocked);
     return (hover_.kind != prev.kind) || (hover_.index != prev.index) ||
-           (hoveredListRow_ != prevListRow) || lockTooltipMoving;
+           (hoveredListRow_ != prevListRow);
 }
 
 bool EmulatorView::OnMouseDown(float x, float y, const D2D1_RECT_F& bounds) {
@@ -3121,12 +3248,14 @@ bool EmulatorView::OnMouseUp(float x, float y, const D2D1_RECT_F& bounds) {
                 }
             } else if (kind == ModalKind::ConfirmUninstallUserApp) {
                 if (onUninstallPackage_ && !modalUninstallPkg_.empty()) {
-                    onUninstallPackage_(selectedBrand_, instId, port, modalUninstallPkg_, modalUninstallName_, modalUninstallIsSystem_);
+                    onUninstallPackage_(selectedBrand_, instId, port, modalUninstallPkg_, modalUninstallName_, modalUninstallIsSystem_, false);
                 }
             } else if (kind == ModalKind::ConfirmForceRestartHung) {
                 if (onConfirmForceRestart_) {
                     onConfirmForceRestart_(selectedBrand_, pendingRestartExePath_);
                 }
+            } else if (kind == ModalKind::ConfirmSensitiveAction) {
+                DispatchPendingSensitiveAction(instId, port);
             }
             break;
         }
@@ -3186,6 +3315,12 @@ bool EmulatorView::OnMouseUp(float x, float y, const D2D1_RECT_F& bounds) {
             }
             break;
 
+        case HitKind::BtnPurgeAndroidRam:
+            if (!busy_ && onPurgeAndroidRam_) {
+                onPurgeAndroidRam_(selectedBrand_, instId, port);
+            }
+            break;
+
         case HitKind::SegApps:
             SetActiveMgmtTab(0);
             break;
@@ -3207,6 +3342,64 @@ bool EmulatorView::OnMouseUp(float x, float y, const D2D1_RECT_F& bounds) {
             }
             break;
         }
+        case HitKind::BtnRunRecommended:
+            if (!busy_ && onRunRecommended_) onRunRecommended_(selectedBrand_, instId, port, scan_.packages);
+            break;
+        case HitKind::BtnRestoreRecommended:
+            if (!busy_ && onRestoreRecommended_) onRestoreRecommended_(selectedBrand_, instId, port);
+            break;
+        case HitKind::ResDpiPreset:
+            if (!busy_ && onSetResDpiPreset_) {
+                if (wasPressed.index == 0) onSetResDpiPreset_(selectedBrand_, instId, port, L"", 0);
+                else if (wasPressed.index == 1) onSetResDpiPreset_(selectedBrand_, instId, port, L"960x540", 160);
+                else if (wasPressed.index == 2) onSetResDpiPreset_(selectedBrand_, instId, port, L"1280x720", 240);
+                else if (wasPressed.index == 3) onSetResDpiPreset_(selectedBrand_, instId, port, L"1600x900", 240);
+            }
+            break;
+        case HitKind::PointerSpeedPill:
+            if (!busy_ && onSetPointerSpeed_) onSetPointerSpeed_(selectedBrand_, instId, port, wasPressed.index);
+            break;
+        case HitKind::StrictBgCapPill:
+            if (!busy_ && onSetStrictBgCap_) onSetStrictBgCap_(selectedBrand_, instId, port, wasPressed.index);
+            break;
+        case HitKind::BtnMaintLogTrim:
+            if (!busy_ && onRunMaintenance_) onRunMaintenance_(selectedBrand_, instId, port, false);
+            break;
+        case HitKind::BtnMaintDexopt:
+            if (!busy_ && onRunMaintenance_) onRunMaintenance_(selectedBrand_, instId, port, true);
+            break;
+        case HitKind::ConfFpsPill:
+            if (confLoaded_ && !confState_.emulatorRunning) { confState_.maxFps = wasPressed.index; confState_.highFps = (wasPressed.index > 60); }
+            break;
+        case HitKind::ConfCpuMinus:
+            if (confLoaded_ && !confState_.emulatorRunning) confState_.cpus = (std::max)(2, confState_.cpus - 1);
+            break;
+        case HitKind::ConfCpuPlus:
+            if (confLoaded_ && !confState_.emulatorRunning) confState_.cpus = (std::min)(confState_.maxSafeCpus, confState_.cpus + 1);
+            break;
+        case HitKind::ConfRamMinus:
+            if (confLoaded_ && !confState_.emulatorRunning) confState_.ramMb = (std::max)(2048, confState_.ramMb - 512);
+            break;
+        case HitKind::ConfRamPlus:
+            if (confLoaded_ && !confState_.emulatorRunning) confState_.ramMb = (std::min)(confState_.maxSafeRamMb, confState_.ramMb + 512);
+            break;
+        case HitKind::ConfPromoToggle:
+            if (confLoaded_ && !confState_.emulatorRunning) confState_.disablePromo = !confState_.disablePromo;
+            break;
+        case HitKind::ConfBtnRead:
+            if (!busy_ && onReadConf_) onReadConf_(selectedBrand_, instId);
+            break;
+        case HitKind::ConfBtnApply:
+            if (!busy_ && confLoaded_ && !confState_.emulatorRunning && onApplyConf_) {
+                onApplyConf_(selectedBrand_, instId, confState_.highFps, confState_.maxFps,
+                             confState_.cpus, confState_.ramMb, confState_.disablePromo);
+            }
+            break;
+        case HitKind::ConfBtnRestore:
+            if (!busy_ && confState_.hasBackup && !confState_.emulatorRunning && onRestoreConfOrig_) {
+                onRestoreConfOrig_(selectedBrand_, instId);
+            }
+            break;
 
         case HitKind::SubFilterPill:
             if (activeMgmtTab_ == 0) {
@@ -3237,9 +3430,19 @@ bool EmulatorView::OnMouseUp(float x, float y, const D2D1_RECT_F& bounds) {
         case HitKind::AppBtnEnable: {
             if (wasPressed.index >= 0 && static_cast<size_t>(wasPressed.index) < filteredAppIndices_.size()) {
                 const AndroidPackageEntry& entry = scan_.packages[filteredAppIndices_[static_cast<size_t>(wasPressed.index)]];
-                if (!IsPackageBootOrCoreLocked(entry) && !busy_ && !IsItemPending(entry.pkg) && onTogglePackage_) {
+                if (!busy_ && !IsItemPending(entry.pkg) && onTogglePackage_) {
                     const bool targetEnable = (wasPressed.kind == HitKind::AppBtnEnable);
-                    onTogglePackage_(selectedBrand_, instId, port, entry.pkg, entry.friendlyName, targetEnable);
+                    if (!targetEnable && IsPackageSensitiveWarning(entry)) {
+                        pendingSensKind_ = PendingSensitiveKind::AppDisable;
+                        pendingSensPkg_ = entry.pkg;
+                        pendingSensClass_.clear();
+                        pendingSensLabel_ = entry.friendlyName;
+                        pendingSensIsSystem_ = entry.isSystem;
+                        pendingSensServices_.clear();
+                        activeModal_ = ModalKind::ConfirmSensitiveAction;
+                    } else {
+                        onTogglePackage_(selectedBrand_, instId, port, entry.pkg, entry.friendlyName, targetEnable, false);
+                    }
                 }
             }
             break;
@@ -3248,14 +3451,22 @@ bool EmulatorView::OnMouseUp(float x, float y, const D2D1_RECT_F& bounds) {
         case HitKind::AppBtnUninstall: {
             if (wasPressed.index >= 0 && static_cast<size_t>(wasPressed.index) < filteredAppIndices_.size()) {
                 const AndroidPackageEntry& entry = scan_.packages[filteredAppIndices_[static_cast<size_t>(wasPressed.index)]];
-                if (!IsPackageBootOrCoreLocked(entry) && !busy_ && !IsItemPending(entry.pkg)) {
-                    if (!entry.isSystem) {
+                if (!busy_ && !IsItemPending(entry.pkg)) {
+                    if (IsPackageSensitiveWarning(entry)) {
+                        pendingSensKind_ = PendingSensitiveKind::AppUninstall;
+                        pendingSensPkg_ = entry.pkg;
+                        pendingSensClass_.clear();
+                        pendingSensLabel_ = entry.friendlyName;
+                        pendingSensIsSystem_ = entry.isSystem;
+                        pendingSensServices_.clear();
+                        activeModal_ = ModalKind::ConfirmSensitiveAction;
+                    } else if (!entry.isSystem) {
                         modalUninstallPkg_ = entry.pkg;
                         modalUninstallName_ = entry.friendlyName;
                         modalUninstallIsSystem_ = false;
                         activeModal_ = ModalKind::ConfirmUninstallUserApp;
                     } else if (onUninstallPackage_) {
-                        onUninstallPackage_(selectedBrand_, instId, port, entry.pkg, entry.friendlyName, true);
+                        onUninstallPackage_(selectedBrand_, instId, port, entry.pkg, entry.friendlyName, true, false);
                     }
                 }
             }
@@ -3284,8 +3495,16 @@ bool EmulatorView::OnMouseUp(float x, float y, const D2D1_RECT_F& bounds) {
                 const BasicSvcDisplayRow& row = basicSvcRows_[static_cast<size_t>(wasPressed.index)];
                 if (!row.isChild && row.groupIdx < scan_.serviceGroups.size() && !busy_ && onStopServiceGroup_) {
                     const AndroidServiceGroup& grp = scan_.serviceGroups[row.groupIdx];
-                    if (!IsServiceGroupBootLocked(grp)) {
-                        onStopServiceGroup_(selectedBrand_, instId, port, grp.packageName, grp.appDisplayName, grp.services);
+                    if (IsServiceGroupSensitiveWarning(grp)) {
+                        pendingSensKind_ = PendingSensitiveKind::SvcGroupStop;
+                        pendingSensPkg_ = grp.packageName;
+                        pendingSensClass_.clear();
+                        pendingSensLabel_ = grp.appDisplayName;
+                        pendingSensIsSystem_ = true;
+                        pendingSensServices_ = grp.services;
+                        activeModal_ = ModalKind::ConfirmSensitiveAction;
+                    } else {
+                        onStopServiceGroup_(selectedBrand_, instId, port, grp.packageName, grp.appDisplayName, grp.services, false);
                     }
                 }
             }
@@ -3297,8 +3516,16 @@ bool EmulatorView::OnMouseUp(float x, float y, const D2D1_RECT_F& bounds) {
                 const BasicSvcDisplayRow& row = basicSvcRows_[static_cast<size_t>(wasPressed.index)];
                 if (!row.isChild && row.groupIdx < scan_.serviceGroups.size() && !busy_ && onDisableServiceGroup_) {
                     const AndroidServiceGroup& grp = scan_.serviceGroups[row.groupIdx];
-                    if (!IsServiceGroupBootLocked(grp)) {
-                        onDisableServiceGroup_(selectedBrand_, instId, port, grp.packageName, grp.appDisplayName, grp.services);
+                    if (IsServiceGroupSensitiveWarning(grp)) {
+                        pendingSensKind_ = PendingSensitiveKind::SvcGroupDisable;
+                        pendingSensPkg_ = grp.packageName;
+                        pendingSensClass_.clear();
+                        pendingSensLabel_ = grp.appDisplayName;
+                        pendingSensIsSystem_ = true;
+                        pendingSensServices_ = grp.services;
+                        activeModal_ = ModalKind::ConfirmSensitiveAction;
+                    } else {
+                        onDisableServiceGroup_(selectedBrand_, instId, port, grp.packageName, grp.appDisplayName, grp.services, false);
                     }
                 }
             }
@@ -3313,14 +3540,21 @@ bool EmulatorView::OnMouseUp(float x, float y, const D2D1_RECT_F& bounds) {
                 if (row.isChild && row.groupIdx < scan_.serviceGroups.size() &&
                     row.childIdx < scan_.serviceGroups[row.groupIdx].services.size() && !busy_) {
                     const AndroidServiceEntry& svc = scan_.serviceGroups[row.groupIdx].services[row.childIdx];
-                    if (!IsServiceItemBootLocked(svc)) {
-                        const std::wstring disp = Utf8ToWide(svc.shortName.empty() ? svc.fullClassName : svc.shortName);
-                        if (wasPressed.kind == HitKind::SvcChildStop && onStopService_) {
-                            onStopService_(selectedBrand_, instId, port, svc.packageName, svc.fullClassName, disp);
-                        } else if (wasPressed.kind != HitKind::SvcChildStop && onToggleService_) {
-                            const bool targetEnable = (wasPressed.kind == HitKind::SvcChildEnable);
-                            onToggleService_(selectedBrand_, instId, port, svc.packageName, svc.fullClassName, disp, targetEnable);
-                        }
+                    const std::wstring disp = Utf8ToWide(svc.shortName.empty() ? svc.fullClassName : svc.shortName);
+                    const bool targetEnable = (wasPressed.kind == HitKind::SvcChildEnable);
+                    if (!targetEnable && IsServiceItemSensitiveWarning(svc)) {
+                        pendingSensKind_ = (wasPressed.kind == HitKind::SvcChildStop)
+                            ? PendingSensitiveKind::SvcStop : PendingSensitiveKind::SvcDisable;
+                        pendingSensPkg_ = svc.packageName;
+                        pendingSensClass_ = svc.fullClassName;
+                        pendingSensLabel_ = disp;
+                        pendingSensIsSystem_ = true;
+                        pendingSensServices_.clear();
+                        activeModal_ = ModalKind::ConfirmSensitiveAction;
+                    } else if (wasPressed.kind == HitKind::SvcChildStop && onStopService_) {
+                        onStopService_(selectedBrand_, instId, port, svc.packageName, svc.fullClassName, disp, false);
+                    } else if (wasPressed.kind != HitKind::SvcChildStop && onToggleService_) {
+                        onToggleService_(selectedBrand_, instId, port, svc.packageName, svc.fullClassName, disp, targetEnable, false);
                     }
                 }
             }
@@ -3332,14 +3566,21 @@ bool EmulatorView::OnMouseUp(float x, float y, const D2D1_RECT_F& bounds) {
         case HitKind::SvcAdvEnable: {
             if (wasPressed.index >= 0 && static_cast<size_t>(wasPressed.index) < filteredAdvSvcIndices_.size() && !busy_) {
                 const AndroidServiceEntry& svc = scan_.services[filteredAdvSvcIndices_[static_cast<size_t>(wasPressed.index)]];
-                if (!IsServiceItemBootLocked(svc)) {
-                    const std::wstring disp = Utf8ToWide(svc.shortName.empty() ? svc.fullClassName : svc.shortName);
-                    if (wasPressed.kind == HitKind::SvcAdvStop && onStopService_) {
-                        onStopService_(selectedBrand_, instId, port, svc.packageName, svc.fullClassName, disp);
-                    } else if (wasPressed.kind != HitKind::SvcAdvStop && onToggleService_) {
-                        const bool targetEnable = (wasPressed.kind == HitKind::SvcAdvEnable);
-                        onToggleService_(selectedBrand_, instId, port, svc.packageName, svc.fullClassName, disp, targetEnable);
-                    }
+                const std::wstring disp = Utf8ToWide(svc.shortName.empty() ? svc.fullClassName : svc.shortName);
+                const bool targetEnable = (wasPressed.kind == HitKind::SvcAdvEnable);
+                if (!targetEnable && IsServiceItemSensitiveWarning(svc)) {
+                    pendingSensKind_ = (wasPressed.kind == HitKind::SvcAdvStop)
+                        ? PendingSensitiveKind::SvcStop : PendingSensitiveKind::SvcDisable;
+                    pendingSensPkg_ = svc.packageName;
+                    pendingSensClass_ = svc.fullClassName;
+                    pendingSensLabel_ = disp;
+                    pendingSensIsSystem_ = true;
+                    pendingSensServices_.clear();
+                    activeModal_ = ModalKind::ConfirmSensitiveAction;
+                } else if (wasPressed.kind == HitKind::SvcAdvStop && onStopService_) {
+                    onStopService_(selectedBrand_, instId, port, svc.packageName, svc.fullClassName, disp, false);
+                } else if (wasPressed.kind != HitKind::SvcAdvStop && onToggleService_) {
+                    onToggleService_(selectedBrand_, instId, port, svc.packageName, svc.fullClassName, disp, targetEnable, false);
                 }
             }
             break;
@@ -3425,9 +3666,11 @@ bool EmulatorView::OnKeyDown(WPARAM vk) {
                     onRestoreOriginals_(selectedBrand_, GetSelectedInstanceId(), GetPort());
                 } else if (kind == ModalKind::ConfirmUninstallUserApp && onUninstallPackage_ && !modalUninstallPkg_.empty()) {
                     onUninstallPackage_(selectedBrand_, GetSelectedInstanceId(), GetPort(),
-                                        modalUninstallPkg_, modalUninstallName_, modalUninstallIsSystem_);
+                                        modalUninstallPkg_, modalUninstallName_, modalUninstallIsSystem_, false);
                 } else if (kind == ModalKind::ConfirmForceRestartHung && onConfirmForceRestart_) {
                     onConfirmForceRestart_(selectedBrand_, pendingRestartExePath_);
+                } else if (kind == ModalKind::ConfirmSensitiveAction) {
+                    DispatchPendingSensitiveAction(GetSelectedInstanceId(), GetPort());
                 }
             }
             return true;
@@ -3532,6 +3775,7 @@ bool EmulatorView::WantsHandCursor() const noexcept {
         case HitKind::BtnAutoOptimize:
         case HitKind::BtnRestore:
         case HitKind::BtnFixStartup:
+        case HitKind::BtnPurgeAndroidRam:
         case HitKind::DropBrand:
         case HitKind::BtnScanPort:
         case HitKind::BtnConnectOrRescan:
@@ -3543,6 +3787,22 @@ bool EmulatorView::WantsHandCursor() const noexcept {
         case HitKind::SearchClear:
         case HitKind::SubFilterPill:
         case HitKind::DeepTweakCard:
+        case HitKind::BtnRunRecommended:
+        case HitKind::BtnRestoreRecommended:
+        case HitKind::ResDpiPreset:
+        case HitKind::PointerSpeedPill:
+        case HitKind::StrictBgCapPill:
+        case HitKind::BtnMaintLogTrim:
+        case HitKind::BtnMaintDexopt:
+        case HitKind::ConfFpsPill:
+        case HitKind::ConfCpuMinus:
+        case HitKind::ConfCpuPlus:
+        case HitKind::ConfRamMinus:
+        case HitKind::ConfRamPlus:
+        case HitKind::ConfPromoToggle:
+        case HitKind::ConfBtnRead:
+        case HitKind::ConfBtnApply:
+        case HitKind::ConfBtnRestore:
         case HitKind::AppBtnDisable:
         case HitKind::AppBtnUninstall:
         case HitKind::AppBtnEnable:
@@ -3648,6 +3908,34 @@ bool EmulatorView::NeedsAnimation() const noexcept {
         return false;
     }
     return mgmtFadeAnimating_ || scroll_.IsAnimating();
+}
+
+void EmulatorView::DispatchPendingSensitiveAction(const std::wstring& instId, int port) {
+    const PendingSensitiveKind sk = pendingSensKind_;
+    pendingSensKind_ = PendingSensitiveKind::None;
+    switch (sk) {
+        case PendingSensitiveKind::AppDisable:
+            if (onTogglePackage_) onTogglePackage_(selectedBrand_, instId, port, pendingSensPkg_, pendingSensLabel_, false, true);
+            break;
+        case PendingSensitiveKind::AppUninstall:
+            if (onUninstallPackage_) onUninstallPackage_(selectedBrand_, instId, port, pendingSensPkg_, pendingSensLabel_, pendingSensIsSystem_, true);
+            break;
+        case PendingSensitiveKind::SvcGroupStop:
+            if (onStopServiceGroup_) onStopServiceGroup_(selectedBrand_, instId, port, pendingSensPkg_, pendingSensLabel_, pendingSensServices_, true);
+            break;
+        case PendingSensitiveKind::SvcGroupDisable:
+            if (onDisableServiceGroup_) onDisableServiceGroup_(selectedBrand_, instId, port, pendingSensPkg_, pendingSensLabel_, pendingSensServices_, true);
+            break;
+        case PendingSensitiveKind::SvcStop:
+            if (onStopService_) onStopService_(selectedBrand_, instId, port, pendingSensPkg_, pendingSensClass_, pendingSensLabel_, true);
+            break;
+        case PendingSensitiveKind::SvcDisable:
+            if (onToggleService_) onToggleService_(selectedBrand_, instId, port, pendingSensPkg_, pendingSensClass_, pendingSensLabel_, false, true);
+            break;
+        default:
+            break;
+    }
+    pendingSensServices_.clear();
 }
 
 void EmulatorView::PasteClipboardIntoActiveInput() {

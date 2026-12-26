@@ -7,6 +7,7 @@
 #include "core/OemVendorDetector.h"
 #include "core/SafetyWhitelist.h"
 #include "core/Win32Guards.h"
+#include "core/WinCompat.h"
 #include "engine/DynamicPriorityEngine.h"
 #include "engine/GameConfigEngine.h"
 #include "engine/WinRegistry.h"
@@ -610,6 +611,71 @@ std::string ExtractFirstGuidAscii(const std::string& text) {
         }
     }
     return {};
+}
+
+std::wstring GetSystemToolPath(const wchar_t* toolName) {
+    wchar_t sysDir[MAX_PATH]{};
+    const UINT len = ::GetSystemDirectoryW(sysDir, MAX_PATH);
+    if (len > 0 && len < MAX_PATH) {
+        std::wstring p(sysDir, len);
+        if (!p.empty() && p.back() != L'\\') {
+            p.push_back(L'\\');
+        }
+        return p + toolName;
+    }
+    return std::wstring(L"C:\\Windows\\System32\\") + toolName;
+}
+
+constexpr uint64_t kCfgMitigationMask = 0x00000F0000000000ULL;
+constexpr uint64_t kCfgForceOffBits   = 0x0000020000000000ULL;
+
+static constexpr const wchar_t* kNoisyAuditSubcats[] = {
+    L"{0CCE9215-69AE-11D9-BED3-505054503030}", // Logon
+    L"{0CCE9216-69AE-11D9-BED3-505054503030}", // Logoff
+    L"{0CCE921B-69AE-11D9-BED3-505054503030}", // Special Logon
+    L"{0CCE921D-69AE-11D9-BED3-505054503030}", // File System
+    L"{0CCE921E-69AE-11D9-BED3-505054503030}", // Registry
+    L"{0CCE9223-69AE-11D9-BED3-505054503030}", // Handle Manipulation
+    L"{0CCE922B-69AE-11D9-BED3-505054503030}", // Process Creation
+    L"{0CCE922C-69AE-11D9-BED3-505054503030}", // Process Termination
+    L"{0CCE922F-69AE-11D9-BED3-505054503030}", // Audit Policy Change
+    L"{0CCE9230-69AE-11D9-BED3-505054503030}", // Authentication Policy Change
+    L"{0CCE9231-69AE-11D9-BED3-505054503030}", // Authorization Policy Change
+};
+
+std::vector<std::string> ParseCsvLineRfc4180(std::string_view line) {
+    if (!line.empty() && line.back() == '\r') {
+        line.remove_suffix(1);
+    }
+    std::vector<std::string> cols;
+    std::string field;
+    bool inQuotes = false;
+    for (size_t i = 0; i < line.size(); ++i) {
+        const char ch = line[i];
+        if (inQuotes) {
+            if (ch == '"') {
+                if (i + 1 < line.size() && line[i + 1] == '"') {
+                    field.push_back('"');
+                    ++i;
+                } else {
+                    inQuotes = false;
+                }
+            } else {
+                field.push_back(ch);
+            }
+        } else {
+            if (ch == ',' ) {
+                cols.push_back(std::move(field));
+                field.clear();
+            } else if (ch == '"' && field.empty()) {
+                inQuotes = true;
+            } else {
+                field.push_back(ch);
+            }
+        }
+    }
+    cols.push_back(std::move(field));
+    return cols;
 }
 
 std::wstring GetPowerShellExe() {
@@ -4217,8 +4283,12 @@ bool QueryBcdeditAction(const TweakAction& a, const BatchQueryCache* cache) {
 bool QueryPowerShellSafeAction(const TweakAction& a, const BatchQueryCache* cache) {
     const std::string tok = ToLowerAscii(WideToUtf8(a.queryToken));
     const std::string applyLower = ToLowerAscii(WideToUtf8(a.commandApply));
+    const uint32_t osBuild = compat::GetWindowsVersionQuick().build;
 
     if (tok.find("mmagent_all") != std::string::npos) {
+        if (osBuild < 10240u) {
+            return false;
+        }
         const CommandResult r = RunPowerShell(
             L"$m=Get-MMAgent; Write-Output ([string]$m.MemoryCompression + '|' + [string]$m.PageCombining)",
             8000);
@@ -4227,6 +4297,9 @@ bool QueryPowerShellSafeAction(const TweakAction& a, const BatchQueryCache* cach
     }
 
     if (tok.find("memcomp") != std::string::npos || applyLower.find("memorycompression") != std::string::npos) {
+        if (osBuild < 10240u) {
+            return false;
+        }
         if (cache && cache->mmKnown) {
             return !cache->mmEnabled;
         }
@@ -4235,6 +4308,9 @@ bool QueryPowerShellSafeAction(const TweakAction& a, const BatchQueryCache* cach
     }
 
     if (tok.find("wol") != std::string::npos || applyLower.find("wakeonmagicpacket") != std::string::npos) {
+        if (osBuild < 9200u) {
+            return false;
+        }
         const HardwareProfile hwProfile = HardwareProfileDetector::GetCached();
         if (hwProfile.isWifiDriverLocked()) {
             return false;
@@ -4947,6 +5023,9 @@ int QuerySingleActionState(const std::string& tweakId,
         }
 
         case ActionKind::NetAdapterPowerOff: {
+            if (compat::GetWindowsVersionQuick().build < 9200u) {
+                return 0;
+            }
             const HardwareProfile hwProfile = HardwareProfileDetector::GetCached();
             if (hwProfile.isWifiDriverLocked()) {
                 return 0;
@@ -5224,29 +5303,6 @@ int QuerySingleActionState(const std::string& tweakId,
                 }
             }
             return 1;
-        }
-
-        case ActionKind::DefenderRealtimeOptIn: {
-            const auto tp = WinRegistry::ReadDword(
-                HKEY_LOCAL_MACHINE,
-                L"SOFTWARE\\Microsoft\\Windows Defender\\Features",
-                L"TamperProtection");
-            if (tp.has_value() && *tp == 5u) {
-                return 0;
-            }
-            const auto antiSpy = WinRegistry::ReadDword(
-                HKEY_LOCAL_MACHINE,
-                L"SOFTWARE\\Policies\\Microsoft\\Windows Defender",
-                L"DisableAntiSpyware");
-            const auto rtMon = WinRegistry::ReadDword(
-                HKEY_LOCAL_MACHINE,
-                L"SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Real-Time Protection",
-                L"DisableRealtimeMonitoring");
-            const auto bhMon = WinRegistry::ReadDword(
-                HKEY_LOCAL_MACHINE,
-                L"SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Real-Time Protection",
-                L"DisableBehaviorMonitoring");
-            return (antiSpy.value_or(0u) == 1u && rtMon.value_or(0u) == 1u && bhMon.value_or(0u) == 1u) ? 1 : 0;
         }
 
         case ActionKind::UsbHidEpmOff: {
@@ -5772,6 +5828,67 @@ int QuerySingleActionState(const std::string& tweakId,
                 }
             }
             return 1;
+        }
+
+        case ActionKind::IfeoGameCfgOff: {
+            const auto entries = GameConfigEngine::GetIfeoPresetEntries();
+            int gameCount = 0;
+            for (const auto& e : entries) {
+                if (e.isUpdaterLower || GameConfigEngine::IsForbiddenIfeoExe(e.exeName)) {
+                    continue;
+                }
+                ++gameCount;
+                const std::wstring keyPath =
+                    L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\" + e.exeName;
+                const auto q = WinRegistry::ReadQword(HKEY_LOCAL_MACHINE, keyPath, L"MitigationOptions");
+                if (!q.has_value() || (*q & kCfgMitigationMask) != kCfgForceOffBits) {
+                    return 0;
+                }
+            }
+            return (gameCount > 0) ? 1 : -1;
+        }
+
+        case ActionKind::AuditPolicyMin: {
+            const auto saved = BackupManager::Instance().GetCustomOriginal("auditpol_orig_csv");
+            if (!saved.has_value() || saved->empty()) {
+                return 0;
+            }
+            if (cache && cache->fastNoSubprocess) {
+                return 1;
+            }
+            const CommandResult cr = RunHidden(
+                GetSystemToolPath(L"auditpol.exe"),
+                L"/get /category:* /r",
+                8000);
+            if (cr.exitCode != 0 || cr.stdoutText.empty()) {
+                return 0;
+            }
+            int foundCount = 0;
+            int disabledCount = 0;
+            std::istringstream iss(cr.stdoutText);
+            std::string line;
+            bool headerSkipped = false;
+            while (std::getline(iss, line)) {
+                if (!headerSkipped) { headerSkipped = true; continue; }
+                if (line.empty()) continue;
+                const auto cols = ParseCsvLineRfc4180(line);
+                if (cols.size() < 5) continue;
+                bool isTarget = false;
+                for (const wchar_t* tg : kNoisyAuditSubcats) {
+                    if (::_stricmp(cols[3].c_str(), WideToUtf8(tg).c_str()) == 0) {
+                        isTarget = true;
+                        break;
+                    }
+                }
+                if (!isTarget) continue;
+                ++foundCount;
+                const std::string incLow = ToLowerAscii(cols[4]);
+                if (incLow.find("success") == std::string::npos &&
+                    incLow.find("failure") == std::string::npos) {
+                    ++disabledCount;
+                }
+            }
+            return (foundCount > 0 && disabledCount == foundCount) ? 1 : 0;
         }
     }
 
@@ -6451,6 +6568,9 @@ OpResult ExecuteSingleAction(const std::string& id,
         }
 
         case ActionKind::NetAdapterPowerOff: {
+            if (compat::GetWindowsVersionQuick().build < 9200u) {
+                return {false, ERROR_OLD_WIN_VERSION, L"Cần Windows 8/10/11 để cấu hình tiết kiệm điện adapter mạng qua PowerShell"};
+            }
             const HardwareProfile hwProfile = HardwareProfileDetector::GetCached();
             if (enable) {
                 if (hwProfile.isWifiDriverLocked()) {
@@ -6639,7 +6759,15 @@ OpResult ExecuteSingleAction(const std::string& id,
         }
 
         case ActionKind::PowerShellSafe: {
+            const uint32_t osBuild = compat::GetWindowsVersionQuick().build;
             const std::string tok = ToLowerAscii(WideToUtf8(a.queryToken));
+            if ((tok.find("mmagent_all") != std::string::npos || tok.find("memcomp") != std::string::npos) &&
+                osBuild < 10240u) {
+                return {false, ERROR_OLD_WIN_VERSION, L"Memory Compression chỉ hỗ trợ Windows 10/11"};
+            }
+            if (tok.find("wol") != std::string::npos && osBuild < 9200u) {
+                return {false, ERROR_OLD_WIN_VERSION, L"Cần Windows 8/10/11 để cấu hình adapter mạng qua PowerShell"};
+            }
             if (tok.find("mmagent_all") != std::string::npos) {
                 const bool curBothOff = QueryPowerShellSafeAction(a, nullptr);
                 backup.RecordCustomOriginalOnce("mm_agent_all_orig", curBothOff ? "disabled" : "enabled");
@@ -7024,38 +7152,6 @@ OpResult ExecuteSingleAction(const std::string& id,
                         (void)AtomicWriteUtf8File(discordPath, restored, &writeErr);
                     }
                 }
-                return {true, ERROR_SUCCESS, L"OK"};
-            }
-        }
-
-        case ActionKind::DefenderRealtimeOptIn: {
-            static constexpr const wchar_t* kDefPol = L"SOFTWARE\\Policies\\Microsoft\\Windows Defender";
-            static constexpr const wchar_t* kDefRtPol = L"SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Real-Time Protection";
-            if (enable) {
-                const auto tp = WinRegistry::ReadDword(
-                    HKEY_LOCAL_MACHINE,
-                    L"SOFTWARE\\Microsoft\\Windows Defender\\Features",
-                    L"TamperProtection");
-                if (tp.has_value() && *tp == 5u) {
-                    backup.LogError(id, "DefenderTamperProtection", ERROR_ACCESS_DENIED,
-                                    "TamperProtection=5 active; user must disable Tamper Protection in Windows Security first");
-                    return {false, ERROR_ACCESS_DENIED,
-                            L"Windows Tamper Protection đang bật — hãy mở Windows Security và tắt Bảo vệ chống giả mạo thủ công trước rồi thử lại."};
-                }
-                const OpResult r1 = WinRegistry::WriteDword(id, HKEY_LOCAL_MACHINE, kDefPol, L"DisableAntiSpyware", 1u);
-                if (!r1.ok) return r1;
-                const OpResult r2 = WinRegistry::WriteDword(id, HKEY_LOCAL_MACHINE, kDefRtPol, L"DisableRealtimeMonitoring", 1u);
-                if (!r2.ok) return r2;
-                const OpResult r3 = WinRegistry::WriteDword(id, HKEY_LOCAL_MACHINE, kDefRtPol, L"DisableBehaviorMonitoring", 1u);
-                if (!r3.ok) return r3;
-                return {true, ERROR_SUCCESS, L"OK"};
-            } else {
-                const OpResult r1 = RevertRegDwordAction(id, HKEY_LOCAL_MACHINE, kDefPol, L"DisableAntiSpyware", false, 0u);
-                if (!r1.ok) return r1;
-                const OpResult r2 = RevertRegDwordAction(id, HKEY_LOCAL_MACHINE, kDefRtPol, L"DisableRealtimeMonitoring", false, 0u);
-                if (!r2.ok) return r2;
-                const OpResult r3 = RevertRegDwordAction(id, HKEY_LOCAL_MACHINE, kDefRtPol, L"DisableBehaviorMonitoring", false, 0u);
-                if (!r3.ok) return r3;
                 return {true, ERROR_SUCCESS, L"OK"};
             }
         }
@@ -8437,6 +8533,101 @@ OpResult ExecuteSingleAction(const std::string& id,
                 return {true, ERROR_SUCCESS, L"OK"};
             }
         }
+
+        case ActionKind::IfeoGameCfgOff: {
+            const auto entries = GameConfigEngine::GetIfeoPresetEntries();
+            int touched = 0;
+            for (const auto& e : entries) {
+                if (e.isUpdaterLower || GameConfigEngine::IsForbiddenIfeoExe(e.exeName)) {
+                    continue;
+                }
+                const std::wstring keyPath =
+                    L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\" + e.exeName;
+                if (enable) {
+                    const uint64_t cur = WinRegistry::ReadQword(HKEY_LOCAL_MACHINE, keyPath, L"MitigationOptions").value_or(0ULL);
+                    const uint64_t next = (cur & ~kCfgMitigationMask) | kCfgForceOffBits;
+                    const OpResult r = WinRegistry::WriteQword(id, HKEY_LOCAL_MACHINE, keyPath, L"MitigationOptions", next);
+                    if (!r.ok) {
+                        return r;
+                    }
+                } else {
+                    const std::string keyId = WinRegistry::MakeKeyId(HKEY_LOCAL_MACHINE, keyPath, L"MitigationOptions");
+                    if (backup.GetRegOriginal(keyId).has_value()) {
+                        const OpResult r = WinRegistry::RevertValue(id, HKEY_LOCAL_MACHINE, keyPath, L"MitigationOptions");
+                        if (!r.ok) {
+                            return r;
+                        }
+                    }
+                }
+                ++touched;
+            }
+            if (touched == 0) {
+                return {false, ERROR_NOT_FOUND, L"Không có cấu hình tệp game hợp lệ để chỉnh CFG."};
+            }
+            return {true, ERROR_SUCCESS, L"OK"};
+        }
+
+        case ActionKind::AuditPolicyMin: {
+            const std::wstring auditExe = GetSystemToolPath(L"auditpol.exe");
+            if (enable) {
+                const CommandResult snap = RunHidden(auditExe, L"/get /category:* /r", 10000);
+                if (snap.exitCode != 0 || snap.stdoutText.empty()) {
+                    backup.LogError(id, "auditpol(/get)", static_cast<DWORD>(snap.exitCode), snap.stderrText);
+                    return {false, static_cast<DWORD>(snap.exitCode ? snap.exitCode : ERROR_ACCESS_DENIED),
+                            L"Không thể sao lưu chính sách kiểm toán (auditpol) gốc của Windows."};
+                }
+                if (!backup.RecordCustomOriginalOnce("auditpol_orig_csv", snap.stdoutText)) {
+                    return {false, ERROR_WRITE_FAULT, L"Không thể lưu bản sao lưu chính sách kiểm toán gốc."};
+                }
+                int applied = 0;
+                for (const wchar_t* guid : kNoisyAuditSubcats) {
+                    const std::wstring args =
+                        std::wstring(L"/set /subcategory:") + guid + L" /success:disable /failure:disable";
+                    const CommandResult cr = RunHidden(auditExe, args, 8000);
+                    if (cr.exitCode == 0) {
+                        ++applied;
+                    }
+                }
+                if (applied == 0) {
+                    return {false, ERROR_ACCESS_DENIED,
+                            L"Không thể thay đổi chính sách kiểm toán nền trên phiên bản Windows này."};
+                }
+                return {true, ERROR_SUCCESS, L"OK"};
+            } else {
+                const auto saved = backup.GetCustomOriginal("auditpol_orig_csv");
+                if (!saved.has_value() || saved->empty()) {
+                    return {true, ERROR_SUCCESS, L"OK"};
+                }
+                std::istringstream iss(*saved);
+                std::string line;
+                bool headerSkipped = false;
+                while (std::getline(iss, line)) {
+                    if (!headerSkipped) { headerSkipped = true; continue; }
+                    if (line.empty()) continue;
+                    // CSV: Machine,Target,Subcategory,Subcategory GUID,Inclusion Setting,Setting Value
+                    const auto cols = ParseCsvLineRfc4180(line);
+                    if (cols.size() < 5) continue;
+                    const std::string& guidAscii = cols[3];
+                    bool isTarget = false;
+                    for (const wchar_t* tg : kNoisyAuditSubcats) {
+                        if (::_stricmp(guidAscii.c_str(), WideToUtf8(tg).c_str()) == 0) {
+                            isTarget = true;
+                            break;
+                        }
+                    }
+                    if (!isTarget) continue;
+                    const std::string incLow = ToLowerAscii(cols[4]);
+                    const bool suc = (incLow.find("success") != std::string::npos);
+                    const bool fail = (incLow.find("failure") != std::string::npos);
+                    const std::wstring args =
+                        L"/set /subcategory:" + Utf8ToWide(guidAscii) +
+                        L" /success:" + (suc ? L"enable" : L"disable") +
+                        L" /failure:" + (fail ? L"enable" : L"disable");
+                    (void)RunHidden(auditExe, args, 8000);
+                }
+                return {true, ERROR_SUCCESS, L"OK"};
+            }
+        }
     }
 
     return {false, ERROR_NOT_SUPPORTED, L"Không hỗ trợ loại thao tác này"};
@@ -8454,6 +8645,21 @@ OpResult ExecuteTweakDef(const TweakDef& def, bool enable, const HardwareSnapsho
                     HardwareProfileDetector::ProfileAuditName(hwProfile.profile));
             return {false, ERROR_ACCESS_DENIED, HardwareLockReasonForProfile(hwProfile)};
         }
+    }
+
+    const uint32_t curOsBuild = compat::GetWindowsVersionQuick().build;
+    if (enable && curOsBuild > 0u) {
+        if (def.minOsBuild > 0u && curOsBuild < def.minOsBuild) {
+            return {false, ERROR_OLD_WIN_VERSION, L"Phiên bản Windows hiện tại không hỗ trợ tinh chỉnh này."};
+        }
+        if (def.maxOsBuild > 0u && curOsBuild > def.maxOsBuild) {
+            return {false, ERROR_NOT_SUPPORTED, L"Tinh chỉnh này chỉ áp dụng cho Windows 7 / 8 / 8.1."};
+        }
+    }
+
+    if (enable && def.id == "adv_legacy_tablet_input_off" &&
+        ::GetSystemMetrics(SM_MAXIMUMTOUCHES) > 0) {
+        return {false, ERROR_NOT_SUPPORTED, L"Phát hiện màn hình cảm ứng — giữ nguyên TabletInputService."};
     }
 
     if (enable && def.minRamGbForAuto > 0 && hw.ramTotalGB > 0.1 &&
@@ -8574,6 +8780,10 @@ TweakViewItem BuildViewItemForDef(const TweakDef& def,
     item.requiresReboot = def.requiresReboot;
     item.optInOnly = def.optInOnly;
     item.minRamGbForAuto = def.minRamGbForAuto;
+    item.minOsBuild = def.minOsBuild;
+    item.maxOsBuild = def.maxOsBuild;
+    item.maxRamGbForAuto = def.maxRamGbForAuto;
+    item.lowSpecRecommended = def.lowSpecRecommended;
     item.gpuFilter = def.gpuFilter;
     item.icon = def.icon;
     item.affects = def.affects;
@@ -8666,6 +8876,26 @@ TweakViewItem BuildViewItemForDef(const TweakDef& def,
         }
     }
 
+    // OS build filter (hide/lock Win10+ tweaks on Win7/8 and Win7/8-only tweaks on Win10/11)
+    if (const uint32_t curOsBuild = compat::GetWindowsVersionQuick().build; curOsBuild > 0u) {
+        if (def.minOsBuild > 0u && curOsBuild < def.minOsBuild) {
+            item.applicable = false;
+            item.active = false;
+            item.compatPill = (def.minOsBuild >= 10240u) ? L"Chỉ Windows 10/11" : L"Cần Windows mới hơn";
+        } else if (def.maxOsBuild > 0u && curOsBuild > def.maxOsBuild) {
+            item.applicable = false;
+            item.active = false;
+            item.compatPill = L"Chỉ Win 7 / 8 / 8.1";
+        }
+    }
+
+    if (item.applicable && def.id == "adv_legacy_tablet_input_off" &&
+        ::GetSystemMetrics(SM_MAXIMUMTOUCHES) > 0) {
+        item.applicable = false;
+        item.active = false;
+        item.compatPill = L"Có màn cảm ứng";
+    }
+
     // 2. Wave 53 A2.2 HARD RAM threshold guard & SSD/Hybrid-CPU hardware applicability checks
     if (def.minRamGbForAuto > 0 && hw.ramTotalGB > 0.1 &&
         hw.ramTotalGB < static_cast<double>(def.minRamGbForAuto) - 0.5) {
@@ -8693,7 +8923,7 @@ TweakViewItem BuildViewItemForDef(const TweakDef& def,
         (def.id == "hw_cpu_hetero_policy" || def.id == "hw_cpu_hetero_effect_ac") &&
         !DynamicPriorityEngine::IsHybridCpuSupported()) {
         item.applicable = false;
-        item.compatPill = L"Chỉ dành cho CPU nhân lai";
+        item.compatPill = L"CPU nhân lai";
     }
 
     if (item.applicable) {
@@ -9108,10 +9338,20 @@ TweakViewItem BuildViewItemForDef(const TweakDef& def,
             std::wstring tradeoff =
                 L"Tác động sâu tới lớp bảo vệ hệ thống, nhiệt độ hoặc cơ chế lập lịch phần cứng" +
                 std::wstring(def.requiresReboot ? L" và yêu cầu khởi động lại máy." : L".");
-            if (def.id == "adv_sec_vbs_hvci_off" || def.id == "adv_vbs_hvci") {
+            if (def.id == "adv_sec_vbs_hvci_off") {
                 tradeoff = L"Giảm lớp cách ly ảo hóa bảo vệ bộ nhớ nhân khỏi mã độc và cần khởi động lại máy.";
-            } else if (def.id == "adv_sec_defender_rt_off" || def.id == "adv_defender_realtime_policy") {
-                tradeoff = L"Tạm dừng quét bảo vệ thời gian thực của Windows Defender, tăng nguy cơ từ tệp tải không rõ nguồn gốc.";
+            } else if (def.id == "hw_sec_game_cfg_off") {
+                tradeoff = L"Tắt Control Flow Guard (CFG) riêng cho tệp game qua IFEO; giảm bảo vệ bộ nhớ và có thể xung đột anti-cheat (Vanguard/EAC/BattlEye).";
+            } else if (def.id == "ov_sec_zone_check_off") {
+                tradeoff = L"Tắt cảnh báo nguồn Internet khi mở tệp/bộ cài tải về; tăng nguy cơ mở nhầm tệp lạ chứa mã độc.";
+            } else if (def.id == "adv_sec_vuln_driver_blocklist_off") {
+                tradeoff = L"Tắt danh sách chặn driver nhân có lỗ hổng (22H2+); rủi ro tấn công kernel cao hơn, có thể xung đột anti-cheat và cần khởi động lại máy.";
+            } else if (def.id == "adv_sec_audit_overhead_min") {
+                tradeoff = L"Giảm ghi nhận kiểm toán bảo mật nền (vẫn giữ Event Log hệ thống để dò BSOD); giảm khả năng truy vết đăng nhập và bảo mật.";
+            } else if (def.id == "adv_sec_fw_private_notify_log_off") {
+                tradeoff = L"Tắt thông báo & ghi log Firewall cho mạng Private/Domain (giữ nguyên PublicProfile); không nên bật nếu máy dùng Wi-Fi công cộng.";
+            } else if (def.id == "adv_spectre_mitigation") {
+                tradeoff = L"Tắt giảm thiểu Spectre v2 & Meltdown theo bitmask Microsoft KB4073119 (3/3); giảm bảo mật phần cứng CPU và cần khởi động lại máy.";
             } else if (def.id == "adv_sec_wu_services_off") {
                 tradeoff = L"Ngừng tự động cập nhật bản vá bảo mật Windows và cần khởi động lại máy để có hiệu lực.";
             } else if (def.id == "adv_sec_firewall_off") {
@@ -9597,13 +9837,8 @@ TweakOpSummary TweakEngine::SetTweakEnabled(const std::string& id, bool enable) 
     const OpResult res = ExecuteTweakDef(def, enable, hw_);
 
     if (!res.ok) {
-        const bool isDefenderTamperBlocked =
-            (id.rfind("adv_defender", 0) == 0 || id == "adv_sec_defender_rt_off") &&
-            (res.errCode == ERROR_ACCESS_DENIED);
         const bool wasLocked = backup.IsTweakUserEnabled(id);
-        item.active = (enable && isDefenderTamperBlocked)
-                          ? false
-                          : (wasLocked || QueryTweakDefRealState(def, hw_, nullptr));
+        item.active = wasLocked || QueryTweakDefRealState(def, hw_, nullptr);
         if (!item.active) {
             item.pendingReboot = false;
         }
@@ -9612,14 +9847,7 @@ TweakOpSummary TweakEngine::SetTweakEnabled(const std::string& id, bool enable) 
         }
         summary.ok = false;
         summary.failedCount = 1;
-        if (isDefenderTamperBlocked) {
-            backup.LogError(id, "DefenderTamperProtection", res.errCode,
-                            "Blocked by Windows Security Tamper Protection");
-            summary.toastMessage =
-                (!res.message.empty() && res.message != L"OK")
-                    ? res.message
-                    : L"Windows Tamper Protection đang chặn thay đổi này — hãy tắt Bảo vệ chống giả mạo trong Windows Security rồi thử lại.";
-        } else if (!res.message.empty() && res.message != L"OK") {
+        if (!res.message.empty() && res.message != L"OK") {
             summary.toastMessage = res.message;
         } else {
             summary.toastMessage = L"Không thể áp dụng: " + item.title + L". Đã giữ nguyên trạng thái cũ.";
@@ -10097,8 +10325,8 @@ void ApplyWave53ClassificationToList(std::vector<TweakDef>& list) {
         "adv_bcd_tsc_enhanced",
         "adv_bcd_lowlat_clean",
         "adv_hyperv_off",
-        "adv_vbs_hvci",
         "adv_sec_vbs_hvci_off",
+        "adv_sec_vuln_driver_blocklist_off",
         "adv_spectre_mitigation",
         "adv_cfg_sehop_off",
         "adv_credential_guard_off",
@@ -10425,28 +10653,50 @@ const std::vector<std::string>& TweakEngine::GetBaseline267TweakIds() {
         "net_afd_buf", "net_tcp_sack_fast_rec", "net_tcp_tcb_hash_scale", "net_sys_resp_zero",
         "net_lan_eee_intmod_flow_off", "net_ipv6_tunnels_off", "net_wifi_adv_opt", "net_lan_lso_green_off",
         "net_virtual_adapters_off",
-        // Advanced (73)
+        // Advanced (68; retired: adv_vbs_hvci, plus 4 Defender IDs removed)
         "adv_end_task", "adv_fast_startup", "adv_device_meta", "adv_maint_wake",
         "adv_crash_dump", "adv_wu_drivers", "adv_wu_no_reboot", "adv_sensors",
         "adv_insider_lock", "adv_wer_reg", "adv_telemetry_tasks", "adv_appcompat",
         "adv_cloud_clipboard", "adv_remote_assist", "adv_autologger_diag", "adv_cloud_content",
         "adv_logon_acrylic", "adv_kill_svc_timeout", "adv_verbose_boot", "adv_low_disk_warn",
         "adv_biometric", "adv_rtc_wake", "adv_uwp_away_delay", "adv_hyperv_off",
-        "adv_vbs_hvci", "adv_spectre_mitigation", "adv_cfg_sehop_off", "adv_smartscreen_off",
-        "adv_uac_minimal", "adv_defender_realtime_policy", "adv_exploit_guard_off", "adv_credential_guard_off",
+        // retired: "adv_vbs_hvci" consolidated into "adv_sec_vbs_hvci_off"
+        "adv_spectre_mitigation", "adv_cfg_sehop_off", "adv_smartscreen_off",
+        "adv_uac_minimal", "adv_credential_guard_off",
         "adv_dma_guard_off", "adv_pagefile_disable", "adv_mmagent_all_off", "adv_kernel_pool_opt",
         "adv_worker_threads_opt", "adv_bcd_tsc_enhanced", "adv_cpu_cstates_off", "adv_nic_msi_mode",
         "adv_dpc_distribute_timers", "adv_win32_prio_extreme", "adv_mmcss_net_unthrottle", "adv_gpu_preemption_global",
         "adv_dwm_flip_latency", "adv_nvme_extreme_io", "adv_timer_coalesce_off", "adv_etw_autologger_deep",
         "adv_sched_tasks_ultra", "adv_aux_drivers_start4", "adv_usb_hub_ac_lan_only", "adv_dwm_compose_lowlat",
-        "adv_csrss_input_resp", "adv_bcd_lowlat_clean", "adv_sec_vbs_hvci_off", "adv_sec_defender_rt_off",
+        "adv_csrss_input_resp", "adv_bcd_lowlat_clean", "adv_sec_vbs_hvci_off",
         "adv_sec_wu_services_off", "adv_sec_firewall_off", "adv_gpu_interrupt_affinity", "adv_startup_delay_zero",
         "adv_ai_process_strip_deep", "adv_ai_etw_trace_ultra", "adv_ai_cpu_throttling_hidden", "adv_ai_dxg_sched_lowlat",
-        "adv_ai_mmcss_games_ultra", "adv_ai_nvme_pcie_ac_deep", "adv_ai_kernel_io_fast", "adv_ai_defender_tasks_off",
+        "adv_ai_mmcss_games_ultra", "adv_ai_nvme_pcie_ac_deep", "adv_ai_kernel_io_fast",
         "adv_ai_aux_drivers_deep_start4", "adv_ai_prelaunch_search_strip", "adv_ifeo_game_prio", "adv_fth_off",
         "adv_modern_standby_off",
     };
     return kBaseline267;
+}
+
+bool TweakEngine::RunSecurityHelpersSelfTest(std::string& outError) {
+    // 1. CFG MitigationOptions read-modify-write preserves unrelated bits.
+    constexpr uint64_t kOrig = 0x0000100000000005ULL;
+    constexpr uint64_t kNext = (kOrig & ~kCfgMitigationMask) | kCfgForceOffBits;
+    static_assert(kNext == 0x0000120000000005ULL, "CFG bitmask read-modify-write mismatch");
+    static_assert((kNext & kCfgMitigationMask) == kCfgForceOffBits, "CFG force-off bits mismatch");
+
+    // 2. RFC-4180 CSV parser handles quoted commas, escaped quotes, and trailing CR.
+    const auto cols = ParseCsvLineRfc4180(
+        "PC,System,\"File System, \"\"Test\"\"\",{0CCE921D-69AE-11D9-BED3-505054503030},\"Success, Failure\",3\r");
+    if (cols.size() != 6 ||
+        cols[2] != "File System, \"Test\"" ||
+        cols[3] != "{0CCE921D-69AE-11D9-BED3-505054503030}" ||
+        cols[4] != "Success, Failure" ||
+        cols[5] != "3") {
+        outError = "ParseCsvLineRfc4180 failed";
+        return false;
+    }
+    return true;
 }
 
 } // namespace volt

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 
-project(VOLT VERSION 3.3.4 LANGUAGES CXX)
+project(VOLT VERSION 3.3.5 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -66,6 +66,7 @@ set(VOLT_SOURCES
     src/engine/ProToolsEngine.cpp
     src/engine/ShutdownScheduler.cpp
     src/engine/FastDownloadEngine.cpp
+    src/engine/AppOptimizerEngine.cpp
     src/engine/DriverBackupEngine.cpp
     src/engine/DuplicateFinderEngine.cpp
     src/engine/KeyRemapEngine.cpp
@@ -80,6 +81,7 @@ set(VOLT_SOURCES
     src/ui/LegalModal.cpp
     src/ui/ConfirmRevertModal.cpp
     src/ui/LiveMetricsChart.cpp
+    src/ui/AssistantPopup.cpp
     src/ui/MainWindow.cpp
     src/views/HomeView.cpp
     src/views/TurboView.cpp
@@ -95,6 +97,7 @@ set(VOLT_SOURCES
     src/views/PowerSubView.cpp
     src/views/ShutdownSubView.cpp
     src/views/DownloadSubView.cpp
+    src/views/AppOptimizerSubView.cpp
     src/views/DriverBackupSubView.cpp
     src/views/DuplicateFinderSubView.cpp
     src/views/KeyRemapSubView.cpp
@@ -127,8 +130,8 @@ target_compile_definitions(VOLT PRIVATE
     _UNICODE
     NOMINMAX
     WIN32_LEAN_AND_MEAN
-    WINVER=0x0A00
-    _WIN32_WINNT=0x0A00
+    WINVER=0x0601
+    _WIN32_WINNT=0x0601
 )
 
 if(MSVC)
@@ -147,6 +150,7 @@ if(MSVC)
             /GL
             /Gy
             /Gw
+            /guard:cf
             /DNDEBUG
         >
     )
@@ -161,6 +165,9 @@ if(MSVC)
             /LTCG
             /OPT:REF
             /OPT:ICF
+            /DEBUG:NONE
+            /Brepro
+            /GUARD:CF
         >
     )
 endif()
@@ -173,6 +180,7 @@ target_link_libraries(VOLT PRIVATE
     wbemuuid.lib
     ole32.lib
     oleaut32.lib
+    uuid.lib
     advapi32.lib
     shell32.lib
     psapi.lib
@@ -191,6 +199,8 @@ target_link_libraries(VOLT PRIVATE
     setupapi.lib
     taskschd.lib
     version.lib
+    wintrust.lib
+    crypt32.lib
 )
 
 set_source_files_properties(resources/app.rc PROPERTIES
@@ -226,7 +236,7 @@ add_executable(VOLT_Setup WIN32 ${VOLT_SETUP_SOURCES})
 add_dependencies(VOLT_Setup VOLT)
 
 set_source_files_properties(installer/SetupResources.rc PROPERTIES
-    OBJECT_DEPENDS "${VOLT_RELEASE_EXE};${CMAKE_SOURCE_DIR}/src/core/AppVersion.h;${CMAKE_SOURCE_DIR}/resources/app.manifest;${CMAKE_SOURCE_DIR}/assets/volt.ico;${CMAKE_SOURCE_DIR}/installer/default_auth_config.json;${CMAKE_SOURCE_DIR}/installer/default_update_config.json"
+    OBJECT_DEPENDS "${VOLT_RELEASE_EXE};${CMAKE_SOURCE_DIR}/src/core/AppVersion.h;${CMAKE_SOURCE_DIR}/installer/setup.manifest;${CMAKE_SOURCE_DIR}/assets/volt.ico;${CMAKE_SOURCE_DIR}/installer/default_auth_config.json;${CMAKE_SOURCE_DIR}/installer/default_update_config.json"
 )
 
 set_target_properties(VOLT_Setup PROPERTIES
@@ -245,8 +255,8 @@ target_compile_definitions(VOLT_Setup PRIVATE
     _UNICODE
     NOMINMAX
     WIN32_LEAN_AND_MEAN
-    WINVER=0x0A00
-    _WIN32_WINNT=0x0A00
+    WINVER=0x0601
+    _WIN32_WINNT=0x0601
 )
 
 if(MSVC)
@@ -265,6 +275,7 @@ if(MSVC)
             /GL
             /Gy
             /Gw
+            /guard:cf
             /DNDEBUG
         >
     )
@@ -279,6 +290,9 @@ if(MSVC)
             /LTCG
             /OPT:REF
             /OPT:ICF
+            /DEBUG:NONE
+            /Brepro
+            /GUARD:CF
         >
     )
 endif()

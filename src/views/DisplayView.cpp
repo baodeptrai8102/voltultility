@@ -235,6 +235,51 @@ const wchar_t* RefreshRateHintLabel(uint32_t hz, uint32_t maxHz) noexcept {
 
 } // namespace
 
+const std::vector<DisplayView::HzCandidate>& DisplayView::GetCachedCandidateHzList(const DisplayResolutionGroup* grp) const {
+    if (!grp) {
+        cachedHzCandidates_.clear();
+        cachedHzMonIdx_ = -1;
+        cachedHzW_ = 0;
+        cachedHzH_ = 0;
+        cachedHzDirty_ = true;
+        return cachedHzCandidates_;
+    }
+    if (!cachedHzDirty_ &&
+        cachedHzMonIdx_ == selectedMonitorIdx_ &&
+        cachedHzW_ == selectedW_ &&
+        cachedHzH_ == selectedH_) {
+        return cachedHzCandidates_;
+    }
+    cachedHzCandidates_.clear();
+    auto containsHz = [&](uint32_t v) noexcept {
+        for (const auto& c : cachedHzCandidates_) {
+            if (c.hz == v) return true;
+        }
+        return false;
+    };
+    for (uint32_t hz : grp->refreshRates) {
+        if (!containsHz(hz)) {
+            cachedHzCandidates_.push_back({hz, true});
+        }
+    }
+    static constexpr uint32_t kPopularOcHz[] = {
+        60U, 65U, 70U, 72U, 75U, 80U, 85U, 90U, 100U, 120U, 144U, 165U, 240U
+    };
+    for (uint32_t hz : kPopularOcHz) {
+        if (!containsHz(hz)) {
+            cachedHzCandidates_.push_back({hz, false});
+        }
+    }
+    std::sort(cachedHzCandidates_.begin(), cachedHzCandidates_.end(), [](const HzCandidate& a, const HzCandidate& b) {
+        return a.hz < b.hz;
+    });
+    cachedHzMonIdx_ = selectedMonitorIdx_;
+    cachedHzW_ = selectedW_;
+    cachedHzH_ = selectedH_;
+    cachedHzDirty_ = false;
+    return cachedHzCandidates_;
+}
+
 DisplayView::DisplayView() = default;
 
 DisplayView::~DisplayView() {
@@ -249,6 +294,7 @@ void DisplayView::SetCallbacks(DisplayViewCallbacks cb) {
 void DisplayView::SetMonitors(const std::vector<DisplayMonitorInfo>& monitors) {
     const std::wstring prevDev = ActiveDeviceName();
     monitors_ = monitors;
+    cachedHzDirty_ = true;
 
     selectedMonitorIdx_ = 0;
     if (!prevDev.empty()) {
@@ -559,10 +605,11 @@ DisplayView::LayoutMetrics DisplayView::ComputeLayout(const D2D1_RECT_F& bounds)
             m.resScrollThumb = D2D1::RectF(m.resScrollTrack.left, thumbTop, m.resScrollTrack.right, thumbTop + thumbH);
         }
 
-        // Right Top (44%): Refresh Rate (Hz) parallel horizontal pills (auto 1-2 rows)
+        // Right Top (44%): Refresh Rate (Hz) grid (real hardware rates + popular OC presets)
         m.hzTwoRows = false;
         if (const DisplayResolutionGroup* grp = SelectedResGroup()) {
-            const size_t nHz = (std::min)(grp->refreshRates.size(), static_cast<size_t>(10));
+            const auto& candidates = GetCachedCandidateHzList(grp);
+            const size_t nHz = (std::min)(candidates.size(), static_cast<size_t>(20));
             if (nHz > 0) {
                 const float areaL = m.hzCardRect.left + 14.0f;
                 const float areaR = m.hzCardRect.right - 14.0f;
@@ -570,16 +617,16 @@ DisplayView::LayoutMetrics DisplayView::ComputeLayout(const D2D1_RECT_F& bounds)
                 const float areaBot = m.hzCardRect.bottom - 12.0f;
                 const float areaW = (std::max)(120.0f, areaR - areaL);
                 const float areaH = (std::max)(36.0f, areaBot - areaTop);
-                const size_t cols = (nHz <= 3) ? nHz : ((nHz <= 6) ? 3u : 4u);
+                const size_t cols = (nHz <= 3) ? nHz : ((nHz <= 8) ? 4u : 5u);
                 const size_t rows = (nHz + cols - 1u) / cols;
                 m.hzTwoRows = (rows > 1u);
-                const float gapX = 8.0f;
-                const float gapY = 8.0f;
+                const float gapX = 6.0f;
+                const float gapY = 6.0f;
                 const float pw = std::floor((areaW - gapX * static_cast<float>(cols - 1u)) / static_cast<float>(cols));
                 const float ph = (std::clamp)(
                     std::floor((areaH - gapY * static_cast<float>(rows - 1u)) / static_cast<float>(rows)),
-                    30.0f,
-                    44.0f);
+                    28.0f,
+                    42.0f);
                 m.hzRowH = ph;
                 m.hzPillRects.reserve(nHz);
                 for (size_t i = 0; i < nHz; ++i) {
@@ -751,9 +798,15 @@ DisplayView::HitResult DisplayView::HitTest(float x, float y, const LayoutMetric
                 }
             }
         }
-        for (size_t i = 0; i < m.hzPillRects.size(); ++i) {
-            if (PtInRectF(x, y, m.hzPillRects[i])) {
-                return {HitKind::HzPill, static_cast<int>(i)};
+        if (const DisplayResolutionGroup* grpHz = SelectedResGroup()) {
+            const auto& candidates = GetCachedCandidateHzList(grpHz);
+            for (size_t i = 0; i < m.hzPillRects.size() && i < candidates.size(); ++i) {
+                if (PtInRectF(x, y, m.hzPillRects[i])) {
+                    if (candidates[i].hwSupported) {
+                        return {HitKind::HzPill, static_cast<int>(i)};
+                    }
+                    break;
+                }
             }
         }
         for (int i = 0; i < kScalingCount; ++i) {
@@ -1748,14 +1801,7 @@ void DisplayView::RenderResolutionTab(ID2D1RenderTarget* rt, const LayoutMetrics
     }
     rt->PopAxisAlignedClip();
 
-    if (m.resMaxScroll > 0.5f) {
-        FillRR(rt, m.resScrollTrack, 3.0f, Theme::BG_SURFACE_SUBTLE, alpha);
-        const bool thumbActive = draggingResScrollbar_ || (hover_.kind == HitKind::ResScrollThumb);
-        const D2D1_COLOR_F thumbCol = draggingResScrollbar_
-                                          ? Theme::SCROLL_THUMB_DRAG
-                                          : (thumbActive ? Theme::SCROLL_THUMB_HOVER : Theme::SCROLL_THUMB);
-        FillRR(rt, m.resScrollThumb, 3.0f, thumbCol, alpha);
-    }
+    // Scrollbar intentionally hidden app-wide (wheel/touchpad scrolling remain 100% active)
 
     // COL 2: Tần số quét (Hz) — Vertical Radio Stack
     DrawCard(rt, m.hzCardRect, Theme::RADIUS_CARD, alpha, false);
@@ -1778,40 +1824,47 @@ void DisplayView::RenderResolutionTab(ID2D1RenderTarget* rt, const LayoutMetrics
     }
 
     if (selGrp && !m.hzPillRects.empty()) {
+        const auto& pal = Theme::GetActiveTheme();
+        const auto& candidates = GetCachedCandidateHzList(selGrp);
         const uint32_t maxHzForRes = selGrp->maxHz;
         const bool isCurrentRes = (mon && selectedW_ == mon->currentW && selectedH_ == mon->currentH);
 
-        for (size_t i = 0; i < m.hzPillRects.size() && i < selGrp->refreshRates.size(); ++i) {
-            const uint32_t hz = selGrp->refreshRates[i];
+        for (size_t i = 0; i < m.hzPillRects.size() && i < candidates.size(); ++i) {
+            const uint32_t hz = candidates[i].hz;
+            const bool hwOk = candidates[i].hwSupported;
             const D2D1_RECT_F& pr = m.hzPillRects[i];
             const bool isSel = (hz == selectedHz_);
-            const bool isMax = (hz == maxHzForRes);
+            const bool isMax = hwOk && (hz == maxHzForRes);
             const bool isActiveHw = (isCurrentRes && mon && hz == mon->currentHz);
-            const bool hovered = (hover_.kind == HitKind::HzPill && hover_.index == static_cast<int>(i));
+            const bool hovered = hwOk && (hover_.kind == HitKind::HzPill && hover_.index == static_cast<int>(i));
+            const float effAlpha = hwOk ? alpha : (alpha * 0.42f);
 
             const D2D1_COLOR_F bg = isSel
-                                        ? Theme::VERTICAL_BAR_ACTIVE
-                                        : (hovered ? Theme::BG_SURFACE_HOVER : Theme::BG_CARD_TINT);
+                                        ? pal.accent
+                                        : (hovered ? pal.accentSoftBg : (hwOk ? Theme::BG_CARD_TINT : Theme::BG_SURFACE_SUBTLE));
             const D2D1_COLOR_F bd = isSel
-                                        ? Theme::VERTICAL_BAR_ACTIVE
-                                        : (hovered ? Theme::CARD_HOVER_BORDER : Theme::BORDER_DEFAULT);
-            FillRR(rt, pr, 9.0f, bg, alpha);
-            DrawRR(rt, pr, 9.0f, bd, alpha, isSel ? 1.4f : 1.0f);
+                                        ? pal.accent
+                                        : (hovered ? pal.dockBorder : (hwOk ? pal.cardBorder : Theme::BORDER_DEFAULT));
+            FillRR(rt, pr, 8.0f, bg, effAlpha);
+            DrawRR(rt, pr, 8.0f, bd, effAlpha, isSel ? 1.4f : 1.0f);
 
-            const D2D1_COLOR_F fg = isSel ? Theme::TEXT_ON_ACCENT : Theme::TEXT_PRIMARY;
+            const D2D1_COLOR_F fg = isSel ? pal.onAccentText : (hwOk ? Theme::TEXT_PRIMARY : Theme::TEXT_MUTED);
             const std::wstring hzTxt = std::to_wstring(hz) + L" Hz";
-            const bool hasTag = isMax || isActiveHw;
-            if (hasTag && (pr.bottom - pr.top) >= 34.0f) {
+            const bool hasTag = isMax || isActiveHw || !hwOk;
+            if (hasTag && (pr.bottom - pr.top) >= 32.0f) {
                 DrawTextStr(rt, hzTxt, fmtSmallSemi_,
-                            D2D1::RectF(pr.left + 4.0f, pr.top + 3.0f, pr.right - 4.0f, pr.bottom - 14.0f),
-                            fg, alpha, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
-                const std::wstring_view tag = isActiveHw ? L"Đang dùng" : L"Tối đa";
+                            D2D1::RectF(pr.left + 2.0f, pr.top + 2.0f, pr.right - 2.0f, pr.bottom - 13.0f),
+                            fg, effAlpha, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+                const std::wstring_view tag = isActiveHw ? L"Đang dùng" : (isMax ? L"Khuyến nghị" : L"Không hỗ trợ");
+                const D2D1_COLOR_F tagCol = isSel
+                    ? Theme::WithAlpha(pal.onAccentText, 0.90f)
+                    : (isActiveHw ? Theme::STATUS_OK : (hwOk ? pal.accentText : Theme::TEXT_MUTED));
                 DrawTextStr(rt, tag, fmtBadge_,
-                            D2D1::RectF(pr.left + 4.0f, pr.bottom - 16.0f, pr.right - 4.0f, pr.bottom - 2.0f),
-                            isSel ? Theme::WithAlpha(Theme::TEXT_ON_ACCENT, 0.9f) : (isActiveHw ? Theme::STATUS_OK : Theme::HEADER_PILL_TEXT),
-                            alpha, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+                            D2D1::RectF(pr.left + 2.0f, pr.bottom - 14.0f, pr.right - 2.0f, pr.bottom - 1.0f),
+                            tagCol,
+                            effAlpha, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
             } else {
-                DrawTextStr(rt, hzTxt, fmtSmallSemi_, pr, fg, alpha,
+                DrawTextStr(rt, hzTxt, fmtSmallSemi_, pr, fg, effAlpha,
                             DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
             }
         }
@@ -2432,8 +2485,10 @@ bool DisplayView::OnMouseUp(float x, float y, const D2D1_RECT_F& bounds) {
 
         case HitKind::HzPill:
             if (const DisplayResolutionGroup* grp = SelectedResGroup()) {
-                if (hit.index >= 0 && static_cast<size_t>(hit.index) < grp->refreshRates.size()) {
-                    selectedHz_ = grp->refreshRates[static_cast<size_t>(hit.index)];
+                const auto& candidates = GetCachedCandidateHzList(grp);
+                if (hit.index >= 0 && static_cast<size_t>(hit.index) < candidates.size() &&
+                    candidates[static_cast<size_t>(hit.index)].hwSupported) {
+                    selectedHz_ = candidates[static_cast<size_t>(hit.index)].hz;
                 }
             }
             return true;

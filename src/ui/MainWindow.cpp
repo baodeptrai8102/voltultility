@@ -3,6 +3,7 @@
 #include "engine/DuplicateFinderEngine.h"
 #include "engine/FastDownloadEngine.h"
 
+#include <commdlg.h>
 #include <dwmapi.h>
 #include <psapi.h>
 #include <shellapi.h>
@@ -20,8 +21,10 @@
 #include <utility>
 
 #include "core/AppBrand.h"
+#include "core/WinCompat.h"
 #include "core/AtomicFile.h"
 #include "core/BackupManager.h"
+#include "core/PrivilegeHelper.h"
 #include "core/SafetyWhitelist.h"
 #include "ui/BrandAssets.h"
 #include "ui/IconRenderer.h"
@@ -55,6 +58,7 @@ TurboPrefsRecord TurboPrefsFromOptions(const TurboOptions& opts) {
     rec.gameQosDscp           = opts.gameQosDscp;
     rec.etwFpsMonitor         = opts.etwFpsMonitor;
     rec.batteryUnplugGuard    = opts.batteryUnplugGuard;
+    rec.tempSecurityRelief    = opts.tempSecurityRelief;
     rec.profile               = static_cast<int>(opts.profile);
     for (size_t i = 0; i < rec.intensities.size(); ++i) {
         rec.intensities[i] = static_cast<int>(opts.intensities[i]);
@@ -85,6 +89,7 @@ TurboOptions TurboOptionsFromPrefs(const TurboPrefsRecord& rec) {
     opts.gameQosDscp           = rec.gameQosDscp;
     opts.etwFpsMonitor         = rec.etwFpsMonitor;
     opts.batteryUnplugGuard    = rec.batteryUnplugGuard;
+    opts.tempSecurityRelief    = rec.tempSecurityRelief;
     opts.profile               = static_cast<TurboProfile>((std::clamp)(rec.profile, 0, 4));
     for (size_t i = 0; i < opts.intensities.size(); ++i) {
         opts.intensities[i] = static_cast<TurboIntensity>((std::clamp)(rec.intensities[i], 0, 2));
@@ -732,7 +737,8 @@ MainWindow::MainWindow() {
     turboView_ = std::make_unique<TurboView>();
     turboView_->SetOnOptionsChanged([this](const TurboOptions& opts) {
         (void)BackupManager::Instance().SaveTurboPrefsAtomic(TurboPrefsFromOptions(opts));
-        SyncAutoTurboWatcher(opts.autoTurboGames);
+        const bool wantAutoWatch = appSettings_.autoPilotEnabled || opts.autoTurboGames;
+        SyncAutoTurboWatcher(wantAutoWatch);
         if (hasLastTurboOptions_) {
             const struct {
                 bool TurboOptions::* ptr;
@@ -758,6 +764,7 @@ MainWindow::MainWindow() {
                 {&TurboOptions::gameQosDscp,           L"Ưu tiên gói tin Game QoS"},
                 {&TurboOptions::etwFpsMonitor,         L"Đo FPS & Frametime trực tiếp"},
                 {&TurboOptions::batteryUnplugGuard,    L"Tự hạ mức điện khi rút sạc"},
+                {&TurboOptions::tempSecurityRelief,    L"Tạm giảm tải bảo mật trong phiên"},
             };
             int changedCount = 0;
             bool lastVal = false;
@@ -803,7 +810,8 @@ MainWindow::MainWindow() {
         lastTurboOptions_ = defaults;
         hasLastTurboOptions_ = true;
         (void)BackupManager::Instance().SaveTurboPrefsAtomic(TurboPrefsFromOptions(defaults));
-        SyncAutoTurboWatcher(defaults.autoTurboGames);
+        const bool wantAutoWatch = appSettings_.autoPilotEnabled || defaults.autoTurboGames;
+        SyncAutoTurboWatcher(wantAutoWatch);
         ToastNotice(
             L"Đã khôi phục cấu hình Overdrive mặc định",
             L"Khôi phục toàn bộ 20 mô-đun Overdrive về cấu hình chuẩn",
@@ -818,7 +826,7 @@ MainWindow::MainWindow() {
         if (turboView_) {
             const TurboOptions opts = turboView_->GetOptions();
             (void)BackupManager::Instance().SaveTurboPrefsAtomic(TurboPrefsFromOptions(opts));
-            SyncAutoTurboWatcher(false);
+            SyncAutoTurboWatcher(appSettings_.autoPilotEnabled);
             lastTurboOptions_ = opts;
             hasLastTurboOptions_ = true;
         }
@@ -1155,6 +1163,13 @@ MainWindow::MainWindow() {
                 ::InvalidateRect(hwnd_, nullptr, FALSE);
             }
         };
+        hc.onInfoNotice = [this](const std::wstring& msg) {
+            ToastNotice(L"Windows Security", msg, ToastKind::Info);
+            SyncToastTimersAndPacer();
+            if (hwnd_) {
+                ::InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+        };
         tweaksView_->SetHyperCoreCallbacks(std::move(hc));
     }
     {
@@ -1404,6 +1419,19 @@ MainWindow::MainWindow() {
             ShowToast(msg, isError ? ToastTone::Error : ToastTone::Ok);
         };
         tweaksView_->KeyRemapView().SetCallbacks(std::move(krc));
+
+        AppOptimizerSubViewCallbacks aoc{};
+        aoc.onToast = [this](const std::wstring& title, const std::wstring& msg, bool ok) {
+            if (!hwnd_) return;
+            auto* text = new std::wstring(title + L": " + msg);
+            if (!::PostMessageW(hwnd_, kWmAppOptToast, ok ? 1 : 0, reinterpret_cast<LPARAM>(text))) {
+                delete text;
+            }
+        };
+        aoc.onRequestRepaint = [this]() {
+            if (hwnd_) ::InvalidateRect(hwnd_, nullptr, FALSE);
+        };
+        tweaksView_->AppOptimizerView().SetCallbacks(std::move(aoc));
     }
     {
         downloadView_ = std::make_unique<DownloadSubView>();
@@ -1646,15 +1674,19 @@ MainWindow::MainWindow() {
     emulatorView_->SetOnFixStartup([this](EmulatorBrand brand, const std::wstring& instanceId, int port) {
         EnqueueEmuOp(EmuRequestKind::FixStartup, brand, instanceId, port);
     });
+    emulatorView_->SetOnPurgeAndroidRam([this](EmulatorBrand brand, const std::wstring& instanceId, int port) {
+        EnqueueEmuOp(EmuRequestKind::PurgeAndroidRam, brand, instanceId, port);
+    });
     emulatorView_->SetOnTogglePackage([this](EmulatorBrand brand,
                                              const std::wstring& instanceId,
                                              int port,
                                              const std::string& pkg,
                                              const std::wstring& friendlyName,
-                                             bool targetEnable) {
+                                             bool targetEnable,
+                                             bool allowSensitiveOverride) {
         EnqueueEmuItemAction(
             EmuRequestKind::TogglePackage, brand, instanceId, port,
-            pkg, "", pkg, friendlyName, targetEnable, false
+            pkg, "", pkg, friendlyName, targetEnable, false, {}, allowSensitiveOverride
         );
     });
     emulatorView_->SetOnUninstallPackage([this](EmulatorBrand brand,
@@ -1662,10 +1694,11 @@ MainWindow::MainWindow() {
                                                 int port,
                                                 const std::string& pkg,
                                                 const std::wstring& friendlyName,
-                                                bool isSystem) {
+                                                bool isSystem,
+                                                bool allowSensitiveOverride) {
         EnqueueEmuItemAction(
             EmuRequestKind::UninstallPackage, brand, instanceId, port,
-            pkg, "", pkg, friendlyName, false, isSystem
+            pkg, "", pkg, friendlyName, false, isSystem, {}, allowSensitiveOverride
         );
     });
     emulatorView_->SetOnStopService([this](EmulatorBrand brand,
@@ -1673,11 +1706,12 @@ MainWindow::MainWindow() {
                                            int port,
                                            const std::string& pkg,
                                            const std::string& fullClass,
-                                           const std::wstring& displayLabel) {
+                                           const std::wstring& displayLabel,
+                                           bool allowSensitiveOverride) {
         const std::string key = pkg + "/" + fullClass;
         EnqueueEmuItemAction(
             EmuRequestKind::StopService, brand, instanceId, port,
-            pkg, fullClass, key, displayLabel, false, false
+            pkg, fullClass, key, displayLabel, false, false, {}, allowSensitiveOverride
         );
     });
     emulatorView_->SetOnToggleService([this](EmulatorBrand brand,
@@ -1686,11 +1720,12 @@ MainWindow::MainWindow() {
                                              const std::string& pkg,
                                              const std::string& fullClass,
                                              const std::wstring& displayLabel,
-                                             bool targetEnable) {
+                                             bool targetEnable,
+                                             bool allowSensitiveOverride) {
         const std::string key = pkg + "/" + fullClass;
         EnqueueEmuItemAction(
             EmuRequestKind::ToggleService, brand, instanceId, port,
-            pkg, fullClass, key, displayLabel, targetEnable, false
+            pkg, fullClass, key, displayLabel, targetEnable, false, {}, allowSensitiveOverride
         );
     });
     emulatorView_->SetOnStopServiceGroup([this](EmulatorBrand brand,
@@ -1698,11 +1733,12 @@ MainWindow::MainWindow() {
                                                 int port,
                                                 const std::string& pkg,
                                                 const std::wstring& appDisplayName,
-                                                std::vector<AndroidServiceEntry> services) {
+                                                std::vector<AndroidServiceEntry> services,
+                                                bool allowSensitiveOverride) {
         const std::string key = "group:" + pkg;
         EnqueueEmuItemAction(
             EmuRequestKind::StopServiceGroup, brand, instanceId, port,
-            pkg, "", key, appDisplayName, false, false, std::move(services)
+            pkg, "", key, appDisplayName, false, false, std::move(services), allowSensitiveOverride
         );
     });
     emulatorView_->SetOnDisableServiceGroup([this](EmulatorBrand brand,
@@ -1710,11 +1746,12 @@ MainWindow::MainWindow() {
                                                    int port,
                                                    const std::string& pkg,
                                                    const std::wstring& appDisplayName,
-                                                   std::vector<AndroidServiceEntry> services) {
+                                                   std::vector<AndroidServiceEntry> services,
+                                                   bool allowSensitiveOverride) {
         const std::string key = "group:" + pkg;
         EnqueueEmuItemAction(
             EmuRequestKind::DisableServiceGroup, brand, instanceId, port,
-            pkg, "", key, appDisplayName, false, false, std::move(services)
+            pkg, "", key, appDisplayName, false, false, std::move(services), allowSensitiveOverride
         );
     });
     emulatorView_->SetOnToggleDeepTweak([this](EmulatorBrand brand,
@@ -1727,6 +1764,36 @@ MainWindow::MainWindow() {
     });
     emulatorView_->SetOnConfirmForceRestart([this](EmulatorBrand brand, const std::wstring& exePath) {
         EnqueueEmuForceRestartHung(brand, exePath);
+    });
+    emulatorView_->SetOnRunRecommended([this](EmulatorBrand brand, const std::wstring& instId, int port,
+                                              std::vector<AndroidPackageEntry> pkgs) {
+        EnqueueEmuDeepExtraOp(EmuRequestKind::RunRecommended, brand, instId, port, 0, 0, false, false, L"", std::move(pkgs));
+    });
+    emulatorView_->SetOnRestoreRecommended([this](EmulatorBrand brand, const std::wstring& instId, int port) {
+        EnqueueEmuDeepExtraOp(EmuRequestKind::RestoreRecommended, brand, instId, port);
+    });
+    emulatorView_->SetOnSetPointerSpeed([this](EmulatorBrand brand, const std::wstring& instId, int port, int speed) {
+        EnqueueEmuDeepExtraOp(EmuRequestKind::SetPointerSpeed, brand, instId, port, speed);
+    });
+    emulatorView_->SetOnSetResDpiPreset([this](EmulatorBrand brand, const std::wstring& instId, int port,
+                                               const std::wstring& sizeWxH, int dpi) {
+        EnqueueEmuDeepExtraOp(EmuRequestKind::SetResDpiPreset, brand, instId, port, dpi, 0, false, false, sizeWxH);
+    });
+    emulatorView_->SetOnRunMaintenance([this](EmulatorBrand brand, const std::wstring& instId, int port, bool bgDexopt) {
+        EnqueueEmuDeepExtraOp(EmuRequestKind::RunMaintenance, brand, instId, port, 0, 0, bgDexopt);
+    });
+    emulatorView_->SetOnSetStrictBgCap([this](EmulatorBrand brand, const std::wstring& instId, int port, int cap) {
+        EnqueueEmuDeepExtraOp(EmuRequestKind::SetStrictBgCap, brand, instId, port, cap);
+    });
+    emulatorView_->SetOnReadConf([this](EmulatorBrand brand, const std::wstring& instId) {
+        EnqueueEmuDeepExtraOp(EmuRequestKind::ReadConf, brand, instId, 0);
+    });
+    emulatorView_->SetOnApplyConf([this](EmulatorBrand brand, const std::wstring& instId,
+                                         bool highFps, int maxFps, int cpus, int ramMb, bool disablePromo) {
+        EnqueueEmuDeepExtraOp(EmuRequestKind::ApplyConf, brand, instId, 0, maxFps, cpus, highFps, disablePromo, std::to_wstring(ramMb));
+    });
+    emulatorView_->SetOnRestoreConfOrig([this](EmulatorBrand brand, const std::wstring& instId) {
+        EnqueueEmuDeepExtraOp(EmuRequestKind::RestoreConfOrig, brand, instId, 0);
     });
 
     displayView_ = std::make_unique<DisplayView>();
@@ -1856,9 +1923,16 @@ MainWindow::MainWindow() {
     settingsView_->SetOnSettingsChanged([this](const AppSettingsRecord& next) {
         const AppSettingsRecord prev = appSettings_;
         appSettings_ = next;
+        autoPilotEnabledAtomic_.store(appSettings_.autoPilotEnabled, std::memory_order_release);
         const bool savedOk = BackupManager::Instance().SaveAppSettingsAtomic(appSettings_);
         if (tweaksView_) {
             tweaksView_->SetWarnRestorePointBeforeRisky(appSettings_.warnRestorePointBeforeRisky);
+        }
+        SmoothScrollController::SetBounceFilterEnabled(appSettings_.scrollBounceFilter);
+        if (prev.autoPilotEnabled != appSettings_.autoPilotEnabled) {
+            const bool wantWatch = appSettings_.autoPilotEnabled ||
+                                   (turboView_ && turboView_->GetOptions().autoTurboGames);
+            SyncAutoTurboWatcher(wantWatch);
         }
         bool startupFailed = false;
         if (prev.startWithWindows != appSettings_.startWithWindows ||
@@ -1888,6 +1962,8 @@ MainWindow::MainWindow() {
                 {&AppSettingsRecord::autoSafetyCheckOnStartup,    L"Tự kiểm tra an toàn khi mở app"},
                 {&AppSettingsRecord::autoTrimRamInBackground,     L"Tự dọn nhẹ RAM khi ẩn xuống khay"},
                 {&AppSettingsRecord::warnRestorePointBeforeRisky, L"Cảnh báo tạo điểm khôi phục"},
+                {&AppSettingsRecord::scrollBounceFilter,          L"Chống dội con lăn chuột"},
+                {&AppSettingsRecord::autoPilotEnabled,            L"Sora Auto-Pilot (tự bật khi mở game)"},
             };
             bool showed = false;
             for (const auto& f : kFields) {
@@ -2004,6 +2080,48 @@ MainWindow::MainWindow() {
     settingsView_->SetOnCheckUpdatesNow([this]() {
         StartUpdateCheck(true);
     });
+    settingsView_->SetOnInspectFileSafety([this]() {
+        EnqueueInspectFileSafety();
+    });
+    settingsView_->SetOnCopySha256([this](const std::string& sha256Hex) {
+        if (sha256Hex.empty()) return;
+        const std::wstring wSha(sha256Hex.begin(), sha256Hex.end());
+        bool copied = false;
+        if (::OpenClipboard(hwnd_)) {
+            ::EmptyClipboard();
+            const size_t bytes = (wSha.size() + 1u) * sizeof(wchar_t);
+            HGLOBAL hMem = ::GlobalAlloc(GMEM_MOVEABLE, bytes);
+            if (hMem) {
+                if (void* dst = ::GlobalLock(hMem)) {
+                    std::memcpy(dst, wSha.c_str(), bytes);
+                    ::GlobalUnlock(hMem);
+                    if (::SetClipboardData(CF_UNICODETEXT, hMem) != nullptr) {
+                        copied = true;
+                    } else {
+                        ::GlobalFree(hMem);
+                    }
+                } else {
+                    ::GlobalFree(hMem);
+                }
+            }
+            ::CloseClipboard();
+        }
+        ShowToast(copied ? L"Đã sao chép mã SHA-256 vào bộ nhớ tạm!" : L"Không thể sao chép vào bộ nhớ tạm",
+                  copied ? ToastTone::Ok : ToastTone::Warn);
+    });
+    settingsView_->SetOnOpenVirusTotal([this](const std::string& sha256Hex) {
+        if (sha256Hex.size() != 64) {
+            ShowToast(L"Mã SHA-256 không hợp lệ để mở VirusTotal", ToastTone::Warn);
+            return;
+        }
+        const std::wstring url = L"https://www.virustotal.com/gui/file/" +
+                                 std::wstring(sha256Hex.begin(), sha256Hex.end());
+        ::ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        ShowToast(L"Đang mở VirusTotal để đối chiếu mã SHA-256...", ToastTone::Info);
+    });
+    settingsView_->SetOnScanDefenderFile([this](const std::wstring& filePath) {
+        EnqueueDefenderQuickScan(filePath);
+    });
     settingsView_->SetOnToggleAutoUpdate([this](bool enabled) {
         cachedUpdateConfig_ = AutoUpdateEngine::LoadConfig();
         cachedUpdateConfig_.autoCheckOnStartup = enabled;
@@ -2023,15 +2141,23 @@ MainWindow::MainWindow() {
         }
     });
     settingsView_->SetOnThemeChanged([this](int presetId, uint32_t customAccentRgb, bool sparkleEnabled) {
+        if (settingsView_) {
+            const auto cur = settingsView_->GetAppSettings();
+            appSettings_.ambientEffect = cur.ambientEffect;
+            appSettings_.ambientIntensity = cur.ambientIntensity;
+            appSettings_.customBgHex = cur.customBgHex;
+            appSettings_.customCardHex = cur.customCardHex;
+            appSettings_.customTextHex = cur.customTextHex;
+        }
         appSettings_.themePresetId = presetId;
         appSettings_.customAccentRgb = customAccentRgb;
-        appSettings_.sparkleEnabled = sparkleEnabled;
+        appSettings_.sparkleEnabled = sparkleEnabled || (appSettings_.ambientEffect > 0);
         (void)BackupManager::Instance().SaveAppSettingsAtomic(appSettings_);
         if (settingsView_) {
             settingsView_->SetAppSettings(appSettings_);
         }
         UpdateThemeFromSettings(true);
-        ShowToast(L"Đã cập nhật giao diện & màu sắc ứng dụng", ToastTone::Ok);
+        ShowToast(L"Đã cập nhật giao diện & hiệu ứng nền", ToastTone::Ok);
     });
     settingsView_->SetOnExpertModeChanged([this](bool enabled) {
         expertModeEnabled_ = enabled;
@@ -2078,6 +2204,22 @@ MainWindow::MainWindow() {
             ShowToast(msg, ToastTone::Info);
         };
         accountWidget_.SetCallbacks(std::move(acb));
+    }
+    {
+        AssistantPopupCallbacks botCb{};
+        botCb.onInfoToast = [this](const std::wstring& msg) {
+            ShowToast(msg, ToastTone::Ok);
+        };
+        botCb.onOpenDiscord = [this]() {
+            ::ShellExecuteW(nullptr, L"open", L"https://discord.gg/sorautility", nullptr, nullptr, SW_SHOWNORMAL);
+        };
+        botCb.onFeedbackSentAsync = [this](bool ok, const std::wstring& msg) {
+            auto* text = new std::wstring(msg);
+            if (!hwnd_ || !::PostMessageW(hwnd_, kWmFeedbackDone, ok ? 1 : 0, reinterpret_cast<LPARAM>(text))) {
+                delete text;
+            }
+        };
+        assistantPopup_.SetCallbacks(std::move(botCb));
     }
 
     {
@@ -2180,6 +2322,7 @@ bool MainWindow::Create(HINSTANCE hInstance,
                         std::wstring openHyperCoreCapturePng,
                         std::wstring captureWave53Dir) {
     hInstance_          = hInstance;
+    isElevated_         = IsProcessElevated();
     forceAuthScreen_    = forceAuth;
     updatedToBannerVer_ = std::move(updatedToVersion);
     hcCapturePngPath_   = std::move(openHyperCoreCapturePng);
@@ -2215,7 +2358,7 @@ bool MainWindow::Create(HINSTANCE hInstance,
     if (IsCaptureOverrideDpiActive()) {
         dpi_ = static_cast<float>(captureOverrideDpi_);
     } else {
-        const UINT sysDpi = ::GetDpiForSystem();
+        const UINT sysDpi = compat::GetSystemDpiSafe();
         dpi_ = (sysDpi >= 96u) ? static_cast<float>(sysDpi) : 96.0f;
     }
 
@@ -2259,7 +2402,7 @@ bool MainWindow::Create(HINSTANCE hInstance,
     if (IsCaptureOverrideDpiActive()) {
         dpi_ = static_cast<float>(captureOverrideDpi_);
     } else {
-        const UINT winDpi = ::GetDpiForWindow(hwnd_);
+        const UINT winDpi = compat::GetWindowDpiSafe(hwnd_);
         if (winDpi >= 96u) {
             dpi_ = static_cast<float>(winDpi);
         }
@@ -2311,6 +2454,7 @@ bool MainWindow::Create(HINSTANCE hInstance,
 
     // Load user app settings
     appSettings_ = BackupManager::Instance().LoadAppSettings();
+    autoPilotEnabledAtomic_.store(appSettings_.autoPilotEnabled, std::memory_order_release);
     UpdateThemeFromSettings(false);
     if (settingsView_) {
         settingsView_->SetAppSettings(appSettings_);
@@ -2436,7 +2580,7 @@ bool MainWindow::Create(HINSTANCE hInstance,
             "- **Đại tu Overdrive (20 mô-đun thật + UI 3 khối):** Lõi Obsidian-Chrome gọn sắc nét với 4 chỉ số + mũi tên `▲▼` so với mốc bật, dải Thermal Guard, 5 hồ sơ chọn sẵn (`Game | Giả lập | Livestream | Học & Làm việc | Tùy chỉnh`), 4 nhóm 20 mô-đun với accordion mở rộng chi tiết + 3 nấc cường độ (`Nhẹ | Vừa | Sâu`), dải phiên ở đáy và báo cáo phiên `Trước → Sau`.\n"
             "- **8 mô-đun tối ưu sâu mới (`Mới` xanh ngọc):** Cô lập nhân CPU cho game (khóa thông minh trên CPU < 6 luồng), Đóng băng ứng dụng nền theo danh sách tự chọn (`NtSuspendProcess`, tự rã đông kể cả khi crash), Im lặng thông báo khi chơi, Tự xả RAM theo sự kiện nhân (`CreateMemoryResourceNotification`), Thermal Guard bảo vệ nhiệt PDH, Ưu tiên gói tin game QoS DSCP 46 (an toàn Wi-Fi), Đo khung hình thật ETW Present (`FPS / 1% Low`), và Bảo vệ pin khi rút sạc.\n"
             "- **Đại tu HYPERCORE 3 tầng & sửa báo trôi giả:** Thanh chọn 4 mức `Gốc | Cơ bản | Trung bình | Cao`, dropdown Mục đích + `Dùng gợi ý`, menu phụ `⋯`, 2 tab `Kế hoạch | Kết quả & Đo`, banner `Trôi cấu hình` thu gọn có nút `Xem` tên tiếng Việt từng mục & `Áp dụng lại` chính xác `0` báo giả, và Sidebar rộng `208px` không cắt chữ.\n"
-            "- **Bộ An toàn tăng FPS (`SafetyNet`) & Chẩn đoán máy:** Áp dụng 4 tầng có tự kiểm chứng A/B, hộp xác nhận hoàn tác 15s, CrashGuard, gói khôi phục ngoại tuyến, 274 tinh chỉnh chuẩn hóa PowerCfg GUID, cùng 2 trang mới `Sức khỏe máy` (9 bộ phận) và `Linh kiện` (11 nhóm).\n"
+            "- **Bộ An toàn tăng FPS (`SafetyNet`) & Chẩn đoán máy:** Áp dụng 4 tầng có tự kiểm chứng A/B, hộp xác nhận hoàn tác 15s, CrashGuard, gói khôi phục ngoại tuyến, 340 tinh chỉnh chuẩn hóa PowerCfg GUID, cùng 2 trang mới `Sức khỏe máy` (9 bộ phận) và `Linh kiện` (11 nhóm).\n"
             "\n"
             "### Xác minh toàn vẹn (SHA-256)\n"
             "SHA256: 5f6de07de35dddbe6cdfdc73a0cc850e19823ddd716a6caa79b59b56c4ab0c11\n"
@@ -2913,7 +3057,7 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (IsCaptureOverrideDpiActive()) {
                     dpi_ = static_cast<float>(captureOverrideDpi_);
                 } else {
-                    const UINT winDpi = ::GetDpiForWindow(hwnd_);
+                    const UINT winDpi = compat::GetWindowDpiSafe(hwnd_);
                     if (winDpi >= 96u) {
                         dpi_ = static_cast<float>(winDpi);
                     }
@@ -3119,6 +3263,9 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                     SyncTurboLiveTimerState();
                     return 0;
                 }
+                if (pacerActive_.load(std::memory_order_acquire)) {
+                    return 0;
+                }
                 EnqueueTurboLiveTick();
                 return 0;
             }
@@ -3168,6 +3315,10 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (!Theme::IsSparkleEnabled() || !hwnd_ || !::IsWindowVisible(hwnd_) ||
                     ::IsIconic(hwnd_) || !windowFocused_ || appStage_ != AppStage::MainApp) {
                     SyncSparkleTimerState();
+                    return 0;
+                }
+                // Never fight the VSync pacer with an out-of-phase InvalidateRect while scrolling/animating!
+                if (pacerActive_.load(std::memory_order_acquire)) {
                     return 0;
                 }
                 sparklePhase_ += 0.22f;
@@ -3324,6 +3475,9 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             if (!modalOpen && accountWidget_.OnMouseMove(dipX, dipY, clientDipW_, clientDipH_)) {
                 dirty = true;
             }
+            if (!modalOpen && assistantPopup_.OnMouseMove(dipX, dipY, accountWidget_.GetCardRect(clientDipH_), clientDipW_, clientDipH_)) {
+                dirty = true;
+            }
             if (!modalOpen && bottomDock_.OnMouseMove(dipX, dipY, clientDipW_, clientDipH_)) {
                 dirty = true;
             }
@@ -3331,8 +3485,10 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             const bool overDock = !modalOpen && bottomDock_.IsPointInDock(dipX, dipY, clientDipW_, clientDipH_);
             const bool overAccountCard = !modalOpen && currentAuthSession_.loggedIn &&
                                          draw::PointInRect(dipX, dipY, accountWidget_.GetCardRect(clientDipH_));
+            const bool overBot = !modalOpen && (assistantPopup_.IsLogicallyOpen() ||
+                                                draw::PointInRect(dipX, dipY, assistantPopup_.GetButtonRect(accountWidget_.GetCardRect(clientDipH_))));
             if (ViewBase* view = ActiveView()) {
-                if (overDock || overAccountCard) {
+                if (overDock || overAccountCard || overBot) {
                     if (view->OnMouseMove(-1.0f, -1.0f, GetContentBounds())) {
                         dirty = true;
                     }
@@ -3510,6 +3666,9 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 return 0;
             }
 
+            if (!IsActiveModalOpen() && assistantPopup_.OnMouseDown(dipX, dipY, accountWidget_.GetCardRect(clientDipH_), clientDipW_, clientDipH_)) {
+                return 0;
+            }
             if (!IsActiveModalOpen() && currentAuthSession_.loggedIn &&
                 draw::PointInRect(dipX, dipY, accountWidget_.GetCardRect(clientDipH_))) {
                 return 0;
@@ -3560,6 +3719,8 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                         } else {
                             ::PostMessageW(hwnd_, WM_CLOSE, 0, 0);
                         }
+                    } else if (releasedBtn == 2 && !isElevated_) {
+                        RequestRestartElevated();
                     }
                 }
                 return 0;
@@ -3654,6 +3815,17 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 return 0;
             }
 
+            if (appStage_ == AppStage::MainApp && !IsActiveModalOpen() &&
+                (assistantPopup_.IsLogicallyOpen() ||
+                 draw::PointInRect(dipX, dipY, assistantPopup_.GetButtonRect(accountWidget_.GetCardRect(clientDipH_))))) {
+                if (assistantPopup_.OnMouseUp(dipX, dipY, accountWidget_.GetCardRect(clientDipH_), clientDipW_, clientDipH_)) {
+                    if (assistantPopup_.NeedsAnimation()) {
+                        EnsureAnimPacer();
+                    }
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                    return 0;
+                }
+            }
             if (appStage_ == AppStage::MainApp &&
                 (accountWidget_.IsModalOpen() ||
                  (!IsActiveModalOpen() && currentAuthSession_.loggedIn &&
@@ -3699,8 +3871,9 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (legalModal_.OnMouseWheel(delta, clientDipW_, clientDipH_)) {
                     if (legalModal_.NeedsAnimation()) {
                         EnsureAnimPacer();
+                    } else {
+                        ::InvalidateRect(hwnd_, nullptr, FALSE);
                     }
-                    ::InvalidateRect(hwnd_, nullptr, FALSE);
                 }
                 return 0;
             }
@@ -3714,8 +3887,9 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (updateModal_.OnMouseWheel(delta, clientDipW_, clientDipH_)) {
                     if (updateModal_.NeedsAnimation()) {
                         EnsureAnimPacer();
+                    } else {
+                        ::InvalidateRect(hwnd_, nullptr, FALSE);
                     }
-                    ::InvalidateRect(hwnd_, nullptr, FALSE);
                 }
                 return 0;
             }
@@ -3729,15 +3903,30 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (deepCleanerModal_.OnMouseWheel(delta, clientDipW_, clientDipH_)) {
                     if (deepCleanerModal_.NeedsAnimation()) {
                         EnsureAnimPacer();
+                    } else {
+                        ::InvalidateRect(hwnd_, nullptr, FALSE);
                     }
-                    ::InvalidateRect(hwnd_, nullptr, FALSE);
                 }
                 return 0;
+            }
+            if (assistantPopup_.IsLogicallyOpen()) {
+                if (assistantPopup_.OnMouseWheel(delta, accountWidget_.GetCardRect(clientDipH_), clientDipW_, clientDipH_)) {
+                    if (assistantPopup_.NeedsAnimation()) {
+                        EnsureAnimPacer();
+                    } else {
+                        ::InvalidateRect(hwnd_, nullptr, FALSE);
+                    }
+                    return 0;
+                }
             }
             if (ViewBase* view = ActiveView()) {
                 if (view->OnMouseWheel(delta, GetContentBounds())) {
                     if (view->NeedsAnimation()) {
-                        // Drive scroll strictly on the VSync pacer tick to avoid mid-frame double paints.
+                        if (!pacerActive_.load(std::memory_order_acquire)) {
+                            // 0ms instant visual response on very first wheel tick (no waiting for DwmFlush!)
+                            (void)view->UpdateAnimation(0.016f);
+                            ::InvalidateRect(hwnd_, nullptr, FALSE);
+                        }
                         EnsureAnimPacer();
                     } else {
                         ::InvalidateRect(hwnd_, nullptr, FALSE);
@@ -3790,6 +3979,12 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             if (deepCleanerModal_.IsOpen()) {
                 return 0;
             }
+            if (assistantPopup_.HasFocusedInput()) {
+                if (assistantPopup_.OnChar(static_cast<wchar_t>(wParam))) {
+                    ::InvalidateRect(hwnd_, nullptr, FALSE);
+                }
+                return 0;
+            }
             if (accountWidget_.IsModalOpen()) {
                 if (accountWidget_.OnChar(static_cast<wchar_t>(wParam))) {
                     ::InvalidateRect(hwnd_, nullptr, FALSE);
@@ -3810,6 +4005,16 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_SYSKEYDOWN:
         case WM_KEYDOWN: {
+            if (appStage_ == AppStage::MainApp && assistantPopup_.HasFocusedInput() && wParam != VK_ESCAPE) {
+                if (assistantPopup_.OnKeyDown(wParam)) {
+                    if (assistantPopup_.NeedsAnimation()) {
+                        EnsureAnimPacer();
+                    } else {
+                        ::InvalidateRect(hwnd_, nullptr, FALSE);
+                    }
+                    return 0;
+                }
+            }
             if (tweaksView_ && activeTab_ == 2 &&
                 tweaksView_->KeyRemapView().IsCapturingKey() &&
                 tweaksView_->KeyRemapView().HandleCapturedKey(static_cast<int64_t>(lParam), static_cast<uint32_t>(wParam))) {
@@ -3901,6 +4106,11 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
                     if (hwnd_) {
                         ::InvalidateRect(hwnd_, nullptr, FALSE);
                     }
+                    return 0;
+                }
+                if (assistantPopup_.IsLogicallyOpen()) {
+                    assistantPopup_.Close();
+                    EnsureAnimPacer();
                     return 0;
                 }
                 if (accountWidget_.IsModalOpen()) {
@@ -4305,6 +4515,40 @@ LRESULT MainWindow::HandleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             return 0;
         }
+        case kWmAppOptToast: {
+            std::unique_ptr<std::wstring> text(reinterpret_cast<std::wstring*>(lParam));
+            if (text && !text->empty()) {
+                ShowToast(std::move(*text), (wParam != 0) ? ToastTone::Ok : ToastTone::Warn);
+            }
+            return 0;
+        }
+        case kWmFeedbackDone: {
+            std::unique_ptr<std::wstring> text(reinterpret_cast<std::wstring*>(lParam));
+            if (text) {
+                assistantPopup_.OnFeedbackSendCompleted(wParam != 0, *text);
+                if (hwnd_) ::InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+            return 0;
+        }
+        case kWmFileSafetyDone: {
+            fileSafetyBusy_.store(false, std::memory_order_release);
+            if (wParam == 0) {
+                std::unique_ptr<std::vector<FileSafetyEntry>> entries(
+                    reinterpret_cast<std::vector<FileSafetyEntry>*>(lParam));
+                if (settingsView_ && entries) {
+                    settingsView_->SetFileSafetyState(std::move(*entries), false);
+                }
+            } else {
+                std::unique_ptr<std::pair<bool, std::wstring>> scanRes(
+                    reinterpret_cast<std::pair<bool, std::wstring>*>(lParam));
+                if (settingsView_ && scanRes) {
+                    settingsView_->SetDefenderScanResult(L"", scanRes->first, scanRes->second, false);
+                    ShowToast(scanRes->second, scanRes->first ? ToastTone::Ok : ToastTone::Warn);
+                }
+            }
+            if (hwnd_) ::InvalidateRect(hwnd_, nullptr, FALSE);
+            return 0;
+        }
         case WM_DESTROY: {
             closing_.store(true);
             ShutdownScheduler::Instance().SetOnWarn60s(nullptr);
@@ -4419,6 +4663,8 @@ bool MainWindow::CreateDeviceIndependentResources() {
         brandAccentW_  = measureTextW(kAppBrandAccentWord, fontBrandAccent_.Get(), 48.0f);
         const float verTextW = measureTextW(kAppVersion, fontBadge_.Get(), 26.0f);
         brandVerPillW_ = (std::max)(42.0f, std::ceil(verTextW) + 16.0f);
+        const float adminTextW = measureTextW(L"Chạy với quyền Admin", fontBadge_.Get(), 128.0f);
+        adminBtnW_ = (std::max)(150.0f, std::ceil(adminTextW) + 32.0f);
     }
 
     return ok;
@@ -4451,7 +4697,7 @@ bool MainWindow::EnsureDeviceResources() {
     const D2D1_HWND_RENDER_TARGET_PROPERTIES hwndProps = D2D1::HwndRenderTargetProperties(
         hwnd_,
         D2D1::SizeU(wPx, hPx),
-        D2D1_PRESENT_OPTIONS_NONE
+        D2D1_PRESENT_OPTIONS_IMMEDIATELY
     );
 
     if (FAILED(d2dFactory_->CreateHwndRenderTarget(hwRtProps, hwndProps, rt_.Put()))) {
@@ -4512,6 +4758,7 @@ bool MainWindow::EnsureDeviceResources() {
 void MainWindow::DiscardChildDeviceResources() noexcept {
     bottomDock_.InvalidateCache();
     accountWidget_.DiscardDeviceResources();
+    assistantPopup_.DiscardDeviceResources();
     deepCleanerModal_.OnDiscardDeviceResources();
     legalModal_.OnDiscardDeviceResources();
     confirmRevertModal_.OnDiscardDeviceResources();
@@ -4653,7 +4900,7 @@ bool MainWindow::CaptureSceneToWicPng(
 
     UiResources ui{};
     ui.factory       = d2dFactory_.Get();
-    ui.rt            = reinterpret_cast<ID2D1HwndRenderTarget*>(wicRt.Get());
+    ui.rt            = wicRt.Get();
     ui.dw            = dwFactory_.Get();
     ui.brush         = tempBrush.Get();
     ui.fontTitle     = fontTitle_.Get();
@@ -4978,7 +5225,7 @@ bool MainWindow::CaptureViewToOffscreen(
     );
 
     UiResources offUi = BuildUiResources(1.0f);
-    offUi.rt = reinterpret_cast<ID2D1HwndRenderTarget*>(static_cast<ID2D1RenderTarget*>(target));
+    offUi.rt = target;
 
     target->BeginDraw();
     target->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
@@ -5029,6 +5276,14 @@ void MainWindow::UpdateTitleBarLayout() noexcept {
 
     winBtnRects_[0] = D2D1::RectF(minLeft, btnTop, minRight, btnBottom);
     winBtnRects_[1] = D2D1::RectF(closeLeft, btnTop, closeRight, btnBottom);
+    if (!isElevated_) {
+        constexpr float kAdminH = 26.0f;
+        const float adminTop = (Theme::TOPBAR_HEIGHT - kAdminH) * 0.5f;
+        const float adminRight = minLeft - 10.0f;
+        adminBtnRect_ = D2D1::RectF(adminRight - adminBtnW_, adminTop, adminRight, adminTop + kAdminH);
+    } else {
+        adminBtnRect_ = D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
+    }
 }
 
 D2D1_RECT_F MainWindow::GetContentBounds() const noexcept {
@@ -5153,6 +5408,7 @@ void MainWindow::RenderStageContent(AppStage stage, const UiResources& ui) {
     bottomDock_.Render(ui, clientDipW_, clientDipH_);
     if (!IsActiveModalOpen()) {
         accountWidget_.RenderCard(ui, clientDipH_);
+        assistantPopup_.RenderButton(ui, accountWidget_.GetCardRect(clientDipH_));
     }
 
     if (deepCleanerModal_.IsOpen()) {
@@ -5264,6 +5520,9 @@ void MainWindow::Render() {
     if (appStage_ == AppStage::MainApp && legacyRiskyModal_.IsOpen()) {
         legacyRiskyModal_.Render(chromeUi, clientDipW_, clientDipH_);
     }
+    if (appStage_ == AppStage::MainApp && assistantPopup_.IsOpen()) {
+        assistantPopup_.RenderPopup(chromeUi, accountWidget_.GetCardRect(clientDipH_), clientDipW_, clientDipH_);
+    }
     if (appStage_ == AppStage::MainApp && accountWidget_.IsModalOpen()) {
         accountWidget_.RenderModal(chromeUi, clientDipW_, clientDipH_);
     }
@@ -5315,7 +5574,8 @@ void MainWindow::RenderTitleBar(const UiResources& ui) const {
 
     // 3. Version soft sky badge pill (pre-measured width so v3.1 / v3.10 never clips at 100%-150% DPI)
     const float pillTop = (Theme::TOPBAR_HEIGHT - 20.0f) * 0.5f;
-    const float maxPillW = (std::max)(42.0f, (winBtnRects_[0].left - 12.0f) - pillX);
+    const float rightLimit = !isElevated_ ? (adminBtnRect_.left - 12.0f) : (winBtnRects_[0].left - 12.0f);
+    const float maxPillW = (std::max)(42.0f, rightLimit - pillX);
     const float pillW = (std::min)(brandVerPillW_, maxPillW);
     const D2D1_RECT_F verRect = D2D1::RectF(pillX, pillTop, pillX + pillW, pillTop + 20.0f);
     draw::DrawPastelBadge(
@@ -5421,6 +5681,32 @@ void MainWindow::RenderWindowControls(const UiResources& ui) const {
         if (isPressed) {
             ui.rt->SetTransform(prevTx);
         }
+    }
+
+    if (!isElevated_ && adminBtnRect_.right > adminBtnRect_.left) {
+        const auto& pal = Theme::GetActiveTheme();
+        const bool isHovered = (hoveredWinBtn_ == 2);
+        const bool isPressed = (pressedWinBtn_ == 2);
+        const D2D1_COLOR_F bgCol = isPressed
+            ? pal.accentSoftBg
+            : (isHovered ? pal.surfaceHover : pal.cardBgTop);
+        const D2D1_COLOR_F bdCol = (isHovered || isPressed) ? pal.accent : pal.borderDefault;
+        const D2D1_COLOR_F txCol = (isHovered || isPressed) ? pal.accentText : pal.textPrimary;
+        draw::FillRoundRect(ui, adminBtnRect_, 13.0f, bgCol);
+        draw::DrawRoundRect(ui, adminBtnRect_, 13.0f, bdCol, 1.0f);
+        const float icoY = (adminBtnRect_.top + adminBtnRect_.bottom) * 0.5f;
+        icons::DrawShieldMini(
+            ui,
+            D2D1::RectF(adminBtnRect_.left + 9.0f, icoY - 6.5f, adminBtnRect_.left + 22.0f, icoY + 6.5f),
+            isHovered ? pal.accentText : pal.accent);
+        draw::DrawTextClipped(
+            ui,
+            L"Chạy với quyền Admin",
+            fontBadge_.Get(),
+            D2D1::RectF(adminBtnRect_.left + 25.0f, adminBtnRect_.top, adminBtnRect_.right - 8.0f, adminBtnRect_.bottom),
+            txCol,
+            DWRITE_TEXT_ALIGNMENT_CENTER,
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     }
 }
 
@@ -5689,6 +5975,11 @@ UiCursor MainWindow::ResolveCurrentCursor() const noexcept {
     if (deepCleanerModal_.IsOpen()) {
         return deepCleanerModal_.WantsHandCursor() ? UiCursor::Hand : UiCursor::Arrow;
     }
+    if (assistantPopup_.IsLogicallyOpen() ||
+        (appStage_ == AppStage::MainApp &&
+         draw::PointInRect(lastMouseDipX_, lastMouseDipY_, assistantPopup_.GetButtonRect(accountWidget_.GetCardRect(clientDipH_))))) {
+        return assistantPopup_.GetDesiredCursor();
+    }
     if (accountWidget_.IsModalOpen() ||
         (appStage_ == AppStage::MainApp && currentAuthSession_.loggedIn &&
          draw::PointInRect(lastMouseDipX_, lastMouseDipY_, accountWidget_.GetCardRect(clientDipH_)))) {
@@ -5709,7 +6000,108 @@ int MainWindow::HitTestWinControl(float dipX, float dipY) const noexcept {
             return i;
         }
     }
+    if (!isElevated_ && adminBtnRect_.right > adminBtnRect_.left &&
+        draw::PointInRect(dipX, dipY, adminBtnRect_)) {
+        return 2;
+    }
     return -1;
+}
+
+bool MainWindow::RequireAdminOrToast() {
+    if (isElevated_) {
+        return true;
+    }
+    ShowToast(
+        L"Cần quyền Admin — bấm 'Chạy với quyền Admin' ở góc trên phải.",
+        ToastTone::Warn);
+    return false;
+}
+
+void MainWindow::RequestRestartElevated() {
+    if (isElevated_) {
+        return;
+    }
+    wchar_t exePath[MAX_PATH]{};
+    const DWORD len = ::GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) {
+        ShowToast(L"Không xác định được đường dẫn SoraUtility.exe", ToastTone::Error);
+        return;
+    }
+    SHELLEXECUTEINFOW sei{};
+    sei.cbSize = sizeof(sei);
+    sei.hwnd = hwnd_;
+    sei.lpVerb = L"runas";
+    sei.lpFile = exePath;
+    sei.lpParameters = L"--relaunch-elevated";
+    sei.nShow = SW_SHOWNORMAL;
+    if (!::ShellExecuteExW(&sei)) {
+        const DWORD err = ::GetLastError();
+        if (err == ERROR_CANCELLED) {
+            ShowToast(L"Đã hủy nâng quyền Admin", ToastTone::Info);
+        } else {
+            ShowToast(L"Không thể khởi chạy lại với quyền Admin (lỗi " + std::to_wstring(err) + L")", ToastTone::Error);
+        }
+        return;
+    }
+    ReleaseSingleInstanceMutex();
+    forceExit_ = true;
+    ::PostMessageW(hwnd_, WM_CLOSE, 0, 0);
+}
+
+void MainWindow::EnqueueInspectFileSafety() {
+    if (closing_.load() || !settingsView_) {
+        return;
+    }
+    if (fileSafetyBusy_.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    if (fileSafetyThread_.joinable()) {
+        fileSafetyThread_.join();
+    }
+    settingsView_->SetFileSafetyState({}, true);
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+    const HWND targetHwnd = hwnd_;
+    fileSafetyThread_ = std::thread([this, targetHwnd]() {
+        auto entries = std::make_unique<std::vector<FileSafetyEntry>>(
+            AutoUpdateEngine::InspectAppBinariesSafetySync());
+        if (closing_.load() || !targetHwnd ||
+            !::PostMessageW(targetHwnd, kWmFileSafetyDone, 0, reinterpret_cast<LPARAM>(entries.get()))) {
+            fileSafetyBusy_.store(false, std::memory_order_release);
+            return;
+        }
+        (void)entries.release();
+    });
+}
+
+void MainWindow::EnqueueDefenderQuickScan(const std::wstring& filePath) {
+    if (closing_.load() || !settingsView_ || filePath.empty()) {
+        return;
+    }
+    if (fileSafetyBusy_.exchange(true, std::memory_order_acq_rel)) {
+        ShowToast(L"Đang có tác vụ kiểm tra tệp khác chạy...", ToastTone::Info);
+        return;
+    }
+    if (fileSafetyThread_.joinable()) {
+        fileSafetyThread_.join();
+    }
+    settingsView_->SetDefenderScanResult(filePath, true, L"Đang quét nhanh bằng Windows Defender...", true);
+    if (hwnd_) {
+        ::InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+    const HWND targetHwnd = hwnd_;
+    fileSafetyThread_ = std::thread([this, targetHwnd, filePath]() {
+        std::wstring summary;
+        const bool ok = AutoUpdateEngine::RunDefenderQuickScanSync(filePath, summary, &closing_);
+        auto res = std::make_unique<std::pair<bool, std::wstring>>(ok, std::move(summary));
+        if (closing_.load() || !targetHwnd ||
+            !::PostMessageW(targetHwnd, kWmFileSafetyDone, 1, reinterpret_cast<LPARAM>(res.get()))) {
+            fileSafetyBusy_.store(false, std::memory_order_release);
+            return;
+        }
+        (void)res.release();
+    });
 }
 
 float MainWindow::ToDip(int px) const noexcept {
@@ -5739,7 +6131,11 @@ void MainWindow::StartVsyncPacerThread() {
             if (w != WAIT_OBJECT_0 + 1) {
                 break;
             }
-            ::DwmFlush();
+            // Check DwmFlush return value: on Win 7 with Aero/DWM off, DwmFlush fails immediately
+            // (would busy-spin 100% CPU without a 16ms fallback sleep). Idle still blocks on WaitForMultipleObjects(INFINITE).
+            if (FAILED(::DwmFlush())) {
+                ::Sleep(16);
+            }
             if (::WaitForSingleObject(stopEv, 0) == WAIT_OBJECT_0) {
                 break;
             }
@@ -5773,7 +6169,7 @@ bool MainWindow::HasActiveAnimation() const noexcept {
     if (!hwnd_ || !::IsWindowVisible(hwnd_) || ::IsIconic(hwnd_)) {
         return false;
     }
-    if (stageTransActive_ || toastManager_.NeedsAnimation() || IsCloseHoverAnimating()) {
+    if (stageTransActive_ || toastManager_.NeedsAnimation() || IsCloseHoverAnimating() || assistantPopup_.NeedsAnimation()) {
         return true;
     }
     if (legalModal_.IsOpen() && legalModal_.NeedsAnimation()) {
@@ -5894,9 +6290,9 @@ void MainWindow::PauseAllAnimations() noexcept {
 }
 
 void MainWindow::OnAnimFrame() {
-    framePending_.store(false, std::memory_order_release);
     if (!pacerActive_.load(std::memory_order_acquire) || !hwnd_ ||
         ::IsIconic(hwnd_) || !::IsWindowVisible(hwnd_)) {
+        framePending_.store(false, std::memory_order_release);
         return;
     }
 
@@ -5906,11 +6302,21 @@ void MainWindow::OnAnimFrame() {
         ? static_cast<double>(now.QuadPart - lastTick_.QuadPart) / static_cast<double>(qpcFreq_.QuadPart)
         : 0.016667;
     lastTick_ = now;
-    const float dt = static_cast<float>((std::clamp)(dtRaw, 0.0, 0.05));
+    const float dt = static_cast<float>((std::clamp)(dtRaw, 0.0, static_cast<double>(SmoothScrollController::kMaxDtSec)));
 
     (void)UpdateStageTransition(dt);
     (void)toastManager_.Update(dt);
     (void)UpdateCloseHover(dt);
+    if (assistantPopup_.NeedsAnimation()) {
+        (void)assistantPopup_.UpdateAnimation(dt);
+    }
+    if (Theme::IsSparkleEnabled() && windowFocused_ && appStage_ == AppStage::MainApp) {
+        // Lock sparkle phase smoothly to the VSync pacer instead of out-of-phase WM_TIMER paints.
+        sparklePhase_ += dt * 4.0f;
+        if (sparklePhase_ > 628.318f) {
+            sparklePhase_ = 0.0f;
+        }
+    }
     if (legalModal_.IsOpen()) {
         (void)legalModal_.UpdateAnimation(dt);
     }
@@ -5953,6 +6359,7 @@ void MainWindow::OnAnimFrame() {
 
     SyncToastTimersAndPacer();
     Render();
+    framePending_.store(false, std::memory_order_release);
 }
 
 void MainWindow::StartHardwareProbe(bool showToastOnDone, bool runCrashRecovery, bool isStartupPass) {
@@ -6551,6 +6958,18 @@ void MainWindow::EnqueueTweakToggle(const std::string& id, bool targetEnable, bo
     if (closing_.load() || probeRunning_.load() || bulkTweakBusy_ || id.empty()) {
         return;
     }
+    if (!RequireAdminOrToast()) {
+        if (tweaksView_) {
+            tweaksView_->SetData(
+                tweakEngine_.GetItemsSnapshot(),
+                tweakEngine_.GetAdaptiveSummary(),
+                tweakEngine_.GetActiveCount(),
+                tweakEngine_.GetTotalCount(),
+                tweakEngine_.GetGroupActiveCounts(),
+                tweakEngine_.GetGroupTotalCounts());
+        }
+        return;
+    }
     if (pendingTweakIds_.find(id) != pendingTweakIds_.end()) {
         return;
     }
@@ -6604,6 +7023,9 @@ void MainWindow::EnqueueTweakBulkOp(
     TweakMainGroup group,
     const std::wstring& displayTitle) {
     if (closing_.load() || probeRunning_.load() || bulkTweakBusy_ || !pendingTweakIds_.empty()) {
+        return;
+    }
+    if (!RequireAdminOrToast()) {
         return;
     }
 
@@ -6943,7 +7365,7 @@ void MainWindow::StartEmuWorkerThread() {
                     const std::wstring prefix = req.targetEnable ? L"Đang bật lại: " : L"Đang tắt: ";
                     PushEmuProgress(targetHwnd, req.requestId, false, prefix + label + L"...", L"");
                     ev.opResult = emulatorManager_.SetAndroidPackageEnabled(
-                        req.brand, req.instanceId, req.port, req.pkg, req.targetEnable
+                        req.brand, req.instanceId, req.port, req.pkg, req.targetEnable, req.allowSensitiveOverride
                     );
                     break;
                 }
@@ -6951,7 +7373,7 @@ void MainWindow::StartEmuWorkerThread() {
                     const std::wstring label = req.displayLabel.empty() ? L"Ứng dụng Android" : req.displayLabel;
                     PushEmuProgress(targetHwnd, req.requestId, false, L"Đang gỡ: " + label + L"...", L"");
                     ev.opResult = emulatorManager_.UninstallAndroidPackage(
-                        req.brand, req.instanceId, req.port, req.pkg, req.isSystem
+                        req.brand, req.instanceId, req.port, req.pkg, req.isSystem, req.allowSensitiveOverride
                     );
                     break;
                 }
@@ -6959,7 +7381,7 @@ void MainWindow::StartEmuWorkerThread() {
                     const std::wstring label = req.displayLabel.empty() ? L"Dịch vụ nền" : req.displayLabel;
                     PushEmuProgress(targetHwnd, req.requestId, false, L"Đang dừng dịch vụ: " + label + L"...", L"");
                     ev.opResult = emulatorManager_.StopService(
-                        req.brand, req.instanceId, req.port, req.pkg, req.fullClass
+                        req.brand, req.instanceId, req.port, req.pkg, req.fullClass, req.allowSensitiveOverride
                     );
                     break;
                 }
@@ -6968,7 +7390,7 @@ void MainWindow::StartEmuWorkerThread() {
                     const std::wstring prefix = req.targetEnable ? L"Đang bật dịch vụ: " : L"Đang tắt dịch vụ: ";
                     PushEmuProgress(targetHwnd, req.requestId, false, prefix + label + L"...", L"");
                     ev.opResult = emulatorManager_.SetServiceEnabled(
-                        req.brand, req.instanceId, req.port, req.pkg, req.fullClass, req.targetEnable
+                        req.brand, req.instanceId, req.port, req.pkg, req.fullClass, req.targetEnable, req.allowSensitiveOverride
                     );
                     break;
                 }
@@ -6976,7 +7398,7 @@ void MainWindow::StartEmuWorkerThread() {
                     const std::wstring label = req.displayLabel.empty() ? L"Nhóm dịch vụ" : req.displayLabel;
                     PushEmuProgress(targetHwnd, req.requestId, false, L"Đang dừng dịch vụ: " + label + L"...", L"");
                     ev.opResult = emulatorManager_.StopServiceGroup(
-                        req.brand, req.instanceId, req.port, req.pkg, req.scannedServices
+                        req.brand, req.instanceId, req.port, req.pkg, req.scannedServices, req.allowSensitiveOverride
                     );
                     if (!closing_.load() && ev.opResult.ok) {
                         ev.deepScanResult = emulatorManager_.ConnectAndDeepScan(req.brand, req.instanceId, req.port);
@@ -6987,7 +7409,7 @@ void MainWindow::StartEmuWorkerThread() {
                     const std::wstring label = req.displayLabel.empty() ? L"Nhóm dịch vụ" : req.displayLabel;
                     PushEmuProgress(targetHwnd, req.requestId, false, L"Đang tắt dịch vụ: " + label + L"...", L"");
                     ev.opResult = emulatorManager_.DisableServiceGroup(
-                        req.brand, req.instanceId, req.port, req.pkg, req.scannedServices
+                        req.brand, req.instanceId, req.port, req.pkg, req.scannedServices, req.allowSensitiveOverride
                     );
                     if (!closing_.load() && ev.opResult.ok) {
                         ev.deepScanResult = emulatorManager_.ConnectAndDeepScan(req.brand, req.instanceId, req.port);
@@ -7092,6 +7514,74 @@ void MainWindow::StartEmuWorkerThread() {
                     }
                     break;
                 }
+                case EmuRequestKind::PurgeAndroidRam: {
+                    PushEmuProgress(targetHwnd, req.requestId, false, L"Đang xả RAM bên trong Android (ADB)...", L"");
+                    const AndroidRamPurgeResult pr = emulatorManager_.PurgeAndroidRamSync(req.brand, req.instanceId, req.port);
+                    ev.opResult.ok = pr.ok;
+                    ev.opResult.title = pr.title;
+                    ev.opResult.detail = pr.detail;
+                    break;
+                }
+                case EmuRequestKind::RunRecommended: {
+                    auto cb = [this, targetHwnd, reqId = req.requestId](int, int, const std::wstring& msg) {
+                        PushEmuProgress(targetHwnd, reqId, true, msg, L"");
+                    };
+                    ev.opResult = emulatorManager_.RunRecommendedOptimizeSync(req.brand, req.instanceId, req.port, req.scannedPkgs, cb);
+                    const EmulatorDeviceProfile prof = req.adbConnected ? req.deviceProfile : EmulatorDeviceProfile{};
+                    ev.deepTweaks = emulatorManager_.BuildDeepTweaksSnapshot(req.brand, req.port, prof);
+                    ev.hasDeepTweaks = true;
+                    ev.deepTweaksAdbConnected = req.adbConnected;
+                    ev.deepTweaksHasRoot = prof.hasRoot;
+                    break;
+                }
+                case EmuRequestKind::RestoreRecommended: {
+                    ev.opResult = emulatorManager_.RestoreRecommendedSync(req.brand, req.instanceId, req.port);
+                    const EmulatorDeviceProfile prof = req.adbConnected ? req.deviceProfile : EmulatorDeviceProfile{};
+                    ev.deepTweaks = emulatorManager_.BuildDeepTweaksSnapshot(req.brand, req.port, prof);
+                    ev.hasDeepTweaks = true;
+                    ev.deepTweaksAdbConnected = req.adbConnected;
+                    ev.deepTweaksHasRoot = prof.hasRoot;
+                    break;
+                }
+                case EmuRequestKind::SetPointerSpeed:
+                    ev.opResult = emulatorManager_.SetAndroidPointerSpeedSync(req.brand, req.instanceId, req.port, req.intParam1);
+                    break;
+                case EmuRequestKind::SetResDpiPreset:
+                    ev.opResult = emulatorManager_.ApplyAndroidResDpiPresetSync(req.brand, req.instanceId, req.port, req.remotePath, req.intParam1);
+                    break;
+                case EmuRequestKind::RunMaintenance:
+                    ev.opResult = emulatorManager_.RunAndroidMaintenanceSync(req.brand, req.instanceId, req.port, req.boolParam1);
+                    break;
+                case EmuRequestKind::SetStrictBgCap:
+                    ev.opResult = emulatorManager_.SetStrictBgCapSync(req.brand, req.instanceId, req.port, req.intParam1);
+                    break;
+                case EmuRequestKind::ReadConf:
+                    ev.confSettings = emulatorManager_.ReadBlueStacksConfSettingsSync(req.brand, req.instanceId);
+                    ev.hasConfSettings = true;
+                    ev.opResult.ok = true;
+                    break;
+                case EmuRequestKind::ApplyConf: {
+                    int ramMb = 2048;
+                    if (!req.remotePath.empty()) {
+                        wchar_t* endPtr = nullptr;
+                        errno = 0;
+                        const long parsed = std::wcstol(req.remotePath.c_str(), &endPtr, 10);
+                        if (endPtr != req.remotePath.c_str() && *endPtr == L'\0' && errno == 0 &&
+                            parsed >= 1024L && parsed <= 65536L) {
+                            ramMb = static_cast<int>(parsed);
+                        }
+                    }
+                    ev.opResult = emulatorManager_.ApplyBlueStacksConfSettingsSync(
+                        req.brand, req.instanceId, req.boolParam1, req.intParam1, req.intParam2, ramMb, req.boolParam2);
+                    ev.confSettings = emulatorManager_.ReadBlueStacksConfSettingsSync(req.brand, req.instanceId);
+                    ev.hasConfSettings = true;
+                    break;
+                }
+                case EmuRequestKind::RestoreConfOrig:
+                    ev.opResult = emulatorManager_.RestoreBlueStacksConfOrigSync(req.brand, req.instanceId);
+                    ev.confSettings = emulatorManager_.ReadBlueStacksConfSettingsSync(req.brand, req.instanceId);
+                    ev.hasConfSettings = true;
+                    break;
                 case EmuRequestKind::LoadDeepTweaks: {
                     const EmulatorDeviceProfile prof = req.adbConnected ? req.deviceProfile : EmulatorDeviceProfile{};
                     ev.deepTweaks                    = emulatorManager_.BuildDeepTweaksSnapshot(req.brand, req.port, prof);
@@ -7212,6 +7702,9 @@ void MainWindow::EnqueueEmuOp(
             case EmuRequestKind::RestoreOriginals:
                 initialToast = L"Đang khôi phục cài đặt gốc giả lập...";
                 break;
+            case EmuRequestKind::PurgeAndroidRam:
+                initialToast = L"Đang xả RAM Android qua ADB...";
+                break;
             default:
                 break;
         }
@@ -7237,6 +7730,54 @@ void MainWindow::EnqueueEmuOp(
     if (hwnd_) {
         ::InvalidateRect(hwnd_, nullptr, FALSE);
     }
+}
+
+void MainWindow::EnqueueEmuDeepExtraOp(
+    EmuRequestKind kind,
+    EmulatorBrand brand,
+    std::wstring instanceId,
+    int port,
+    int intParam1,
+    int intParam2,
+    bool boolParam1,
+    bool boolParam2,
+    std::wstring strParam,
+    std::vector<AndroidPackageEntry> scannedPkgs) {
+    if (closing_.load() || emuBusy_ || !pendingEmuItems_.empty()) {
+        return;
+    }
+    const uint64_t reqId = nextRequestId_++;
+    emuBusy_ = true;
+    latestEmuReqId_ = reqId;
+    if (emulatorView_ && kind != EmuRequestKind::ReadConf) {
+        std::wstring msg = L"Đang thực thi tối ưu giả lập...";
+        if (kind == EmuRequestKind::RunRecommended) msg = L"Đang áp dụng Tối ưu khuyến nghị...";
+        else if (kind == EmuRequestKind::RestoreRecommended) msg = L"Đang khôi phục khuyến nghị về gốc...";
+        else if (kind == EmuRequestKind::RunMaintenance && boolParam1) msg = L"Đang chạy bg-dexopt-job (có thể mất 30–60s)...";
+        emulatorView_->SetBusy(true, msg);
+        toastManager_.ShowLoading(reqId, msg, L"");
+        SyncToastTimersAndPacer();
+    }
+    EmuRequest req{};
+    req.requestId = reqId;
+    req.kind = kind;
+    req.brand = brand;
+    req.instanceId = std::move(instanceId);
+    req.port = port;
+    req.intParam1 = intParam1;
+    req.intParam2 = intParam2;
+    req.boolParam1 = boolParam1;
+    req.boolParam2 = boolParam2;
+    req.remotePath = std::move(strParam);
+    req.scannedPkgs = std::move(scannedPkgs);
+    req.adbConnected = lastEmuConnected_;
+    req.deviceProfile = lastEmuDeviceProfile_;
+    {
+        std::lock_guard<std::mutex> lock(emuQueueMutex_);
+        emuQueue_.push_back(std::move(req));
+    }
+    emuQueueCv_.notify_one();
+    if (hwnd_) ::InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
 void MainWindow::EnqueueEmuAutoOptimize(
@@ -7291,7 +7832,8 @@ void MainWindow::EnqueueEmuItemAction(
     std::wstring displayLabel,
     bool targetEnable,
     bool isSystem,
-    std::vector<AndroidServiceEntry> groupServices) {
+    std::vector<AndroidServiceEntry> groupServices,
+    bool allowSensitiveOverride) {
     if (closing_.load() || emuBusy_ || pendingKey.empty()) {
         return;
     }
@@ -7348,6 +7890,7 @@ void MainWindow::EnqueueEmuItemAction(
     req.displayLabel    = std::move(displayLabel);
     req.targetEnable    = targetEnable;
     req.isSystem        = isSystem;
+    req.allowSensitiveOverride = allowSensitiveOverride;
     req.scannedServices = std::move(groupServices);
 
     {
@@ -7669,10 +8212,48 @@ void MainWindow::OnEmuDone() {
                 break;
             }
 
+            case EmuRequestKind::ReadConf: {
+                if (emulatorView_ && ev.hasConfSettings) {
+                    emulatorView_->SetBlueStacksConfSettings(ev.confSettings);
+                }
+                break;
+            }
+
+            case EmuRequestKind::RunRecommended:
+            case EmuRequestKind::RestoreRecommended:
+            case EmuRequestKind::SetPointerSpeed:
+            case EmuRequestKind::SetResDpiPreset:
+            case EmuRequestKind::RunMaintenance:
+            case EmuRequestKind::SetStrictBgCap:
+            case EmuRequestKind::ApplyConf:
+            case EmuRequestKind::RestoreConfOrig: {
+                if (emulatorView_) {
+                    if (ev.hasDeepTweaks) {
+                        emulatorView_->SetDeepTweaks(std::move(ev.deepTweaks), ev.deepTweaksAdbConnected, ev.deepTweaksHasRoot);
+                    }
+                    if (ev.hasConfSettings) {
+                        emulatorView_->SetBlueStacksConfSettings(ev.confSettings);
+                    }
+                }
+                if (ev.opResult.ok) {
+                    toastManager_.FinishSuccess(
+                        ev.requestId, true,
+                        ev.opResult.title.empty() ? L"Đã hoàn tất tối ưu giả lập" : ev.opResult.title,
+                        ev.opResult.detail);
+                } else {
+                    toastManager_.FinishError(
+                        ev.requestId,
+                        ev.opResult.title.empty() ? L"Tối ưu giả lập thất bại" : ev.opResult.title,
+                        ev.opResult.detail);
+                }
+                break;
+            }
+
             case EmuRequestKind::AutoOptimize:
             case EmuRequestKind::RestoreOriginals:
             case EmuRequestKind::FixStartup:
-            case EmuRequestKind::ForceRestartHung: {
+            case EmuRequestKind::ForceRestartHung:
+            case EmuRequestKind::PurgeAndroidRam: {
                 const bool isRestore      = (ev.kind == EmuRequestKind::RestoreOriginals);
                 const bool isFix          = (ev.kind == EmuRequestKind::FixStartup);
                 const bool isForceRestart = (ev.kind == EmuRequestKind::ForceRestartHung);
@@ -7922,7 +8503,8 @@ void MainWindow::SyncAutoTurboWatcher(bool enabled) noexcept {
             return;
         }
         const TurboOptions curOpts = turboView_->GetOptions();
-        if (!curOpts.autoTurboGames) {
+        const bool wantAutoWatch = autoPilotEnabledAtomic_.load(std::memory_order_acquire) || curOpts.autoTurboGames;
+        if (!wantAutoWatch) {
             return;
         }
         if (!boostEngine_.IsActive()) {
@@ -7971,6 +8553,9 @@ void MainWindow::EnqueueTurboPurgeRam() {
     if (closing_.load() || turboBusy_) {
         return;
     }
+    if (!RequireAdminOrToast()) {
+        return;
+    }
     turboBusy_ = true;
     const uint64_t reqId = nextRequestId_++;
     if (turboView_) {
@@ -7999,6 +8584,9 @@ void MainWindow::EnqueueTurboActivate(
     std::wstring autoTriggerGame,
     DWORD triggerGamePid) {
     if (closing_.load() || turboBusy_) {
+        return;
+    }
+    if (!RequireAdminOrToast()) {
         return;
     }
     turboBusy_ = true;
@@ -8034,7 +8622,12 @@ void MainWindow::EnqueueTurboActivate(
 }
 
 void MainWindow::EnqueueTurboDeactivate() {
-    if (closing_.load() || turboBusy_) {
+    if (closing_.load()) {
+        return;
+    }
+    if (turboBusy_) {
+        boostEngine_.RequestCancelActivate();
+        ShowToast(L"Đang gửi lệnh hủy kích hoạt Overdrive...", ToastTone::Info);
         return;
     }
     turboBusy_ = true;
@@ -8087,7 +8680,7 @@ bool MainWindow::ShouldRunTurboLiveTimer() const noexcept {
 void MainWindow::SyncTurboLiveTimerState() noexcept {
     const bool shouldRun = ShouldRunTurboLiveTimer();
     if (shouldRun && !turboLiveTimerRunning_) {
-        if (hwnd_ && ::SetTimer(hwnd_, kTurboLiveTimerId, 2000u, nullptr) != 0) {
+        if (hwnd_ && ::SetTimer(hwnd_, kTurboLiveTimerId, 3000u, nullptr) != 0) {
             turboLiveTimerRunning_ = true;
         }
     } else if (!shouldRun && turboLiveTimerRunning_) {
@@ -8125,7 +8718,7 @@ void MainWindow::RefreshTurboNewBadges() {
     const bool cpuIsoSupported = BoostEngine::IsCpuIsolationSupported(logicalCores, lockReason);
 
     std::vector<std::pair<std::string, std::pair<std::string, bool>>> modList;
-    modList.reserve(8u);
+    modList.reserve(9u);
     modList.emplace_back(std::string("od_mod_13"), std::make_pair(std::string("3.2"), cpuIsoSupported));
     modList.emplace_back(std::string("od_mod_14"), std::make_pair(std::string("3.2"), true));
     modList.emplace_back(std::string("od_mod_15"), std::make_pair(std::string("3.2"), true));
@@ -8134,6 +8727,7 @@ void MainWindow::RefreshTurboNewBadges() {
     modList.emplace_back(std::string("od_mod_18"), std::make_pair(std::string("3.2"), true));
     modList.emplace_back(std::string("od_mod_19"), std::make_pair(std::string("3.2"), true));
     modList.emplace_back(std::string("od_mod_20"), std::make_pair(std::string("3.2"), true));
+    modList.emplace_back(std::string("od_mod_21"), std::make_pair(std::string("3.3.5"), true));
 
     auto activeNewMods = AppStateManager::Instance().ComputeActiveNewIds(modList);
     turboView_->SetNewModuleIds(std::move(activeNewMods));
@@ -9745,6 +10339,9 @@ void MainWindow::EnqueueUtilityDnsApply(const DnsServerEntry& entry) {
     if (closing_.load() || dnsBenchmarking_ || !dnsApplyingId_.empty() || entry.primaryIp.empty()) {
         return;
     }
+    if (!RequireAdminOrToast()) {
+        return;
+    }
     dnsApplyingId_ = entry.id;
     const uint64_t reqId = nextRequestId_++;
     if (tweaksView_) {
@@ -9772,6 +10369,9 @@ void MainWindow::EnqueueUtilityDnsResetDhcp() {
     if (closing_.load() || dnsBenchmarking_ || !dnsApplyingId_.empty()) {
         return;
     }
+    if (!RequireAdminOrToast()) {
+        return;
+    }
     dnsApplyingId_ = "__dhcp__";
     const uint64_t reqId = nextRequestId_++;
     if (tweaksView_) {
@@ -9795,6 +10395,9 @@ void MainWindow::EnqueueUtilityDnsResetDhcp() {
 
 void MainWindow::EnqueueUtilityRunRepair(const std::string& id, const std::wstring& title) {
     if (closing_.load() || !busyRepairId_.empty() || id.empty()) {
+        return;
+    }
+    if (!RequireAdminOrToast()) {
         return;
     }
     busyRepairId_ = id;
@@ -9849,6 +10452,9 @@ void MainWindow::EnqueueUtilityVssCreate(const std::wstring& asciiName) {
     if (closing_.load() || vssLoading_ || vssCreating_ || vssDeleting_ || vssRepairing_) {
         return;
     }
+    if (!RequireAdminOrToast()) {
+        return;
+    }
     vssCreating_ = true;
     SyncSettingsBusyStates();
     const uint64_t reqId = nextRequestId_++;
@@ -9872,6 +10478,9 @@ void MainWindow::EnqueueUtilityVssRepair() {
     if (closing_.load() || vssLoading_ || vssCreating_ || vssDeleting_ || vssRepairing_) {
         return;
     }
+    if (!RequireAdminOrToast()) {
+        return;
+    }
     vssRepairing_ = true;
     SyncSettingsBusyStates();
     const uint64_t reqId = nextRequestId_++;
@@ -9892,6 +10501,9 @@ void MainWindow::EnqueueUtilityVssRepair() {
 
 void MainWindow::EnqueueUtilityVssRestore(uint32_t seqNum, const std::wstring& desc) {
     if (closing_.load() || vssLoading_ || vssCreating_ || vssDeleting_ || vssRepairing_ || seqNum == 0) {
+        return;
+    }
+    if (!RequireAdminOrToast()) {
         return;
     }
     vssRepairing_ = true;
@@ -9922,6 +10534,9 @@ void MainWindow::EnqueueUtilityVssAllocate10() {
     if (closing_.load() || vssLoading_ || vssCreating_ || vssDeleting_ || vssRepairing_) {
         return;
     }
+    if (!RequireAdminOrToast()) {
+        return;
+    }
     vssRepairing_ = true;
     SyncSettingsBusyStates();
     const uint64_t reqId = nextRequestId_++;
@@ -9942,6 +10557,9 @@ void MainWindow::EnqueueUtilityVssAllocate10() {
 
 void MainWindow::EnqueueUtilityVssDelete(const std::vector<uint32_t>& seqs) {
     if (closing_.load() || vssLoading_ || vssCreating_ || vssDeleting_ || vssRepairing_ || seqs.empty()) {
+        return;
+    }
+    if (!RequireAdminOrToast()) {
         return;
     }
     vssDeleting_ = true;
@@ -10127,6 +10745,9 @@ void MainWindow::EnqueueUtilityHomeScanDisk(wchar_t driveLetter) {
 
 void MainWindow::EnqueueUtilityHomeSetPowerPlan(PowerPlanPreset preset) {
     if (closing_.load() || homeActionBusy_) {
+        return;
+    }
+    if (!RequireAdminOrToast()) {
         return;
     }
     homeActionBusy_ = true;
@@ -10402,6 +11023,9 @@ void MainWindow::EnqueueUtilityPartitionExecute(std::vector<PendingPartitionOp> 
     if (closing_.load() || partitionBusy_ || queue.empty()) {
         return;
     }
+    if (!RequireAdminOrToast()) {
+        return;
+    }
     partitionBusy_ = true;
     const uint64_t reqId = nextRequestId_++;
     if (partitionView_) {
@@ -10426,6 +11050,9 @@ void MainWindow::EnqueueUtilityPartitionExecute(std::vector<PendingPartitionOp> 
 
 void MainWindow::EnqueueUtilityPartitionCleanAndTrim(wchar_t driveLetter, bool isSsd) {
     if (closing_.load() || partitionBusy_) {
+        return;
+    }
+    if (!RequireAdminOrToast()) {
         return;
     }
     partitionBusy_ = true;
@@ -10463,6 +11090,9 @@ void MainWindow::EnqueueUtilityPartitionFormat(
     if (closing_.load() || partitionBusy_) {
         return;
     }
+    if (!RequireAdminOrToast()) {
+        return;
+    }
     partitionBusy_ = true;
     const uint64_t reqId = nextRequestId_++;
     const std::wstring driveStr = std::wstring(1, driveLetter) + L":";
@@ -10498,6 +11128,9 @@ void MainWindow::EnqueueUtilityPartitionChangeLetter(
     if (closing_.load() || partitionBusy_) {
         return;
     }
+    if (!RequireAdminOrToast()) {
+        return;
+    }
     partitionBusy_ = true;
     const uint64_t reqId = nextRequestId_++;
     const std::wstring msg = std::wstring(L"Đang đổi ký tự ổ ") + oldLetter + L": -> " + newLetter + L":...";
@@ -10525,6 +11158,9 @@ void MainWindow::EnqueueUtilityPartitionChangeLetter(
 
 void MainWindow::EnqueueUtilityPartitionChkdsk(wchar_t driveLetter, bool fixErrors) {
     if (closing_.load() || partitionBusy_) {
+        return;
+    }
+    if (!RequireAdminOrToast()) {
         return;
     }
     partitionBusy_ = true;
@@ -10627,8 +11263,11 @@ void MainWindow::EnqueueUtilityDeepCleanScan() {
     }
     EnsureAnimPacer();
 
+    const uint64_t scanReqId = nextRequestId_++;
+    ToastLoading(scanReqId, L"Đang quét rác hệ thống...", L"Đang kiểm tra tệp tạm & bộ nhớ đệm");
+
     UtilityRequest req{};
-    req.requestId  = nextRequestId_++;
+    req.requestId  = scanReqId;
     req.kind       = UtilityRequestKind::DeepCleanScan;
     req.cleanItems = cleanerItems_.empty() ? DeepCleanerEngine::GetDefaultItems() : cleanerItems_;
     {
@@ -10754,6 +11393,9 @@ void MainWindow::EnqueueUtilityStartupToggle(const StartupItemEntry& item, bool 
     if (closing_.load() || startupScanning_ || item.id.empty()) {
         return;
     }
+    if (!RequireAdminOrToast()) {
+        return;
+    }
     startupScanning_ = true;
     if (tweaksView_) {
         tweaksView_->StartupView().SetBusy(true);
@@ -10783,6 +11425,9 @@ void MainWindow::EnqueueUtilityStartupToggle(const StartupItemEntry& item, bool 
 
 void MainWindow::EnqueueUtilityStartupDelete(const StartupItemEntry& item) {
     if (closing_.load() || startupScanning_ || item.id.empty()) {
+        return;
+    }
+    if (!RequireAdminOrToast()) {
         return;
     }
     startupScanning_ = true;
@@ -10830,6 +11475,9 @@ void MainWindow::EnqueueUtilityPowerSelectPreset(PowerPlanPreset preset) {
     if (closing_.load() || powerBusy_) {
         return;
     }
+    if (!RequireAdminOrToast()) {
+        return;
+    }
     powerBusy_ = true;
     if (tweaksView_) {
         tweaksView_->PowerView().SetBusy(true);
@@ -10855,6 +11503,9 @@ void MainWindow::EnqueueUtilityPowerCreateUltimate() {
     if (closing_.load() || powerBusy_) {
         return;
     }
+    if (!RequireAdminOrToast()) {
+        return;
+    }
     powerBusy_ = true;
     if (tweaksView_) {
         tweaksView_->PowerView().SetBusy(true);
@@ -10877,6 +11528,9 @@ void MainWindow::EnqueueUtilityPowerCreateUltimate() {
 
 void MainWindow::EnqueueUtilityPowerSetTimeout(bool isSleep, bool isAc, uint32_t seconds) {
     if (closing_.load() || powerBusy_) {
+        return;
+    }
+    if (!RequireAdminOrToast()) {
         return;
     }
     powerBusy_ = true;
@@ -10908,6 +11562,9 @@ void MainWindow::EnqueueUtilityPowerSetTimeout(bool isSleep, bool isAc, uint32_t
 
 void MainWindow::EnqueueUtilityPowerSetBoost(uint32_t mode0to5) {
     if (closing_.load() || powerBusy_) {
+        return;
+    }
+    if (!RequireAdminOrToast()) {
         return;
     }
     powerBusy_ = true;
@@ -11026,6 +11683,9 @@ void MainWindow::EnqueueHyperCoreApplyPlan(std::vector<HyperCorePlanItem> draftI
     if (closing_.load() || hyperCoreBusy_) {
         return;
     }
+    if (!RequireAdminOrToast()) {
+        return;
+    }
     hyperCoreBusy_ = true;
     hcApplyCancel_.store(false, std::memory_order_release);
     const uint64_t reqId = nextRequestId_++;
@@ -11062,6 +11722,9 @@ void MainWindow::EnqueueHyperCorePeelLayer() {
     if (closing_.load() || hyperCoreBusy_) {
         return;
     }
+    if (!RequireAdminOrToast()) {
+        return;
+    }
     hyperCoreBusy_ = true;
     const uint64_t reqId = nextRequestId_++;
     if (tweaksView_) {
@@ -11087,6 +11750,9 @@ void MainWindow::EnqueueHyperCoreRestoreAll() {
     if (closing_.load() || hyperCoreBusy_) {
         return;
     }
+    if (!RequireAdminOrToast()) {
+        return;
+    }
     hyperCoreBusy_ = true;
     const uint64_t reqId = nextRequestId_++;
     if (tweaksView_) {
@@ -11110,6 +11776,9 @@ void MainWindow::EnqueueHyperCoreRestoreAll() {
 
 void MainWindow::EnqueueHyperCoreReapplyDrifted() {
     if (closing_.load() || hyperCoreBusy_) {
+        return;
+    }
+    if (!RequireAdminOrToast()) {
         return;
     }
     hyperCoreBusy_ = true;
@@ -12559,6 +13228,7 @@ void MainWindow::OnUtilityDone() {
                 SyncSettingsBusyStates();
                 if (ev.hasImportedProfile) {
                     appSettings_ = ev.importedAppSettings;
+                    autoPilotEnabledAtomic_.store(appSettings_.autoPilotEnabled, std::memory_order_release);
                     UpdateThemeFromSettings(true);
                     if (settingsView_) {
                         settingsView_->SetAppSettings(appSettings_);
@@ -12586,7 +13256,8 @@ void MainWindow::OnUtilityDone() {
                         turboView_->SetOptions(opts);
                         lastTurboOptions_ = opts;
                         hasLastTurboOptions_ = true;
-                        SyncAutoTurboWatcher(opts.autoTurboGames);
+                        const bool wantAutoWatch = appSettings_.autoPilotEnabled || opts.autoTurboGames;
+                        SyncAutoTurboWatcher(wantAutoWatch);
                     }
                     if (!appSettings_.minimizeToTray && trayIconAdded_) {
                         RemoveTrayIcon();
@@ -12673,12 +13344,21 @@ void MainWindow::OnUtilityDone() {
                 cleanerScanning_ = false;
                 cleanerScanned_  = true;
                 cleanerItems_    = std::move(ev.cleanItems);
+                uint64_t totalFreeable = 0;
+                for (const auto& ci : cleanerItems_) {
+                    totalFreeable += ci.scannedBytes;
+                }
                 deepCleanerModal_.SetBusy(false, cleanerCleaning_);
                 deepCleanerModal_.SetItems(cleanerItems_);
                 if (tweaksView_) {
                     tweaksView_->CleanerView().SetBusy(false, cleanerCleaning_);
                     tweaksView_->CleanerView().SetItems(cleanerItems_);
                 }
+                toastManager_.FinishSuccess(
+                    ev.requestId,
+                    true,
+                    L"Quét hoàn tất",
+                    L"Có thể giải phóng " + DeepCleanerEngine::FormatBytesHuman(totalFreeable));
                 if (NeedsAnim()) {
                     EnsureAnimPacer();
                 } else {
@@ -12867,24 +13547,13 @@ void MainWindow::OnUtilityDone() {
                 }
                 UpdateTrayTooltip();
                 if (ev.deepKernelOp.ok) {
-                    if (ev.deepKernelOp.tamperProtectionNotice) {
-                        ToastSuccess(
-                            ev.requestId,
-                            true,
-                            L"HYPERCORE đã áp dụng (Tamper Protection đang bật)",
-                            ev.deepKernelOp.summary.empty()
-                                ? L"Windows Defender Tamper Protection được giữ nguyên để bảo vệ hệ thống"
-                                : ev.deepKernelOp.summary
-                        );
-                    } else {
-                        const std::wstring tierName = DeepKernelTierDisplayName(lastDeepKernelStatus_.applied.tier);
-                        ToastSuccess(
-                            ev.requestId,
-                            true,
-                            L"HYPERCORE EXTREME đã bật (" + tierName + L")",
-                            ev.deepKernelOp.summary
-                        );
-                    }
+                    const std::wstring tierName = DeepKernelTierDisplayName(lastDeepKernelStatus_.applied.tier);
+                    ToastSuccess(
+                        ev.requestId,
+                        true,
+                        L"HYPERCORE EXTREME đã bật (" + tierName + L")",
+                        ev.deepKernelOp.summary
+                    );
                 } else {
                     ToastError(
                         ev.requestId,
@@ -12980,7 +13649,7 @@ void MainWindow::OnUtilityDone() {
                 authBusy_ = false;
                 if (ev.authResult.ok) {
                     currentAuthSession_ = ev.authResult.session;
-                    accountWidget_.SetSession(currentAuthSession_);
+                    accountWidget_.SetSession(currentAuthSession_); assistantPopup_.SetDisplayName(!currentAuthSession_.displayName.empty() ? currentAuthSession_.displayName : currentAuthSession_.username);
                     accountWidget_.SetStatusMessage(L"Đã lưu hồ sơ tài khoản", false);
                     if (settingsView_) {
                         settingsView_->SetAuthSession(currentAuthSession_);
@@ -14531,7 +15200,8 @@ void MainWindow::EnsureMainAppInitialized() {
         turboView_->SetLiveMetrics(initMetrics);
         SyncTurboHardwareContextToView();
 
-        SyncAutoTurboWatcher(opts.autoTurboGames);
+        const bool wantAutoWatch = appSettings_.autoPilotEnabled || opts.autoTurboGames;
+        SyncAutoTurboWatcher(wantAutoWatch);
     }
     if (tweaksView_) {
         UpdateHardwareProfileUi();
@@ -14549,7 +15219,7 @@ void MainWindow::EnsureMainAppInitialized() {
         settingsView_->SetHardwareInfo(lastHwSnapshot_, lastDriveSpace_);
         settingsView_->SetAuthSession(currentAuthSession_);
     }
-    accountWidget_.SetSession(currentAuthSession_);
+    accountWidget_.SetSession(currentAuthSession_); assistantPopup_.SetDisplayName(!currentAuthSession_.displayName.empty() ? currentAuthSession_.displayName : currentAuthSession_.username);
     SyncSparkleTimerState();
 
     const bool isDevCapture = !hcCapturePngPath_.empty() ||
@@ -14627,7 +15297,7 @@ void MainWindow::MaybeAdvanceFromSplash() {
         rememberedSession_.provider != AuthProvider::Guest &&
         rememberedSession_.provider != AuthProvider::None) {
         currentAuthSession_ = rememberedSession_;
-        accountWidget_.SetSession(currentAuthSession_);
+        accountWidget_.SetSession(currentAuthSession_); assistantPopup_.SetDisplayName(!currentAuthSession_.displayName.empty() ? currentAuthSession_.displayName : currentAuthSession_.username);
         if (settingsView_) {
             settingsView_->SetAuthSession(currentAuthSession_);
         }
@@ -14743,7 +15413,7 @@ void MainWindow::ApplyAuthResult(const AuthOpResult& res, bool isPasswordReset) 
         }
     } else if (res.ok && res.session.loggedIn) {
         currentAuthSession_ = res.session;
-        accountWidget_.SetSession(currentAuthSession_);
+        accountWidget_.SetSession(currentAuthSession_); assistantPopup_.SetDisplayName(!currentAuthSession_.displayName.empty() ? currentAuthSession_.displayName : currentAuthSession_.username);
         if (settingsView_) {
             settingsView_->SetAuthSession(currentAuthSession_);
         }
@@ -14785,7 +15455,7 @@ void MainWindow::HandleSignOut() {
     }
     authManager_.SignOut();
     currentAuthSession_   = AuthSession{};
-    accountWidget_.SetSession(currentAuthSession_);
+    accountWidget_.SetSession(currentAuthSession_); assistantPopup_.SetDisplayName(!currentAuthSession_.displayName.empty() ? currentAuthSession_.displayName : currentAuthSession_.username);
     accountWidget_.CloseModal();
     hasRememberedSession_ = false;
     rememberedSession_    = AuthSession{};
@@ -15155,6 +15825,9 @@ void MainWindow::JoinAllWorkers() noexcept {
     }
     if (diagThermalThread_.joinable()) {
         diagThermalThread_.join();
+    }
+    if (fileSafetyThread_.joinable()) {
+        fileSafetyThread_.join();
     }
 }
 
@@ -15944,11 +16617,23 @@ void MainWindow::EnqueueGameConfigNvidiaDrs(bool enable) {
 }
 
 void MainWindow::UpdateThemeFromSettings(bool invalidateResources) noexcept {
-    Theme::SetActiveTheme(
+    Theme::SetFullCustomTheme(
         appSettings_.themePresetId,
+        appSettings_.customBgHex,
+        appSettings_.customCardHex,
         appSettings_.customAccentRgb,
-        appSettings_.sparkleEnabled
+        appSettings_.customTextHex,
+        appSettings_.sparkleEnabled || appSettings_.ambientEffect > 0
     );
+    Theme::SetAmbientEffect(
+        (appSettings_.ambientEffect > 0) ? appSettings_.ambientEffect : (appSettings_.sparkleEnabled ? 1 : 0),
+        appSettings_.ambientIntensity
+    );
+    if (hwnd_) {
+        const BOOL darkMode = Theme::GetActiveTheme().isDark ? TRUE : FALSE;
+        ::DwmSetWindowAttribute(hwnd_, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &darkMode, sizeof(darkMode));
+    }
+    SmoothScrollController::SetBounceFilterEnabled(appSettings_.scrollBounceFilter);
     SyncSparkleTimerState();
     if (invalidateResources) {
         DiscardDeviceResources();
@@ -15959,7 +16644,14 @@ void MainWindow::UpdateThemeFromSettings(bool invalidateResources) noexcept {
 }
 
 void MainWindow::SyncSparkleTimerState() noexcept {
+    // Auto-detect lightweight visuals mode on Win 7/8, DWM-off, or <= 4-thread CPUs (zero extra polling).
+    const auto osv = compat::GetWindowsVersionQuick();
+    lowSpecVisuals_ = (osv.major < 10u) ||
+                      !compat::IsDwmCompositionEnabledSafe() ||
+                      (::GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) <= 4u);
+
     const bool shouldRun = Theme::IsSparkleEnabled() &&
+                           !lowSpecVisuals_ &&
                            hwnd_ != nullptr &&
                            ::IsWindowVisible(hwnd_) &&
                            !::IsIconic(hwnd_) &&
@@ -15979,48 +16671,95 @@ void MainWindow::SyncSparkleTimerState() noexcept {
 }
 
 void MainWindow::RenderSparkles(const UiResources& ui) const noexcept {
-    if (!Theme::IsSparkleEnabled() || !ui.rt || !ui.brush || appStage_ != AppStage::MainApp) {
+    const int effect = Theme::GetAmbientEffect();
+    if (effect <= 0 || !ui.rt || !ui.brush || appStage_ != AppStage::MainApp) {
         return;
     }
-    struct SparkleSeed {
-        float xNorm;
-        float yNorm;
-        float radius;
-        float phaseOff;
-    };
-    static constexpr std::array<SparkleSeed, 14> kSeeds = {{
-        {0.07f, 0.14f, 4.2f, 0.0f},
-        {0.18f, 0.28f, 3.4f, 1.1f},
-        {0.29f, 0.11f, 5.0f, 2.3f},
-        {0.44f, 0.19f, 3.2f, 3.7f},
-        {0.61f, 0.13f, 4.6f, 0.8f},
-        {0.76f, 0.24f, 3.8f, 2.9f},
-        {0.91f, 0.16f, 4.4f, 4.2f},
-        {0.12f, 0.67f, 3.6f, 1.7f},
-        {0.24f, 0.83f, 4.2f, 5.1f},
-        {0.52f, 0.78f, 3.5f, 2.0f},
-        {0.71f, 0.69f, 4.8f, 3.3f},
-        {0.84f, 0.82f, 3.8f, 0.5f},
-        {0.93f, 0.54f, 4.5f, 4.8f},
-        {0.05f, 0.44f, 3.6f, 2.6f}
-    }};
+    const float intensityScale = (Theme::GetAmbientIntensity() >= 1) ? 1.45f : 0.85f;
+    const auto& pal = Theme::GetActiveTheme();
+    const D2D1_COLOR_F baseCol = pal.sparkleColor;
+    const float ca = ui.contentAlpha;
 
-    const D2D1_COLOR_F baseCol = Theme::GetActiveTheme().sparkleColor;
-    for (const auto& s : kSeeds) {
-        const float wave = 0.5f + 0.5f * std::sin(sparklePhase_ + s.phaseOff);
-        const float alpha = (0.14f + 0.48f * wave) * baseCol.a * ui.contentAlpha;
-        if (alpha <= 0.02f) {
-            continue;
+    if (effect == 1) {
+        // 1. Twinkling 4-point stars + gentle diagonal meteors (0 PushLayer)
+        struct SparkleSeed { float xNorm; float yNorm; float radius; float phaseOff; };
+        static constexpr std::array<SparkleSeed, 14> kSeeds = {{
+            {0.07f, 0.14f, 4.2f, 0.0f}, {0.18f, 0.28f, 3.4f, 1.1f},
+            {0.29f, 0.11f, 5.0f, 2.3f}, {0.44f, 0.19f, 3.2f, 3.7f},
+            {0.61f, 0.13f, 4.6f, 0.8f}, {0.76f, 0.24f, 3.8f, 2.9f},
+            {0.91f, 0.16f, 4.4f, 4.2f}, {0.12f, 0.67f, 3.6f, 1.7f},
+            {0.24f, 0.83f, 4.2f, 5.1f}, {0.52f, 0.78f, 3.5f, 2.0f},
+            {0.71f, 0.69f, 4.8f, 3.3f}, {0.84f, 0.82f, 3.8f, 0.5f},
+            {0.93f, 0.54f, 4.5f, 4.8f}, {0.05f, 0.44f, 3.6f, 2.6f}
+        }};
+        for (const auto& s : kSeeds) {
+            const float wave = 0.5f + 0.5f * std::sin(sparklePhase_ + s.phaseOff);
+            const float alpha = (std::clamp)((0.12f + 0.46f * wave) * baseCol.a * intensityScale * ca, 0.0f, 0.85f);
+            if (alpha <= 0.02f) continue;
+            const float cx = s.xNorm * clientDipW_;
+            const float cy = s.yNorm * clientDipH_;
+            const float arm = s.radius * (0.68f + 0.45f * wave);
+            ui.brush->SetColor(D2D1::ColorF(baseCol.r, baseCol.g, baseCol.b, alpha));
+            ui.rt->DrawLine(D2D1::Point2F(cx - arm, cy), D2D1::Point2F(cx + arm, cy), ui.brush, 1.25f);
+            ui.rt->DrawLine(D2D1::Point2F(cx, cy - arm), D2D1::Point2F(cx, cy + arm), ui.brush, 1.25f);
+            const float diag = arm * 0.42f;
+            ui.rt->DrawLine(D2D1::Point2F(cx - diag, cy - diag), D2D1::Point2F(cx + diag, cy + diag), ui.brush, 0.85f);
+            ui.rt->DrawLine(D2D1::Point2F(cx + diag, cy - diag), D2D1::Point2F(cx - diag, cy + diag), ui.brush, 0.85f);
         }
-        const float cx = s.xNorm * clientDipW_;
-        const float cy = s.yNorm * clientDipH_;
-        const float arm = s.radius * (0.70f + 0.45f * wave);
-        ui.brush->SetColor(D2D1::ColorF(baseCol.r, baseCol.g, baseCol.b, alpha));
-        ui.rt->DrawLine(D2D1::Point2F(cx - arm, cy), D2D1::Point2F(cx + arm, cy), ui.brush, 1.25f);
-        ui.rt->DrawLine(D2D1::Point2F(cx, cy - arm), D2D1::Point2F(cx, cy + arm), ui.brush, 1.25f);
-        const float diag = arm * 0.42f;
-        ui.rt->DrawLine(D2D1::Point2F(cx - diag, cy - diag), D2D1::Point2F(cx + diag, cy + diag), ui.brush, 0.9f);
-        ui.rt->DrawLine(D2D1::Point2F(cx + diag, cy - diag), D2D1::Point2F(cx - diag, cy + diag), ui.brush, 0.9f);
+        // 2 subtle diagonal meteor streaks drifting gently
+        for (int m = 0; m < 2; ++m) {
+            const float u = std::fmod(sparklePhase_ * 0.14f + static_cast<float>(m) * 0.53f, 1.0f);
+            if (u > 0.35f) continue;
+            const float t = u / 0.35f;
+            const float sx = clientDipW_ * (0.28f + static_cast<float>(m) * 0.48f) - t * 180.0f;
+            const float sy = clientDipH_ * (0.06f + static_cast<float>(m) * 0.09f) + t * 90.0f;
+            const float a = std::sin(t * 3.14159f) * 0.32f * intensityScale * ca;
+            ui.brush->SetColor(D2D1::ColorF(pal.accent.r, pal.accent.g, pal.accent.b, (std::min)(a, 0.55f)));
+            ui.rt->DrawLine(D2D1::Point2F(sx, sy), D2D1::Point2F(sx + 44.0f, sy - 22.0f), ui.brush, 1.3f);
+            ui.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(sx, sy), 1.8f, 1.8f), ui.brush);
+        }
+    } else if (effect == 2) {
+        // 2. Drifting ice dust motes (super subtle soft circles)
+        for (int i = 0; i < 18; ++i) {
+            const float fi = static_cast<float>(i);
+            const float speed = 0.06f + 0.015f * std::fmod(fi, 4.0f);
+            const float yNorm = std::fmod(1.1f - (sparklePhase_ * speed * 0.25f + fi * 0.17f), 1.1f);
+            const float xBase = std::fmod(fi * 0.213f + 0.06f, 0.94f);
+            const float xOff = std::sin(sparklePhase_ * 0.45f + fi * 1.3f) * 14.0f;
+            const float r = 1.6f + std::fmod(fi, 3.0f) * 0.9f;
+            const float a = (0.14f + 0.16f * std::sin(sparklePhase_ * 0.8f + fi)) * intensityScale * ca;
+            ui.brush->SetColor(D2D1::ColorF(pal.accent.r, pal.accent.g, pal.accent.b, (std::clamp)(a, 0.0f, 0.42f)));
+            ui.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(xBase * clientDipW_ + xOff, yNorm * clientDipH_), r, r), ui.brush);
+        }
+    } else if (effect == 3) {
+        // 3. Soft pastel aurora bands in top corners (zero PushLayer, flat soft ellipses)
+        const float drift = std::sin(sparklePhase_ * 0.35f) * 32.0f;
+        const float a1 = (std::clamp)(0.055f * intensityScale * ca, 0.0f, 0.12f);
+        const float a2 = (std::clamp)(0.042f * intensityScale * ca, 0.0f, 0.10f);
+        ui.brush->SetColor(D2D1::ColorF(pal.accent.r, pal.accent.g, pal.accent.b, a1));
+        ui.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(clientDipW_ * 0.18f + drift, 26.0f), 260.0f, 88.0f), ui.brush);
+        ui.brush->SetColor(D2D1::ColorF(pal.dockCircleTop.r, pal.dockCircleTop.g, pal.dockCircleTop.b, a2));
+        ui.rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(clientDipW_ * 0.82f - drift * 0.8f, 38.0f), 290.0f, 96.0f), ui.brush);
+    } else if (effect == 4) {
+        // 4. Delicate light waves along bottom edge
+        const float baseAlpha = (std::clamp)(0.10f * intensityScale * ca, 0.0f, 0.24f);
+        for (int w = 0; w < 2; ++w) {
+            const float fw = static_cast<float>(w);
+            ui.brush->SetColor(D2D1::ColorF(pal.accent.r, pal.accent.g, pal.accent.b, baseAlpha * (1.0f - fw * 0.35f)));
+            constexpr int kSegs = 28;
+            D2D1_POINT_2F prev{};
+            for (int s = 0; s <= kSegs; ++s) {
+                const float u = static_cast<float>(s) / static_cast<float>(kSegs);
+                const float x = u * clientDipW_;
+                const float y = clientDipH_ - 46.0f - fw * 18.0f +
+                    std::sin(u * 6.28318f * (1.2f + fw * 0.4f) + sparklePhase_ * (0.7f - fw * 0.2f) + fw * 1.4f) * (10.0f + fw * 4.0f);
+                const D2D1_POINT_2F pt = D2D1::Point2F(x, y);
+                if (s > 0) {
+                    ui.rt->DrawLine(prev, pt, ui.brush, 1.35f);
+                }
+                prev = pt;
+            }
+        }
     }
 }
 
@@ -16049,8 +16788,9 @@ void MainWindow::SyncHybridPCoreWatcherState() noexcept {
         (void)hybridPCoreEngine_.RestoreAll();
         lastHybridPinnedPid_ = 0;
     }
-    const bool autoTurboEnabled = turboView_ ? turboView_->GetOptions().autoTurboGames : false;
-    SyncAutoTurboWatcher(autoTurboEnabled);
+    const bool wantAutoWatch = appSettings_.autoPilotEnabled ||
+                               (turboView_ ? turboView_->GetOptions().autoTurboGames : false);
+    SyncAutoTurboWatcher(wantAutoWatch);
 }
 
 void MainWindow::EnqueueRestartWifiAdapter() {
@@ -17716,7 +18456,11 @@ void MainWindow::HandleV33CaptureTimer() {
                 frameBSnappedY = tweaksView_->GetScrollSnappedY(dpiScale);
             }
             Render();
-            ::DwmFlush();
+            // Check DwmFlush return value: on Win 7 with Aero/DWM off, DwmFlush fails immediately
+            // (would busy-spin 100% CPU without a 16ms fallback sleep). Idle still blocks on WaitForMultipleObjects(INFINITE).
+            if (FAILED(::DwmFlush())) {
+                ::Sleep(16);
+            }
             trackResidual(frameBSnappedY);
             captureShot(L"06_scroll_frame_b.png", "Shot6_ScrollFrameB");
             ::QueryPerformanceCounter(&qPrev);
@@ -17735,7 +18479,11 @@ void MainWindow::HandleV33CaptureTimer() {
             const float dt = static_cast<float>((std::clamp)(dtRaw, 0.004, 0.033));
             (void)tweaksView_->UpdateAnimation(dt);
             Render();
-            ::DwmFlush();
+            // Check DwmFlush return value: on Win 7 with Aero/DWM off, DwmFlush fails immediately
+            // (would busy-spin 100% CPU without a 16ms fallback sleep). Idle still blocks on WaitForMultipleObjects(INFINITE).
+            if (FAILED(::DwmFlush())) {
+                ::Sleep(16);
+            }
 
             LARGE_INTEGER qAfter{};
             ::QueryPerformanceCounter(&qAfter);
@@ -17753,7 +18501,11 @@ void MainWindow::HandleV33CaptureTimer() {
             (void)tweaksView_->OnMouseWheel(-120.0f, bounds);
             (void)tweaksView_->UpdateAnimation(1.0f / 60.0f);
             Render();
-            ::DwmFlush();
+            // Check DwmFlush return value: on Win 7 with Aero/DWM off, DwmFlush fails immediately
+            // (would busy-spin 100% CPU without a 16ms fallback sleep). Idle still blocks on WaitForMultipleObjects(INFINITE).
+            if (FAILED(::DwmFlush())) {
+                ::Sleep(16);
+            }
             captureConsecutiveScrollFrames();
         }
 
@@ -17773,7 +18525,11 @@ void MainWindow::HandleV33CaptureTimer() {
             tabTransActive_ = false;
             ReleaseTabOffscreenTargets();
             Render();
-            ::DwmFlush();
+            // Check DwmFlush return value: on Win 7 with Aero/DWM off, DwmFlush fails immediately
+            // (would busy-spin 100% CPU without a 16ms fallback sleep). Idle still blocks on WaitForMultipleObjects(INFINITE).
+            if (FAILED(::DwmFlush())) {
+                ::Sleep(16);
+            }
             captureShot(fileName, tag);
         };
         if (displayView_) {
@@ -17811,7 +18567,11 @@ void MainWindow::HandleV33CaptureTimer() {
             tweaksView_->PowerView().SetSnapshot(PowerProfileEngine::QueryFullPowerSnapshotSync());
             tweaksView_->PowerView().SetBusy(false);
             Render();
-            ::DwmFlush();
+            // Check DwmFlush return value: on Win 7 with Aero/DWM off, DwmFlush fails immediately
+            // (would busy-spin 100% CPU without a 16ms fallback sleep). Idle still blocks on WaitForMultipleObjects(INFINITE).
+            if (FAILED(::DwmFlush())) {
+                ::Sleep(16);
+            }
             captureShot(L"13_power.png", "Shot13_Power");
 
             const CompatProfile capProf = CompatProfileEngine::Instance().GetOrScanSync(true);
@@ -17820,7 +18580,11 @@ void MainWindow::HandleV33CaptureTimer() {
             tweaksView_->SetLegacyRiskyNotice(capRisky.count);
             tweaksView_->SelectSidebarSection(TweaksView::kSidebarOverviewIndex);
             Render();
-            ::DwmFlush();
+            // Check DwmFlush return value: on Win 7 with Aero/DWM off, DwmFlush fails immediately
+            // (would busy-spin 100% CPU without a 16ms fallback sleep). Idle still blocks on WaitForMultipleObjects(INFINITE).
+            if (FAILED(::DwmFlush())) {
+                ::Sleep(16);
+            }
             captureShot(L"14_tweaks_banner.png", "Shot14_TweaksBanner");
         }
         SwitchTab(0);

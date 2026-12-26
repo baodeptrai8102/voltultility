@@ -40,14 +40,14 @@ constexpr float kDetailRowH = 38.0f;
 constexpr std::array<CleanCategoryGroup, 3> kOrderedGroups = {
     CleanCategoryGroup::WindowsSystem,
     CleanCategoryGroup::BrowsersAndApps,
-    CleanCategoryGroup::AccountData,
+    CleanCategoryGroup::AppCache,
 };
 
 std::wstring_view GroupTitle(CleanCategoryGroup g) noexcept {
     switch (g) {
     case CleanCategoryGroup::WindowsSystem:   return L"Hệ thống Windows";
     case CleanCategoryGroup::BrowsersAndApps: return L"Trình duyệt & Ứng dụng";
-    case CleanCategoryGroup::AccountData:     return L"Dữ liệu tài khoản";
+    case CleanCategoryGroup::AppCache:        return L"Bộ nhớ đệm ứng dụng";
     default:                                  return L"Khác";
     }
 }
@@ -574,9 +574,8 @@ CleanerSubView::LayoutMetrics CleanerSubView::ComputeLayout(const D2D1_RECT_F& b
         const float deselW = 72.0f;
         const float safeW = 122.0f;
         const float cancelW = 92.0f;
-        m.btnCancelScanRect = IsVisualScanning()
-            ? D2D1::RectF(m.summaryRect.right - 14.0f - cancelW, sBtnTop, m.summaryRect.right - 14.0f, sBtnTop + btnH)
-            : D2D1_RECT_F{};
+        (void)cancelW;
+        m.btnCancelScanRect = D2D1_RECT_F{};
         m.btnCleanNowRect = D2D1::RectF(m.summaryRect.right - 14.0f - cleanW, sBtnTop, m.summaryRect.right - 14.0f, sBtnTop + btnH);
         m.btnDeselectAllRect = D2D1::RectF(m.btnCleanNowRect.left - 8.0f - deselW, sBtnTop, m.btnCleanNowRect.left - 8.0f, sBtnTop + btnH);
         m.btnSelectSafeRect = D2D1::RectF(m.btnDeselectAllRect.left - 8.0f - safeW, sBtnTop, m.btnDeselectAllRect.left - 8.0f, sBtnTop + btnH);
@@ -604,7 +603,7 @@ CleanerSubView::LayoutMetrics CleanerSubView::ComputeLayout(const D2D1_RECT_F& b
                 cursorY += kGroupGap;
             }
 
-            const bool singleFullRow = (g == CleanCategoryGroup::AccountData && groupIdx.size() == 1u);
+            const bool singleFullRow = (g == CleanCategoryGroup::AppCache && groupIdx.size() == 1u);
             const size_t rows = singleFullRow ? 1u : ((groupIdx.size() + 1u) / 2u);
             const float bodyH = static_cast<float>(rows) * kItemRowH +
                                 static_cast<float>(rows > 0u ? (rows - 1u) : 0u) * kItemRowGap;
@@ -875,7 +874,7 @@ void CleanerSubView::RenderHeader(const UiResources& ui, const LayoutMetrics& m)
 
         draw::DrawTextClipped(
             ui,
-            IsVisualScanning() ? L"Đang quét..." : L"Quét sâu",
+            IsVisualScanning() ? L"Hủy quét" : L"Quét sâu",
             ui.fontSmall,
             D2D1::RectF(r.left + 27.0f, r.top, r.right - 8.0f, r.bottom),
             txtCol,
@@ -904,53 +903,9 @@ void CleanerSubView::RenderSummaryStrip(const UiResources& ui, const LayoutMetri
     }
 
     const float leftX = sr.left + 16.0f;
-    const bool visualScan = IsVisualScanning();
-    const float leftRight = visualScan
-        ? (std::max)(leftX + 120.0f, m.btnCancelScanRect.left - 14.0f)
-        : (std::max)(leftX + 120.0f, m.btnSelectSafeRect.left - 12.0f);
+    const float leftRight = (std::max)(leftX + 120.0f, m.btnSelectSafeRect.left - 12.0f);
 
-    if (visualScan) {
-        const float rawPct = std::clamp(scanAnimElapsed_ / kScanVisualDurationSec, 0.04f, 1.0f);
-        const float progress = (!scanning_ && hasPendingItems_)
-            ? rawPct
-            : (std::min)(0.94f, rawPct);
-        const int pctInt = static_cast<int>(std::lround(progress * 100.0f));
-        static constexpr std::array<const wchar_t*, 4> kPhaseLabels = {
-            L"Hệ thống Windows & Tệp tạm",
-            L"Trình duyệt & Dữ liệu ứng dụng",
-            L"Shader & Bộ nhớ đệm GPU",
-            L"Nhật ký & Tệp Dump lỗi"
-        };
-        const size_t phaseIdx = (std::min<size_t>)(3u, static_cast<size_t>(progress * 4.0f));
-        const std::wstring headline =
-            std::wstring(L"Đang quét: ") + kPhaseLabels[phaseIdx] + L" (" + std::to_wstring(pctInt) + L"%)";
-        draw::DrawTextEllipsis(
-            ui,
-            headline,
-            fmtSemi135_ ? fmtSemi135_ : ui.fontCardTitle,
-            D2D1::RectF(leftX, sr.top + 9.0f, leftRight, sr.top + 31.0f),
-            Theme::CLEAN_FREED_BLUE,
-            DWRITE_TEXT_ALIGNMENT_LEADING,
-            DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-        );
-
-        const D2D1_RECT_F trackR = D2D1::RectF(leftX, sr.top + 38.0f, leftRight, sr.top + 46.0f);
-        draw::FillRoundRect(ui, trackR, 4.0f, Theme::BG_SURFACE_SUBTLE);
-        draw::DrawRoundRect(ui, trackR, 4.0f, Theme::BORDER_DEFAULT, 1.0f);
-        const float fillW = (std::max)(8.0f, (trackR.right - trackR.left) * progress);
-        const D2D1_RECT_F fillR = D2D1::RectF(trackR.left, trackR.top, (std::min)(trackR.right, trackR.left + fillW), trackR.bottom);
-        draw::FillRoundRect(ui, fillR, 4.0f, Theme::GetActiveTheme().accent);
-
-        draw::DrawSecondaryButton(
-            ui,
-            m.btnCancelScanRect,
-            L"Hủy quét",
-            hover_.kind == HitKind::BtnCancelScan,
-            pressed_.kind == HitKind::BtnCancelScan,
-            9.0f
-        );
-        return;
-    } else if (cleaning_) {
+    if (cleaning_) {
         draw::DrawTextClipped(
             ui,
             L"Đang dọn dẹp an toàn...",
@@ -1110,7 +1065,7 @@ void CleanerSubView::RenderItemIcon(const UiResources& ui,
     } else if (item.id == "app_3p_logs") {
         icons::DrawTweakIcon(ui, IconType::Sliders, iconRect, color, 1.55f);
     } else {
-        icons::DrawTweakIcon(ui, IconType::EyeOff, iconRect, color, 1.55f);
+        icons::DrawTweakIcon(ui, IconType::Layers, iconRect, color, 1.55f);
     }
 }
 
@@ -1233,7 +1188,7 @@ void CleanerSubView::RenderChecklistState(const UiResources& ui, const LayoutMet
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER
             );
 
-            // Optional caution pill (for acct_sessions) placed to the left of sizeR
+            // Optional caution pill placed to the left of sizeR
             float titleRight = sizeR.left - 8.0f;
             if (item.hasCautionBadge && !item.cautionText.empty()) {
                 const float textW = draw::MeasureTextWidth(scrollUi, item.cautionText, scrollUi.fontBadge, 200.0f);
@@ -1724,7 +1679,12 @@ bool CleanerSubView::OnMouseUp(float x, float y, const D2D1_RECT_F& contentBound
         break;
 
     case HitKind::BtnScanDeep:
-        if (!busy) {
+        if (IsVisualScanning()) {
+            DeepCleanerEngine::RequestCancel();
+            scanCancelled_ = true;
+            scanAnimActive_ = false;
+            CommitPendingScanItems();
+        } else if (!cleaning_) {
             showReport_ = false;
             scroll_.ResetToTop();
             if (callbacks_.onScanDeep) {

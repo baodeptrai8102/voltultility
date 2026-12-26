@@ -100,12 +100,6 @@ TweakAction MakeGpuInterruptAffinity() {
     return a;
 }
 
-TweakAction MakeDefenderRealtimeOptIn() {
-    TweakAction a{};
-    a.kind = ActionKind::DefenderRealtimeOptIn;
-    return a;
-}
-
 TweakAction MakeIfeoGamePerfPreset() {
     TweakAction a{};
     a.kind = ActionKind::IfeoGamePerfPreset;
@@ -466,23 +460,13 @@ std::vector<TweakDef> BuildAdvancedTweaks() {
             MakeBcdedit(L"/set hypervisorlaunchtype off", L"/set hypervisorlaunchtype auto", L"hypervisorlaunchtype=off"),
         });
 
-    // 150. adv_vbs_hvci (Clean Vietnamese UI — ZERO VBS/HVCI strings!)
-    AddTweak(list,
-        "adv_vbs_hvci",
-        L"Tắt lớp ảo hóa bảo vệ bộ nhớ lõi",
-        L"Giảm hao hụt hiệu năng chơi game do ảo hóa bảo mật nhân; làm giảm mức bảo vệ lõi hệ thống.",
-        TweakRisk::Advanced, true, true, IconType::MemoryStick,
-        {
-            MakeRegDword(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\DeviceGuard", L"EnableVirtualizationBasedSecurity", 0, 1, true),
-            MakeRegDword(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\DeviceGuard", L"RequirePlatformSecurityFeatures", 0, 1, false),
-            MakeRegDword(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\DeviceGuard\\Scenarios\\HypervisorEnforcedCodeIntegrity", L"Enabled", 0, 1, true),
-        });
+    // 150. adv_vbs_hvci consolidated into canonical adv_sec_vbs_hvci_off (#180) to eliminate duplicate registry overlap!
 
-    // 151. adv_spectre_mitigation
+    // 151. adv_spectre_mitigation (Verified Microsoft KB4073119 bitmask: 0x3 disables Spectre v2 + Meltdown only)
     AddTweak(list,
         "adv_spectre_mitigation",
-        L"Tắt lớp giảm thiểu lỗ hổng suy đoán CPU",
-        L"Thu hồi hiệu năng bị giảm bởi bản vá phần mềm trên CPU đời cũ; chỉ bật khi hiểu rõ rủi ro.",
+        L"Tắt lớp giảm thiểu lỗ hổng suy đoán CPU (Spectre v2 & Meltdown)",
+        L"Ghi bitmask chính thức 3/3 (KB4073119) để thu hồi hiệu năng trên CPU đời cũ; cảnh báo: giảm bảo mật phần cứng và cần khởi động lại (không hỗ trợ tắt MDS/L1TF/SSB vì chưa có bitmask tắt chính thức).",
         TweakRisk::Advanced, true, true, IconType::Cpu,
         {
             MakeRegDword(HKEY_LOCAL_MACHINE, kMemMgmtKey, L"FeatureSettingsOverride", 3, 0, false),
@@ -525,32 +509,6 @@ std::vector<TweakDef> BuildAdvancedTweaks() {
         {
             MakeRegDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System", L"ConsentPromptBehaviorAdmin", 0, 5, true),
             MakeRegDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System", L"PromptOnSecureDesktop", 0, 1, true),
-        });
-
-    // 155. adv_defender_realtime_policy
-    AddTweak(list,
-        "adv_defender_realtime_policy",
-        L"Tắt quét nền thời gian thực và gửi mẫu bảo mật",
-        L"Giảm chiếm dụng CPU và ổ đĩa do quét liên tục; cần tắt chống giả mạo bảo mật trong Windows trước.",
-        TweakRisk::Advanced, false, true, IconType::EyeOff,
-        {
-            MakeRegDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Real-Time Protection", L"DisableRealtimeMonitoring", 1, 0, false),
-            MakeRegDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Real-Time Protection", L"DisableBehaviorMonitoring", 1, 0, false),
-            MakeRegDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Real-Time Protection", L"DisableOnAccessProtection", 1, 0, false),
-            MakeRegDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Real-Time Protection", L"DisableScanOnRealtimeEnable", 1, 0, false),
-            MakeRegDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Spynet", L"SpynetReporting", 0, 1, false),
-            MakeRegDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Spynet", L"SubmitSamplesConsent", 2, 1, false),
-        });
-
-    // 156. adv_exploit_guard_off
-    AddTweak(list,
-        "adv_exploit_guard_off",
-        L"Tắt lớp ngăn truy cập thư mục và phần mềm tiềm ẩn",
-        L"Gỡ chặn truy cập thư mục tự động và bỏ bộ lọc cảnh báo ứng dụng không mong muốn khi cài công cụ.",
-        TweakRisk::Advanced, false, true, IconType::BellOff,
-        {
-            MakeRegDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Windows Defender Exploit Guard\\Controlled Folder Access", L"EnableControlledFolderAccess", 0, 1, false),
-            MakeRegDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Windows Defender\\MpEngine", L"MpEnablePus", 0, 1, false),
         });
 
     // 157. adv_credential_guard_off
@@ -863,16 +821,6 @@ std::vector<TweakDef> BuildAdvancedTweaks() {
             MakeRegDword(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\DeviceGuard\\Scenarios\\SystemGuard", L"Enabled", 0, 1, false),
         });
 
-    // 181. adv_sec_defender_rt_off (High-risk opt-in, default OFF; checks TamperProtection == 5 honestly!)
-    AddTweak(list,
-        "adv_sec_defender_rt_off",
-        L"Tắt bảo vệ thời gian thực Windows Defender",
-        L"Ngừng quét nền tức thì gây tốn CPU khi tải game; cần tắt Bảo vệ chống giả mạo trong Windows trước.",
-        TweakRisk::Advanced, false, true, IconType::EyeOff,
-        {
-            MakeDefenderRealtimeOptIn(),
-        });
-
     // 182. adv_sec_wu_services_off (High-risk opt-in, default OFF; disables Windows Update background services)
     AddTweak(list,
         "adv_sec_wu_services_off",
@@ -1021,19 +969,6 @@ std::vector<TweakDef> BuildAdvancedTweaks() {
             MakeRegDword(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\I/O System", L"CountOperations", 0, 1, false),
             MakeRegDword(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\FileSystem", L"NtfsDisableEncryption", 1, 0, true),
             MakeRegDword(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\FileSystem", L"NtfsDisableCompression", 1, 0, true),
-        });
-
-    // 193. adv_ai_defender_tasks_off (Disables ONLY the 4 background Defender scheduled scan tasks — never removes Defender)
-    AddTweak(list,
-        "adv_ai_defender_tasks_off",
-        L"Tắt 4 lịch quét ngầm Windows Defender khi chơi game",
-        L"Dừng các lịch quét và bảo trì tự động đột ngột gây giật khung hình mà không gỡ bỏ trình bảo vệ.",
-        TweakRisk::Advanced, false, true, IconType::Clock,
-        {
-            MakeTaskDisable(L"\\Microsoft\\Windows\\Windows Defender\\Windows Defender Cache Maintenance"),
-            MakeTaskDisable(L"\\Microsoft\\Windows\\Windows Defender\\Windows Defender Cleanup"),
-            MakeTaskDisable(L"\\Microsoft\\Windows\\Windows Defender\\Windows Defender Scheduled Scan"),
-            MakeTaskDisable(L"\\Microsoft\\Windows\\Windows Defender\\Windows Defender Verification"),
         });
 
     // 194. adv_ai_aux_drivers_deep_start4 (4 safe non-critical aux drivers Start=4; ZERO .sys deletion, 100% revert!)
@@ -1288,6 +1223,143 @@ std::vector<TweakDef> BuildAdvancedTweaks() {
         {
             MakeRegDword(HKEY_CURRENT_USER, L"Control Panel\\Desktop", L"ForegroundFlashCount", 0, 7, false),
         });
+
+    // 217. adv_svc_extra_bloat_cut (9 safe auxiliary services not covered anywhere else; zero network/audio/VSS impact)
+    AddTweak(list,
+        "adv_svc_extra_bloat_cut",
+        L"Cắt thêm 9 dịch vụ phụ trợ hiếm dùng (giảm tiến trình)",
+        L"Tắt AllJoyn, quản lý doanh nghiệp, hồng ngoại, SNMP, WIA, LLTD, BranchCache và SMS Router. Mặc định tắt, sao lưu gốc đầy đủ.",
+        TweakRisk::Caution, true, true, IconType::Layers,
+        {
+            MakeService(L"AJRouter", SERVICE_DISABLED, SERVICE_DEMAND_START, true),
+            MakeService(L"EntAppSvc", SERVICE_DISABLED, SERVICE_DEMAND_START, true),
+            MakeService(L"irmon", SERVICE_DISABLED, SERVICE_DEMAND_START, true),
+            MakeService(L"SNMPTRAP", SERVICE_DISABLED, SERVICE_DEMAND_START, true),
+            MakeService(L"WarpJITSvc", SERVICE_DISABLED, SERVICE_DEMAND_START, true),
+            MakeService(L"WiaRpc", SERVICE_DISABLED, SERVICE_DEMAND_START, true),
+            MakeService(L"lltdsvc", SERVICE_DISABLED, SERVICE_DEMAND_START, true),
+            MakeService(L"PeerDistSvc", SERVICE_DISABLED, SERVICE_DEMAND_START, true),
+            MakeService(L"SmsRouter", SERVICE_DISABLED, SERVICE_DEMAND_START, true),
+        });
+
+    // 218. adv_tasks_extra_oem_cut (8 non-duplicate background Scheduled Tasks)
+    AddTweak(list,
+        "adv_tasks_extra_oem_cut",
+        L"Tắt thêm 8 tác vụ định kỳ dư thừa chưa lọc",
+        L"Dừng lịch đánh giá WinSAT, CEIP nhân, BthSQM, AitAgent, chẩn đoán nền và quét PushToInstall.",
+        TweakRisk::Safe, false, false, IconType::Clock,
+        {
+            MakeTaskDisable(L"\\Microsoft\\Windows\\Customer Experience Improvement Program\\BthSQM"),
+            MakeTaskDisable(L"\\Microsoft\\Windows\\Customer Experience Improvement Program\\KernelCeipTask"),
+            MakeTaskDisable(L"\\Microsoft\\Windows\\Maintenance\\WinSAT"),
+            MakeTaskDisable(L"\\Microsoft\\Windows\\Diagnosis\\Scheduled"),
+            MakeTaskDisable(L"\\Microsoft\\Windows\\Application Experience\\AitAgent"),
+            MakeTaskDisable(L"\\Microsoft\\Windows\\Location\\Notifications"),
+            MakeTaskDisable(L"\\Microsoft\\Windows\\PushToInstall\\LoginCheck"),
+            MakeTaskDisable(L"\\Microsoft\\Windows\\InstallService\\ScanForUpdates"),
+        });
+
+    auto addAdvLegacy = [&](const char* id, const wchar_t* title, const wchar_t* desc,
+                            TweakRisk risk, bool reboot, bool optIn,
+                            uint32_t minB, uint32_t maxB, bool lowRec,
+                            IconType ico, std::vector<TweakAction> acts) {
+        AddTweak(list, id, title, desc, risk, reboot, optIn, ico, std::move(acts));
+        list.back().minOsBuild = minB;
+        list.back().maxOsBuild = maxB;
+        list.back().lowSpecRecommended = lowRec;
+    };
+
+    addAdvLegacy("adv_legacy_p2p_svcs_off",
+        L"Tắt nhóm dịch vụ P2P/PNRP cũ (Win 7/8)",
+        L"Tắt PNRPsvc, p2psvc và p2pimsvc không còn dùng tới giúp giảm nhẹ RAM nền trên Windows 7/8.",
+        TweakRisk::Safe, false, false, 0u, 9600u, true, IconType::Globe,
+        {
+            MakeService(L"PNRPsvc", SERVICE_DISABLED, SERVICE_DEMAND_START, true),
+            MakeService(L"p2psvc", SERVICE_DISABLED, SERVICE_DEMAND_START, true),
+            MakeService(L"p2pimsvc", SERVICE_DISABLED, SERVICE_DEMAND_START, true),
+        });
+
+    addAdvLegacy("adv_legacy_aelookup_off",
+        L"Tắt dịch vụ Application Experience cũ (Win 7/8)",
+        L"Tắt AeLookupSvc theo dõi tương thích ứng dụng cũ khi không chạy phần mềm thời XP/Vista.",
+        TweakRisk::Caution, false, true, 0u, 9600u, false, IconType::Layers,
+        {
+            MakeService(L"AeLookupSvc", SERVICE_DISABLED, SERVICE_DEMAND_START, true),
+        });
+
+    addAdvLegacy("adv_legacy_tablet_input_off",
+        L"Tắt bàn phím cảm ứng/viết tay (máy không cảm ứng)",
+        L"Tắt TabletInputService trên máy PC/Laptop không có màn hình cảm ứng (tự khóa nếu có cảm ứng).",
+        TweakRisk::Caution, false, true, 0u, 0u, false, IconType::Keyboard,
+        {
+            MakeService(L"TabletInputService", SERVICE_DISABLED, SERVICE_DEMAND_START, true),
+        });
+
+    addAdvLegacy("adv_legacy_reserved_storage_off",
+        L"Tắt dung lượng dự trữ cập nhật (Win 10/11)",
+        L"Giải phóng khoảng 4–7 GB ổ C bị giữ cho bản cập nhật Windows bằng cờ ReserveManager chính chủ.",
+        TweakRisk::Caution, true, true, 18362u, 0u, false, IconType::HardDrive,
+        {
+            MakeRegDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\ReserveManager", L"ShippedWithReserves", 0, 1, false),
+        });
+
+    addAdvLegacy("adv_legacy_wait_kill_5000",
+        L"Cân chỉnh thời gian đóng dịch vụ an toàn (5 giây)",
+        L"Đặt WaitToKillServiceTimeout ở mức 5000ms an toàn giúp máy cũ tắt nhanh hơn mà không mất dữ liệu.",
+        TweakRisk::Safe, false, false, 0u, 0u, true, IconType::Clock,
+        {
+            MakeRegString(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control", L"WaitToKillServiceTimeout", L"5000", L"12000", false),
+        });
+
+    addAdvLegacy("adv_legacy_ceip_tasks_off",
+        L"Tắt tác vụ CEIP thu thập dữ liệu (Win 7/8)",
+        L"Tắt lịch chạy Consolidator và UsbCeip nếu tồn tại trên Windows 7/8/8.1.",
+        TweakRisk::Safe, false, false, 0u, 9600u, true, IconType::EyeOff,
+        {
+            MakeTaskDisable(L"\\Microsoft\\Windows\\Customer Experience Improvement Program\\Consolidator"),
+            MakeTaskDisable(L"\\Microsoft\\Windows\\Customer Experience Improvement Program\\UsbCeip"),
+        });
+
+    // Security Opt-In Advanced tweaks (default OFF, NEVER auto-enabled!)
+    AddTweak(list,
+        "adv_sec_vuln_driver_blocklist_off",
+        L"Tắt danh sách chặn driver nhân có lỗ hổng (22H2+)",
+        L"Tắt VulnerableDriverBlocklist để tránh kẹt driver phần cứng cũ. Cảnh báo nghiêm trọng: tăng nguy cơ tấn công kernel và xung đột anti-cheat; cần khởi động lại.",
+        TweakRisk::Advanced, true, true, IconType::Shield,
+        {
+            MakeRegDword(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\CI\\Config", L"VulnerableDriverBlocklistEnable", 0, 1, false),
+        });
+    list.back().minOsBuild = 22621u;
+    list.back().expertOnly = true;
+
+    {
+        TweakAction audAct{};
+        audAct.kind = ActionKind::AuditPolicyMin;
+        AddTweak(list,
+            "adv_sec_audit_overhead_min",
+            L"Giảm tải ghi nhận kiểm toán bảo mật nền (AuditPol)",
+            L"Giảm logging kiểm toán dư thừa (giữ nguyên Event Log hệ thống để dò BSOD). Cảnh báo: giảm khả năng truy vết đăng nhập/bảo mật.",
+            TweakRisk::Advanced, false, true, IconType::Layers,
+            {audAct});
+        list.back().minOsBuild = 7601u;
+        list.back().expertOnly = true;
+    }
+
+    AddTweak(list,
+        "adv_sec_fw_private_notify_log_off",
+        L"Tắt thông báo & ghi log tường lửa mạng riêng/miền",
+        L"Giảm ghi log và popup Firewall chỉ trên hồ sơ mạng Private/Domain (giữ nguyên PublicProfile). Cảnh báo: tránh dùng nếu hay kết nối Wi-Fi công cộng.",
+        TweakRisk::Advanced, false, true, IconType::Globe,
+        {
+            MakeRegDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\WindowsFirewall\\StandardProfile", L"DisableNotifications", 1, 0, false),
+            MakeRegDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\WindowsFirewall\\StandardProfile\\Logging", L"LogDroppedPackets", 0, 1, false),
+            MakeRegDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\WindowsFirewall\\StandardProfile\\Logging", L"LogSuccessfulConnections", 0, 1, false),
+            MakeRegDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\WindowsFirewall\\DomainProfile", L"DisableNotifications", 1, 0, false),
+            MakeRegDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\WindowsFirewall\\DomainProfile\\Logging", L"LogDroppedPackets", 0, 1, false),
+            MakeRegDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\WindowsFirewall\\DomainProfile\\Logging", L"LogSuccessfulConnections", 0, 1, false),
+        });
+    list.back().minOsBuild = 7601u;
+    list.back().expertOnly = true;
 
     ApplyWave53ClassificationToList(list);
     return list;

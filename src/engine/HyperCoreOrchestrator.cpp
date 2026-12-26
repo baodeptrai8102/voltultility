@@ -26,6 +26,7 @@
 #include "core/OemVendorDetector.h"
 #include "core/SafetyWhitelist.h"
 #include "core/Win32Guards.h"
+#include "core/WinCompat.h"
 #include "engine/DynamicPriorityEngine.h"
 #include "engine/GameConfigEngine.h"
 #include "engine/PowerProfileEngine.h"
@@ -2646,7 +2647,6 @@ std::wstring LookupHyperCoreItemViName(const std::string& id) {
         {"hc_sec_vbs_hvci_off", L"Tắt cách ly lõi bảo mật dựa trên ảo hóa"},
         {"hc_sec_spectre_off", L"Tắt bản vá giảm tốc lỗ hổng bộ xử lý đời cũ"},
         {"hc_sec_cfg_sehop_off", L"Tắt kiểm tra luồng điều khiển và xử lý ngoại lệ nâng cao"},
-        {"hc_sec_defender_rt_off", L"Giảm quét bảo vệ thời gian thực khi chơi game"},
         {"hc_sec_hyperv_off", L"Tắt tầng ảo hóa Hyper-V khi khởi động hệ thống"},
         {"hc_power_fast_startup_off", L"Tắt khởi động nhanh để nhân hệ thống làm mới sạch sau mỗi lần tắt máy"},
         {"hc_power_cooling_active", L"Ưu tiên làm mát chủ động bằng quạt trước khi hạ xung CPU"},
@@ -2933,14 +2933,6 @@ std::string OemVendorTweakId(OemVendor oem) {
         default:
             return "ov_oem_other_bloat";
     }
-}
-
-bool IsTamperProtectionActiveLive() noexcept {
-    const auto tp = WinRegistry::ReadDword(
-        HKEY_LOCAL_MACHINE,
-        L"SOFTWARE\\Microsoft\\Windows Defender\\Features",
-        L"TamperProtection");
-    return tp.has_value() && (*tp == 5U || *tp == 1U);
 }
 
 } // namespace
@@ -3439,28 +3431,95 @@ std::vector<HyperCorePlanItem> HyperCoreOrchestrator::BuildLiveCatalogSync(
         HyperCoreLevel::Medium, HyperCoreRisk::Safe, false, false, true, false, L"");
 
     // ------------------------------------------------------------------------
-    // Zone 7: Lớp bảo vệ — 5 items (ALL RISKY & optInOnly = true, NEVER auto!)
+    // Zone 7: Lớp bảo vệ — ALL optInOnly = true & Risky (NEVER auto-enabled!)
     // ------------------------------------------------------------------------
+    const uint32_t osBuild = compat::GetWindowsVersionQuick().build;
+    const bool isWin10Plus = (osBuild >= 10240u);
+    const bool isWin11_22H2Plus = (osBuild >= 22621u);
+    const bool isLegacyWin78 = (osBuild > 0u && osBuild <= 9600u);
+
     add("hc_sec_vbs_hvci_off", HyperCoreZoneId::Security, "adv_sec_vbs_hvci_off",
-        L"Tắt cách ly lõi bảo mật dựa trên ảo hóa",
-        L"Có thể tăng thêm hiệu năng khung hình trên các tựa game phụ thuộc mạnh vào CPU.",
-        L"Giảm lớp bảo vệ toàn vẹn bộ nhớ nhân Windows; cần khởi động lại máy.",
-        HyperCoreLevel::Custom, HyperCoreRisk::Risky, true, true, true, false, L"");
+        L"Tắt cách ly lõi bảo mật dựa trên ảo hóa (VBS/HVCI)",
+        L"Thu hồi hiệu năng CPU trên các tựa game nặng.",
+        L"Giảm bảo vệ toàn vẹn bộ nhớ nhân Windows; cần khởi động lại máy.",
+        HyperCoreLevel::Custom, HyperCoreRisk::Risky, true, true, isWin10Plus, !isWin10Plus,
+        isWin10Plus ? L"" : L"Chỉ có trên Windows 10/11");
     add("hc_sec_spectre_off", HyperCoreZoneId::Security, "adv_spectre_mitigation",
-        L"Tắt bản vá giảm tốc lỗ hổng bộ xử lý đời cũ",
-        L"Giảm chi phí chuyển đổi ngữ cảnh nhân trên các máy có CPU đời cũ.",
-        L"Giảm lớp phòng vệ kênh phụ phần cứng của CPU; cần khởi động lại máy.",
+        L"Tắt bản vá giảm tốc lỗ hổng suy đoán CPU (3/3 KB4073119)",
+        L"Giảm chi phí chuyển đổi ngữ cảnh nhân trên CPU đời cũ.",
+        L"Tắt Spectre v2 & Meltdown; giảm bảo mật phần cứng CPU và cần khởi động lại.",
         HyperCoreLevel::Custom, HyperCoreRisk::Risky, true, true, true, false, L"");
     add("hc_sec_cfg_sehop_off", HyperCoreZoneId::Security, "adv_cfg_sehop_off",
-        L"Tắt kiểm tra luồng điều khiển và xử lý ngoại lệ nâng cao",
-        L"Giảm nhẹ chi phí kiểm tra gọi hàm trong một số ứng dụng đòi hỏi CPU cao.",
-        L"Giảm lớp phòng vệ chống khai thác bộ nhớ hệ thống; cần khởi động lại máy.",
-        HyperCoreLevel::Custom, HyperCoreRisk::Risky, true, true, true, false, L"");
-    add("hc_sec_defender_rt_off", HyperCoreZoneId::Security, "adv_sec_defender_rt_off",
-        L"Giảm quét bảo vệ thời gian thực khi chơi game",
-        L"Giảm tải đọc đĩa và CPU khi nạp tệp trò chơi lớn.",
-        L"Máy sẽ giảm lớp bảo vệ diệt mã độc tức thời; nếu Bảo vệ chống giả mạo đang bật cần tắt thủ công trong Cài đặt bảo mật.",
+        L"Tắt kiểm tra luồng điều khiển và xử lý ngoại lệ nhân",
+        L"Giảm nhẹ chi phí kiểm tra gọi hàm ở tầng nhân.",
+        L"Giảm phòng vệ chống khai thác bộ nhớ hệ thống; cần khởi động lại máy.",
+        HyperCoreLevel::Custom, HyperCoreRisk::Risky, true, true, isWin10Plus, !isWin10Plus,
+        isWin10Plus ? L"" : L"Chỉ có trên Windows 10/11");
+    add("hc_sec_smartscreen_off", HyperCoreZoneId::Security, "adv_smartscreen_off",
+        L"Tắt bộ lọc kiểm tra tệp và liên kết trực tuyến SmartScreen",
+        L"Bỏ chờ kiểm tra đám mây giúp mở ứng dụng tải về tức thì hơn.",
+        L"Mất lớp cảnh báo tệp/liên kết lừa đảo và mã độc trực tuyến.",
         HyperCoreLevel::Custom, HyperCoreRisk::Risky, true, false, true, false, L"");
+    add("hc_sec_zone_check_off", HyperCoreZoneId::Security, "ov_sec_zone_check_off",
+        L"Tắt cảnh báo mở tệp tải về từ Internet (Zone.Identifier)",
+        L"Mở tệp và bộ cài tải về không bị popup chờ xác nhận.",
+        L"Tăng nguy cơ mở nhầm tệp lạ chứa mã độc.",
+        HyperCoreLevel::Custom, HyperCoreRisk::Risky, true, false, true, false, L"");
+    add("hc_sec_legacy_action_center", HyperCoreZoneId::Security, "ov_legacy_action_center_msgs",
+        L"Ẩn cảnh báo bảo trì Action Center cũ (Win 7/8)",
+        L"Giảm popup và biểu tượng nhắc bảo trì cũ ở khay hệ thống.",
+        L"Có thể bỏ sót nhắc bảo trì/bảo mật trên Win 7/8.",
+        HyperCoreLevel::Custom, HyperCoreRisk::Risky, true, false, isLegacyWin78, !isLegacyWin78,
+        isLegacyWin78 ? L"" : L"Chỉ áp dụng cho Windows 7/8/8.1");
+    add("hc_sec_uac_minimal", HyperCoreZoneId::Security, "adv_uac_minimal",
+        L"Hạ mức xác nhận tài khoản quản trị (UAC) về tối thiểu",
+        L"Bỏ màn hình tối hỏi quyền nhưng vẫn giữ ứng dụng Store hoạt động.",
+        L"Ứng dụng lạ có thể tự chạy với quyền quản trị mà không hỏi trước.",
+        HyperCoreLevel::Custom, HyperCoreRisk::Risky, true, false, true, false, L"");
+    add("hc_sec_game_cfg_off", HyperCoreZoneId::Security, "hw_sec_game_cfg_off",
+        L"Tắt kiểm tra luồng CFG riêng theo tệp game (.exe)",
+        L"Giảm nhẹ độ trễ gọi hàm DX12/CPU trên các tựa game đã cài.",
+        L"Giảm bảo vệ bộ nhớ game và có thể xung đột anti-cheat (Vanguard/EAC/BattlEye).",
+        HyperCoreLevel::Custom, HyperCoreRisk::Risky, true, false, isWin10Plus, !isWin10Plus,
+        isWin10Plus ? L"" : L"Chỉ có trên Windows 10/11");
+    add("hc_sec_credential_guard_off", HyperCoreZoneId::Security, "adv_credential_guard_off",
+        L"Tắt cách ly bảo mật thông tin đăng nhập (Credential Guard)",
+        L"Giảm tải ảo hóa xác thực nền trên máy chơi game.",
+        L"Giảm bảo vệ thông tin đăng nhập khỏi tấn công đánh cắp; cần khởi động lại.",
+        HyperCoreLevel::Custom, HyperCoreRisk::Risky, true, true, isWin10Plus, !isWin10Plus,
+        isWin10Plus ? L"" : L"Chỉ có trên Windows 10/11");
+    add("hc_sec_dma_guard_off", HyperCoreZoneId::Security, "adv_dma_guard_off",
+        L"Tắt kiểm duyệt truy cập bộ nhớ thiết bị ngoài (DMA Guard)",
+        L"Bỏ kiểm soát DMA trên cổng ngoại vi để giảm trễ truyền dữ liệu.",
+        L"Giảm bảo vệ khỏi thiết bị ngoại vi đọc bộ nhớ trực tiếp; cần khởi động lại.",
+        HyperCoreLevel::Custom, HyperCoreRisk::Risky, true, true, isWin10Plus, !isWin10Plus,
+        isWin10Plus ? L"" : L"Chỉ có trên Windows 10/11");
+    add("hc_sec_vuln_driver_blocklist_off", HyperCoreZoneId::Security, "adv_sec_vuln_driver_blocklist_off",
+        L"Tắt danh sách chặn driver nhân có lỗ hổng (22H2+)",
+        L"Tránh chặn một số driver phần cứng hoặc công cụ cũ.",
+        L"Tăng nguy cơ tấn công kernel và xung đột anti-cheat; cần khởi động lại.",
+        HyperCoreLevel::Custom, HyperCoreRisk::Risky, true, true, isWin11_22H2Plus, !isWin11_22H2Plus,
+        isWin11_22H2Plus ? L"" : L"Chỉ có trên Windows 11 22H2 trở lên");
+    add("hc_sec_audit_overhead_min", HyperCoreZoneId::Security, "adv_sec_audit_overhead_min",
+        L"Giảm tải ghi nhận kiểm toán bảo mật nền (AuditPol)",
+        L"Giảm ghi log kiểm toán thừa; giữ nguyên Event Log hệ thống để dò BSOD.",
+        L"Giảm khả năng truy vết đăng nhập và thay đổi bảo mật.",
+        HyperCoreLevel::Custom, HyperCoreRisk::Risky, true, false, true, false, L"");
+    add("hc_sec_fw_private_notify_log_off", HyperCoreZoneId::Security, "adv_sec_fw_private_notify_log_off",
+        L"Tắt thông báo & ghi log Firewall mạng Private/Domain",
+        L"Giảm popup và ghi log trên mạng nhà riêng (giữ nguyên PublicProfile).",
+        L"Tránh bật nếu thường dùng Wi-Fi công cộng.",
+        HyperCoreLevel::Custom, HyperCoreRisk::Risky, true, false, true, false, L"");
+    add("hc_sec_firewall_off", HyperCoreZoneId::Security, "adv_sec_firewall_off",
+        L"Tắt tạm tường lửa Windows qua chính sách mạng",
+        L"Tắt lọc kết nối trên 3 hồ sơ mạng (dịch vụ nền vẫn an toàn).",
+        L"CẢNH BÁO CAO: dễ bị tấn công qua mạng công cộng và Wi-Fi lạ.",
+        HyperCoreLevel::Custom, HyperCoreRisk::Risky, true, false, true, false, L"");
+    add("hc_sec_wu_services_off", HyperCoreZoneId::Security, "adv_sec_wu_services_off",
+        L"Tắt nhóm dịch vụ cập nhật Windows chạy nền",
+        L"Dừng kiểm tra và tải bản cập nhật tự động khi chơi game.",
+        L"Ngừng nhận bản vá bảo mật Windows; cần khởi động lại máy.",
+        HyperCoreLevel::Custom, HyperCoreRisk::Risky, true, true, true, false, L"");
     add("hc_sec_hyperv_off", HyperCoreZoneId::Security, "adv_hyperv_off",
         L"Tắt tầng ảo hóa Hyper-V khi khởi động hệ thống",
         L"Giảm độ trễ bộ đếm thời gian ảo hóa trên máy chỉ dùng để chơi game.",
@@ -3671,6 +3730,31 @@ void HyperCoreOrchestrator::ApplyPresetToDraft(std::vector<HyperCorePlanItem>& i
             for (auto& it : items) {
                 if (it.id == "hc_win_deep_services" || it.id == "hc_win_aux_drivers" ||
                     it.id == "hc_game_hw_accel_off" || it.id == "hc_gpu_mpo_off") {
+                    it.draftSelected = false;
+                }
+            }
+            break;
+        case HyperCorePreset::LowSpecLegacy:
+            ApplyLevelToDraft(items, HyperCoreLevel::Basic);
+            for (auto& it : items) {
+                if (!IsAutoEligibleForDefaultTierOrPreset(it)) {
+                    it.draftSelected = false;
+                    continue;
+                }
+                if (it.id == "hc_win_oem_bloat" || it.id == "hc_win_bg_apps_off" ||
+                    it.id == "hc_game_bg_updaters_off" || it.id == "hc_ram_svchost_split") {
+                    it.draftSelected = true;
+                }
+                if (!hwProfile.systemDriveIsSsd &&
+                    (it.id == "hc_win_sysmain_off" || it.id == "hc_storage_ntfs_fast")) {
+                    it.draftSelected = false;
+                }
+                if (hwProfile.profile == HyperCoreMachineProfile::Laptop &&
+                    (it.id == "hc_cpu_unpark_cores" || it.id == "hc_power_high_perf")) {
+                    it.draftSelected = false;
+                }
+                // Never auto-enable DisablePagingExecutive or MemoryCompression disable on low-spec RAM
+                if (it.id == "hc_ram_disable_paging_exec" || it.id == "hc_ram_mem_comp_off") {
                     it.draftSelected = false;
                 }
             }
@@ -4401,9 +4485,6 @@ HyperCoreApplyResult HyperCoreOrchestrator::ApplyDraftPlanSync(
                 verified = op.ok;
             }
         } else if (!it.tweakId.empty()) {
-            if (it.id == "hc_sec_defender_rt_off" && targetEnable && IsTamperProtectionActiveLive()) {
-                res.tamperProtectionNotice = true;
-            }
             const TweakOpSummary op = tweakEngine.SetTweakEnabled(it.tweakId, targetEnable);
             itemOk = op.ok;
             if (!targetEnable &&
@@ -4928,7 +5009,7 @@ bool HyperCoreOrchestrator::EnsureSessionVssBeforeApplySync(std::wstring* outSta
     }
 
     const HybridOpResult vssRes = VoltHybridVssEngine::CreateBackupSync(
-        VoltHybridVssEngine::GenerateDefaultName(L"VOLT_Truoc_Khi_Toi_Uu"),
+        VoltHybridVssEngine::GenerateDefaultName(L"Sora_Truoc_Khi_Toi_Uu"),
         false,
         nullptr);
 

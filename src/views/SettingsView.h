@@ -16,6 +16,7 @@
 
 #include "core/BackupManager.h"
 #include "engine/AuthManager.h"
+#include "engine/AutoUpdateEngine.h"
 #include "engine/HardwareProbe.h"
 #include "engine/RestorePointManager.h"
 #include "ui/SmoothScrollController.h"
@@ -83,6 +84,14 @@ public:
     void SetOnToggleAutoUpdate(std::function<void(bool enabled)> cb);
     void SetOnThemeChanged(std::function<void(int presetId, uint32_t customAccentRgb, bool sparkleEnabled)> cb);
 
+    // BugFixed • An toàn tệp (honest SHA-256, WinVerifyTrust Authenticode, VirusTotal link, Defender scan)
+    void SetFileSafetyState(std::vector<FileSafetyEntry> entries, bool loading);
+    void SetDefenderScanResult(const std::wstring& filePath, bool ok, const std::wstring& summary, bool scanning);
+    void SetOnInspectFileSafety(std::function<void()> cb);
+    void SetOnCopySha256(std::function<void(const std::string& sha256Hex)> cb);
+    void SetOnOpenVirusTotal(std::function<void(const std::string& sha256Hex)> cb);
+    void SetOnScanDefenderFile(std::function<void(const std::wstring& filePath)> cb);
+
     // Wave 53: Expert Mode toggle (default OFF; hides expert-only Boot/Disk items when OFF)
     void SetExpertMode(bool enabled) noexcept;
     void SetOnExpertModeChanged(std::function<void(bool)> cb);
@@ -104,11 +113,13 @@ public:
     bool NeedsAnimation() const noexcept override;
 
 private:
-    static constexpr int kLeftSubTabCount = 5;
-    static constexpr int kSettingCount = 8;
+    static constexpr int kLeftSubTabCount = 7;
+    static constexpr int kSettingCount = 10;
     static constexpr int kTelemetryCount = 6; // OS+Build, CPU, GPU, RAM, C:, VSS
-    static constexpr int kThemePresetCount = 7; // 6 presets + Custom
+    static constexpr int kThemePresetCount = 8; // 7 full presets incl. Midnight Black + Custom
     static constexpr int kCustomSwatchCount = 12;
+    static constexpr int kCustomRoleCount = 4; // Bg, Card, Accent, Text
+    static constexpr int kAmbientEffectCount = 5; // Off, Twinkle, IceDust, Aurora, Wave
     static constexpr size_t kMaxRestoreNameLen = 48u;
 
     enum class ActiveModal {
@@ -140,8 +151,20 @@ private:
         BtnCheckUpdatesNow,
         ThemePresetCard,
         ThemeCustomSwatch,
+        ThemeCustomRoleBtn,
+        BtnThemeAutoContrast,
         BtnThemeColorPicker,
         ThemeSparkleToggle,
+        ThemeAmbientBtn,
+        ThemeAmbientIntensity,
+        LicenseKeyInput,
+        BtnLicensePaste,
+        BtnLicenseActivate,
+        BtnBugFixedRefresh,
+        BtnBugFixedCopySha,
+        BtnBugFixedVirusTotal,
+        BtnBugFixedDefenderScan,
+        BtnBugFixedOpenLegal,
         SearchBox,
         SearchClear,
         BtnDeleteSelected,
@@ -218,13 +241,36 @@ private:
         D2D1_RECT_F btnCheckUpdatesNow{};
         D2D1_RECT_F updateInfoCard{};
 
-        // Sub-tab 1: Giao diện & Màu sắc (Theme Customizer & Sparkle)
+        // Sub-tab 1: Giao diện & Màu sắc (Theme Customizer & Ambient Effects)
         D2D1_RECT_F themePreviewCard{};
         std::array<D2D1_RECT_F, kThemePresetCount> themePresetCards{};
         std::array<D2D1_RECT_F, kCustomSwatchCount> themeCustomSwatches{};
+        std::array<D2D1_RECT_F, kCustomRoleCount> themeCustomRoleBtns{};
+        D2D1_RECT_F btnThemeAutoContrast{};
         D2D1_RECT_F btnThemeColorPicker{};
         D2D1_RECT_F themeSparkleCard{};
         D2D1_RECT_F themeSparkleBadge{};
+        std::array<D2D1_RECT_F, kAmbientEffectCount> ambientEffectBtns{};
+        std::array<D2D1_RECT_F, 2> ambientIntensityBtns{};
+
+        // Sub-tab 5: Gói & Key (Preview UI only — no feature locking)
+        std::array<D2D1_RECT_F, 3> licenseTierCards{};
+        D2D1_RECT_F licenseCard{};
+        D2D1_RECT_F licenseInputRect{};
+        D2D1_RECT_F btnLicensePaste{};
+        D2D1_RECT_F btnLicenseActivate{};
+
+        // Sub-tab 6: BugFixed • An toàn tệp
+        D2D1_RECT_F bugFixedHeaderRect{};
+        D2D1_RECT_F btnBugFixedRefresh{};
+        std::array<D2D1_RECT_F, 2> bugFixedCards{};
+        std::array<D2D1_RECT_F, 2> bugFixedCopyBtns{};
+        std::array<D2D1_RECT_F, 2> bugFixedVtBtns{};
+        std::array<D2D1_RECT_F, 2> bugFixedScanBtns{};
+        D2D1_RECT_F bugFixedDisclaimerCard{};
+        D2D1_RECT_F btnBugFixedOpenLegal{};
+        D2D1_RECT_F bugFixedChangelogCard{};
+        D2D1_RECT_F bugFixedScanStatusRect{};
 
         // Right Column (Tạo khôi phục — Windows VSS)
         D2D1_RECT_F vssCard{};
@@ -288,7 +334,11 @@ private:
     void RenderLeftSubTabProfileSystem(const UiResources& ui, const LayoutMetrics& m) const;
     void RenderLeftSubTabLogs(const UiResources& ui, const LayoutMetrics& m) const;
     void RenderLeftSubTabUpdates(const UiResources& ui, const LayoutMetrics& m) const;
-    void OpenCustomColorDialog();
+    void RenderLeftSubTabLicense(const UiResources& ui, const LayoutMetrics& m) const;
+    void RenderLeftSubTabBugFixed(const UiResources& ui, const LayoutMetrics& m) const;
+    void FormatAndSetLicenseKeyInput(const std::wstring& raw);
+    void PasteClipboardIntoLicenseKey();
+    void OpenCustomColorDialog(int roleIdx = 2);
     void RenderRestorePointsCard(const UiResources& ui, const LayoutMetrics& m) const;
     void RenderRestoreTable(const UiResources& ui, const LayoutMetrics& m) const;
     void RenderScrollbar(const UiResources& ui,
@@ -303,6 +353,11 @@ private:
     void RenderVssOrphanInfoModal(const UiResources& ui, const LayoutMetrics& m) const;
 
     int leftSubTab_ = 0;
+
+    std::wstring licenseKeyInput_;
+    bool licenseKeyFocused_ = false;
+    std::wstring licenseNoticeText_;
+    bool licenseNoticeShown_ = false;
 
     AppSettingsRecord settings_{};
     bool expertMode_ = false;
@@ -340,6 +395,13 @@ private:
     bool updateAvailable_ = false;
     bool updateChecking_ = false;
     bool updateUnconfigured_ = false;
+
+    std::vector<FileSafetyEntry> fileSafetyEntries_;
+    bool fileSafetyLoading_ = false;
+    bool fileSafetyLoadedOnce_ = false;
+    bool defenderScanning_ = false;
+    bool defenderLastOk_ = true;
+    std::wstring defenderScanStatus_;
 
     ActiveModal activeModal_ = ActiveModal::None;
     std::wstring createNameInput_;
@@ -381,6 +443,10 @@ private:
     std::function<void(bool enabled)> onToggleAutoUpdate_;
     std::function<void(int presetId, uint32_t customAccentRgb, bool sparkleEnabled)> onThemeChanged_;
     std::function<void(bool)> onExpertModeChanged_;
+    std::function<void()> onInspectFileSafety_;
+    std::function<void(const std::string& sha256Hex)> onCopySha256_;
+    std::function<void(const std::string& sha256Hex)> onOpenVirusTotal_;
+    std::function<void(const std::wstring& filePath)> onScanDefenderFile_;
 
     // Cached device-dependent & device-independent Direct2D/DirectWrite resources
     mutable ID2D1RenderTarget* cachedRt_ = nullptr;

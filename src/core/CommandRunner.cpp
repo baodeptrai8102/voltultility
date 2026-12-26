@@ -125,7 +125,10 @@ std::wstring GetSystem32Tool(const std::wstring& toolName) {
     return sysDir;
 }
 
-CommandResult RunHidden(const std::wstring& exePath, const std::wstring& args, DWORD timeoutMs) {
+CommandResult RunHidden(const std::wstring& exePath,
+                        const std::wstring& args,
+                        DWORD timeoutMs,
+                        const std::atomic<bool>* cancelFlag) {
     CommandResult result{};
 
     if (exePath.empty()) {
@@ -245,6 +248,15 @@ CommandResult RunHidden(const std::wstring& exePath, const std::wstring& args, D
             while (DrainPipeAvailable(outRead.Get(), result.stdoutText, outBroken) ||
                    DrainPipeAvailable(errRead.Get(), result.stderrText, errBroken)) {
             }
+            break;
+        }
+
+        if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
+            TerminateProcess(procHandle.Get(), 1);
+            WaitForSingleObject(procHandle.Get(), 2000);
+            DrainPipeAvailable(outRead.Get(), result.stdoutText, outBroken);
+            DrainPipeAvailable(errRead.Get(), result.stderrText, errBroken);
+            result.win32Error = ERROR_CANCELLED;
             break;
         }
 

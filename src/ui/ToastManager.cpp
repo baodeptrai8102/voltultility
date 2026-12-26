@@ -296,7 +296,7 @@ ToastManager::~ToastManager() noexcept {
     DiscardResources();
 }
 
-bool ToastManager::EnsureResources(ID2D1Factory* factory, ID2D1HwndRenderTarget* rt) noexcept {
+bool ToastManager::EnsureResources(ID2D1Factory* factory, ID2D1RenderTarget* rt) noexcept {
     if (!factory || !rt) {
         return false;
     }

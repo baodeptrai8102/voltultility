@@ -7,7 +7,11 @@
 
 #include <windows.h>
 #include <bcrypt.h>
+#include <shellapi.h>
+#include <softpub.h>
+#include <wincrypt.h>
 #include <winhttp.h>
+#include <wintrust.h>
 
 #include "engine/AutoUpdateEngine.h"
 
@@ -15,6 +19,7 @@
 #include "core/AtomicFile.h"
 #include "core/BackupManager.h"
 #include "core/CommandRunner.h"
+#include "core/PrivilegeHelper.h"
 #include "core/Win32Guards.h"
 
 #include <algorithm>
@@ -250,94 +255,6 @@ bool VerifyPePayloadFile(const std::wstring& path, uint64_t& outSize) noexcept {
         return false;
     }
     return magic[0] == 'M' && magic[1] == 'Z';
-}
-
-std::string ComputeFileSha256Hex(const std::wstring& filePath) {
-    ScopedHandle hFile;
-    for (int attempt = 0; attempt < 5; ++attempt) {
-        hFile.Reset(::CreateFileW(
-            filePath.c_str(),
-            GENERIC_READ,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            nullptr,
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
-            nullptr));
-        if (hFile) {
-            break;
-        }
-        const DWORD err = ::GetLastError();
-        if (err != ERROR_SHARING_VIOLATION &&
-            err != ERROR_LOCK_VIOLATION &&
-            err != ERROR_ACCESS_DENIED) {
-            return {};
-        }
-        if (attempt + 1 < 5) {
-            ::Sleep(100);
-        }
-    }
-    if (!hFile) {
-        return {};
-    }
-
-    ScopedBCryptAlg alg;
-    if (!NtOk(::BCryptOpenAlgorithmProvider(alg.Put(), BCRYPT_SHA256_ALGORITHM, nullptr, 0))) {
-        return {};
-    }
-
-    DWORD hashObjSize = 0;
-    DWORD cbResult = 0;
-    if (!NtOk(::BCryptGetProperty(
-            alg.Get(),
-            BCRYPT_OBJECT_LENGTH,
-            reinterpret_cast<PUCHAR>(&hashObjSize),
-            sizeof(hashObjSize),
-            &cbResult,
-            0)) ||
-        hashObjSize == 0) {
-        return {};
-    }
-
-    std::vector<UCHAR> hashObj(hashObjSize, 0);
-    ScopedBCryptHash hHash;
-    if (!NtOk(::BCryptCreateHash(
-            alg.Get(),
-            hHash.Put(),
-            hashObj.data(),
-            static_cast<ULONG>(hashObj.size()),
-            nullptr,
-            0,
-            0))) {
-        return {};
-    }
-
-    std::vector<UCHAR> chunk(kDownloadBufferBytes, 0);
-    for (;;) {
-        DWORD bytesRead = 0;
-        if (!::ReadFile(hFile.Get(), chunk.data(), static_cast<DWORD>(chunk.size()), &bytesRead, nullptr)) {
-            return {};
-        }
-        if (bytesRead == 0) {
-            break;
-        }
-        if (!NtOk(::BCryptHashData(hHash.Get(), chunk.data(), bytesRead, 0))) {
-            return {};
-        }
-    }
-
-    std::array<UCHAR, 32> digest{};
-    if (!NtOk(::BCryptFinishHash(hHash.Get(), digest.data(), static_cast<ULONG>(digest.size()), 0))) {
-        return {};
-    }
-
-    static constexpr char kHex[] = "0123456789abcdef";
-    std::string hex;
-    hex.reserve(64);
-    for (UCHAR b : digest) {
-        hex.push_back(kHex[(b >> 4) & 0x0FU]);
-        hex.push_back(kHex[b & 0x0FU]);
-    }
-    return hex;
 }
 
 // ============================================================================
@@ -2566,7 +2483,7 @@ UpdateDownloadProgress PerformDownloadSync(
     const std::string expectedSha = ToLowerAscii(TrimAscii(info.sha256));
     if (IsValidSha256Hex(expectedSha)) {
         const std::string actualSha =
-            (!usedParallel && !inlineSha256.empty()) ? inlineSha256 : ComputeFileSha256Hex(partPath);
+            (!usedParallel && !inlineSha256.empty()) ? inlineSha256 : AutoUpdateEngine::ComputeFileSha256Hex(partPath);
         if (!EqualsIgnoreCaseA(actualSha, expectedSha)) {
             ::DeleteFileW(partPath.c_str());
             BackupManager::Instance().LogError(
@@ -2612,7 +2529,7 @@ const char* GetLiveV320ReleaseMarkdownSample() noexcept {
         "- **Đại tu Overdrive (20 mô-đun thật + UI 3 khối):** Lõi Obsidian-Chrome gọn sắc nét với 4 chỉ số + mũi tên `▲▼` so với mốc bật, dải Thermal Guard, 5 hồ sơ chọn sẵn (`Game | Giả lập | Livestream | Học & Làm việc | Tùy chỉnh`), 4 nhóm 20 mô-đun với accordion mở rộng chi tiết + 3 nấc cường độ (`Nhẹ | Vừa | Sâu`), dải phiên ở đáy và báo cáo phiên `Trước → Sau`.\n"
         "- **8 mô-đun tối ưu sâu mới (`Mới` xanh ngọc):** Cô lập nhân CPU cho game (khóa thông minh trên CPU < 6 luồng), Đóng băng ứng dụng nền theo danh sách tự chọn (`NtSuspendProcess`, tự rã đông kể cả khi crash), Im lặng thông báo khi chơi, Tự xả RAM theo sự kiện nhân (`CreateMemoryResourceNotification`), Thermal Guard bảo vệ nhiệt PDH, Ưu tiên gói tin game QoS DSCP 46 (an toàn Wi-Fi), Đo khung hình thật ETW Present (`FPS / 1% Low`), và Bảo vệ pin khi rút sạc.\n"
         "- **Đại tu HYPERCORE 3 tầng & sửa báo trôi giả:** Thanh chọn 4 mức `Gốc | Cơ bản | Trung bình | Cao`, dropdown Mục đích + `Dùng gợi ý`, menu phụ `⋯`, 2 tab `Kế hoạch | Kết quả & Đo`, banner `Trôi cấu hình` thu gọn có nút `Xem` tên tiếng Việt từng mục & `Áp dụng lại` chính xác `0` báo giả, và Sidebar rộng `208px` không cắt chữ.\n"
-        "- **Bộ An toàn tăng FPS (`SafetyNet`) & Chẩn đoán máy:** Áp dụng 4 tầng có tự kiểm chứng A/B, hộp xác nhận hoàn tác 15s, CrashGuard, gói khôi phục ngoại tuyến, 274 tinh chỉnh chuẩn hóa PowerCfg GUID, cùng 2 trang mới `Sức khỏe máy` (9 bộ phận) và `Linh kiện` (11 nhóm).\n"
+        "- **Bộ An toàn tăng FPS (`SafetyNet`) & Chẩn đoán máy:** Áp dụng 4 tầng có tự kiểm chứng A/B, hộp xác nhận hoàn tác 15s, CrashGuard, gói khôi phục ngoại tuyến, 340 tinh chỉnh chuẩn hóa PowerCfg GUID, cùng 2 trang mới `Sức khỏe máy` (9 bộ phận) và `Linh kiện` (11 nhóm).\n"
         "\n"
         "### Xác minh toàn vẹn (SHA-256)\n"
         "SHA256: 5f6de07de35dddbe6cdfdc73a0cc850e19823ddd716a6caa79b59b56c4ab0c11\n"
@@ -3095,83 +3012,410 @@ void AutoUpdateEngine::JoinAll() noexcept {
     }
 }
 
-std::string AutoUpdateEngine::BuildApplyBatchScript(const std::wstring& curExePath,
-                                                    const std::wstring& downloadedPath,
-                                                    const std::wstring& updateDir,
-                                                    uint32_t curPid,
-                                                    const std::string& newVersion) {
-    const std::string cleanVer = CleanVersionNoPrefix(newVersion);
-    const std::string verShort = cleanVer.empty() ? std::string(kVoltVersionString) : cleanVer;
-    const std::string verFull = verShort + ".0";
+namespace {
 
-    const std::filesystem::path curPathObj(curExePath);
-    const std::wstring targetDir = curPathObj.parent_path().wstring();
-    const std::wstring finalExePath =
-        targetDir.empty() ? std::wstring(L"SoraUtility.exe") : (targetDir + L"\\SoraUtility.exe");
-    const std::wstring curFileName = curPathObj.filename().wstring();
-    const bool migratingLegacyVoltExe = EqualsIgnoreCaseA(WideToUtf8(curFileName), "VOLT.exe");
-
-    std::string script;
-    script.reserve(2560);
-    script += "@echo off\r\n";
-    script += "chcp 65001 >nul 2>&1\r\n";
-    script += "set \"OLD_EXE=" + WideToUtf8(curExePath) + "\"\r\n";
-    script += "set \"TARGET_EXE=" + WideToUtf8(finalExePath) + "\"\r\n";
-    script += "set \"TARGET_DIR=" + WideToUtf8(targetDir) + "\"\r\n";
-    script += "set \"BAK_EXE=" + WideToUtf8(finalExePath) + ".bak\"\r\n";
-    script += "set \"NEW_EXE=" + WideToUtf8(downloadedPath) + "\"\r\n";
-    script += "set \"UPD_DIR=" + WideToUtf8(updateDir) + "\"\r\n";
-    script += "set \"OLD_PID=" + std::to_string(curPid) + "\"\r\n";
-    script += "ping 127.0.0.1 -n 2 >nul\r\n";
-    script += "set \"COPIED=0\"\r\n";
-    script += "for /L %%r in (1,1,15) do (\r\n";
-    script += "  del /f /q \"%BAK_EXE%\" >nul 2>&1\r\n";
-    script += "  if exist \"%TARGET_EXE%\" move /y \"%TARGET_EXE%\" \"%BAK_EXE%\" >nul 2>&1\r\n";
-    script += "  copy /y \"%NEW_EXE%\" \"%TARGET_EXE%\" >nul 2>&1\r\n";
-    script += "  if not errorlevel 1 (\r\n";
-    script += "    set \"COPIED=1\"\r\n";
-    script += "    goto :copy_done\r\n";
-    script += "  )\r\n";
-    script += "  ping 127.0.0.1 -n 2 >nul\r\n";
-    script += ")\r\n";
-    script += ":copy_done\r\n";
-    script += "if \"%COPIED%\"==\"0\" (\r\n";
-    script += "  if not exist \"%TARGET_EXE%\" if exist \"%BAK_EXE%\" move /y \"%BAK_EXE%\" \"%TARGET_EXE%\" >nul 2>&1\r\n";
-    script += "  if exist \"%TARGET_EXE%\" (\r\n";
-    script += "    start \"\" /D \"%TARGET_DIR%\" \"%TARGET_EXE%\"\r\n";
-    script += "  ) else if exist \"%OLD_EXE%\" (\r\n";
-    script += "    start \"\" /D \"%TARGET_DIR%\" \"%OLD_EXE%\"\r\n";
-    script += "  )\r\n";
-    script += "  exit /b 1\r\n";
-    script += ")\r\n";
-    if (migratingLegacyVoltExe) {
-        script += "if /I not \"%OLD_EXE%\"==\"%TARGET_EXE%\" (\r\n";
-        script += "  for /L %%c in (1,1,10) do (\r\n";
-        script += "    if exist \"%OLD_EXE%\" del /f /q \"%OLD_EXE%\" >nul 2>&1\r\n";
-        script += "    if not exist \"%OLD_EXE%\" goto :old_cleaned\r\n";
-        script += "    ping 127.0.0.1 -n 2 >nul\r\n";
-        script += "  )\r\n";
-        script += ")\r\n";
-        script += ":old_cleaned\r\n";
+std::string SanitizeVersionToken(const std::string& raw) {
+    std::string s = CleanVersionNoPrefix(raw);
+    std::string out;
+    out.reserve(s.size());
+    for (char ch : s) {
+        if ((ch >= '0' && ch <= '9') ||
+            (ch >= 'a' && ch <= 'z') ||
+            (ch >= 'A' && ch <= 'Z') ||
+            ch == '.' || ch == '-' || ch == '_') {
+            out.push_back(ch);
+        }
     }
-    script += "reg query \"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\VOLTEngine_v3\" >nul 2>&1\r\n";
-    script += "if not errorlevel 1 (\r\n";
-    script += "  reg add \"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\VOLTEngine_v3\" /v DisplayName /t REG_SZ /d \"Sora Utility v" + verShort + "\" /f >nul 2>&1\r\n";
-    script += "  reg add \"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\VOLTEngine_v3\" /v DisplayVersion /t REG_SZ /d \"" + verFull + "\" /f >nul 2>&1\r\n";
-    script += "  reg add \"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\VOLTEngine_v3\" /v DisplayIcon /t REG_SZ /d \"%TARGET_EXE%\" /f >nul 2>&1\r\n";
-    script += ")\r\n";
-    script += "start \"\" /D \"%TARGET_DIR%\" \"%TARGET_DIR%\\SoraUtility.exe\" --updated-to " + verShort + "\r\n";
-    script += "ping 127.0.0.1 -n 3 >nul\r\n";
-    script += "cd /d \"%TEMP%\" >nul 2>&1\r\n";
-    script += "del /f /q \"%BAK_EXE%\" >nul 2>&1\r\n";
-    script += "del /f /q \"%NEW_EXE%\" >nul 2>&1\r\n";
-    script += "rmdir /s /q \"%UPD_DIR%\" >nul 2>&1\r\n";
-    return script;
+    return out.empty() ? std::string(kVoltVersionString) : out;
+}
+
+bool IsDirectoryWritable(const std::wstring& dir) noexcept {
+    if (dir.empty()) {
+        return false;
+    }
+    std::wstring probe = dir;
+    if (probe.back() != L'\\' && probe.back() != L'/') {
+        probe.push_back(L'\\');
+    }
+    probe += L".sora_write_probe_";
+    probe += std::to_wstring(::GetCurrentProcessId());
+    probe += L"_";
+    probe += std::to_wstring(::GetTickCount64());
+    probe += L".tmp";
+
+    ScopedHandle hProbe(::CreateFileW(
+        probe.c_str(),
+        GENERIC_WRITE,
+        0,
+        nullptr,
+        CREATE_NEW,
+        FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE,
+        nullptr));
+    return static_cast<bool>(hProbe);
+}
+
+bool IsTransientFileLockError(DWORD err) noexcept {
+    return err == ERROR_SHARING_VIOLATION ||
+           err == ERROR_LOCK_VIOLATION ||
+           err == ERROR_ACCESS_DENIED;
+}
+
+bool MoveFileWithRetry(const std::wstring& src,
+                       const std::wstring& dst,
+                       DWORD flags,
+                       int maxAttempts,
+                       DWORD& outErr) noexcept {
+    outErr = ERROR_SUCCESS;
+    for (int attempt = 0; attempt < maxAttempts; ++attempt) {
+        if (::MoveFileExW(src.c_str(), dst.c_str(), flags)) {
+            return true;
+        }
+        outErr = ::GetLastError();
+        if (!IsTransientFileLockError(outErr) || attempt + 1 >= maxAttempts) {
+            return false;
+        }
+        ::Sleep(150);
+    }
+    return false;
+}
+
+void DeleteFileBestEffort(const std::wstring& path, bool elevated) noexcept {
+    if (path.empty()) {
+        return;
+    }
+    const DWORD attrs = ::GetFileAttributesW(path.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        return;
+    }
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        if (::DeleteFileW(path.c_str())) {
+            return;
+        }
+        const DWORD err = ::GetLastError();
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+            return;
+        }
+        if (!IsTransientFileLockError(err) || attempt + 1 >= 5) {
+            if (elevated) {
+                ::MoveFileExW(path.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+            }
+            return;
+        }
+        ::Sleep(100);
+    }
+}
+
+void UpdateUninstallRegistryEntryBestEffort(const std::wstring& targetExe,
+                                            const std::string& verShort) {
+    ScopedRegKey hKey;
+    const LONG openRes = ::RegOpenKeyExW(
+        HKEY_LOCAL_MACHINE,
+        L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\VOLTEngine_v3",
+        0,
+        KEY_SET_VALUE | KEY_WOW64_64KEY,
+        hKey.Put());
+    if (openRes != ERROR_SUCCESS || !hKey) {
+        return;
+    }
+
+    const std::wstring verShortW = Utf8ToWide(verShort);
+    const std::wstring displayName = L"Sora Utility v" + verShortW;
+    const std::wstring displayVersion = verShortW + L".0";
+
+    auto setSz = [&](const wchar_t* valueName, const std::wstring& valueData) {
+        const DWORD cbData = static_cast<DWORD>((valueData.size() + 1U) * sizeof(wchar_t));
+        ::RegSetValueExW(
+            hKey.Get(),
+            valueName,
+            0,
+            REG_SZ,
+            reinterpret_cast<const BYTE*>(valueData.c_str()),
+            cbData);
+    };
+
+    setSz(L"DisplayName", displayName);
+    setSz(L"DisplayVersion", displayVersion);
+    setSz(L"DisplayIcon", targetExe);
+}
+
+void CleanupDirectoryRecursiveBestEffort(const std::wstring& rootDir, bool elevated) {
+    if (rootDir.empty()) {
+        return;
+    }
+    const DWORD rootAttrs = ::GetFileAttributesW(rootDir.c_str());
+    if (rootAttrs == INVALID_FILE_ATTRIBUTES ||
+        (rootAttrs & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+        (rootAttrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        return;
+    }
+
+    std::vector<std::wstring> subDirs;
+    std::error_code ec;
+    for (std::filesystem::recursive_directory_iterator it(
+             std::filesystem::path(rootDir),
+             std::filesystem::directory_options::skip_permission_denied,
+             ec), end;
+         it != end;
+         it.increment(ec)) {
+        if (ec) {
+            ec.clear();
+            continue;
+        }
+        const std::filesystem::path entryPath = it->path();
+        const DWORD attrs = ::GetFileAttributesW(entryPath.c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES) {
+            continue;
+        }
+        if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+            if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                it.disable_recursion_pending();
+            }
+            continue;
+        }
+        if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            subDirs.push_back(entryPath.wstring());
+        } else {
+            DeleteFileBestEffort(entryPath.wstring(), elevated);
+        }
+    }
+
+    std::sort(subDirs.begin(), subDirs.end(),
+              [](const std::wstring& a, const std::wstring& b) { return a.size() > b.size(); });
+    for (const std::wstring& d : subDirs) {
+        if (!::RemoveDirectoryW(d.c_str()) && elevated) {
+            ::MoveFileExW(d.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+        }
+    }
+    if (!::RemoveDirectoryW(rootDir.c_str()) && elevated) {
+        ::MoveFileExW(rootDir.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+    }
+}
+
+} // namespace
+
+bool AutoUpdateEngine::PerformNativeApplyUpdateSync(const std::wstring& newExePath,
+                                                    const std::wstring& targetExePath,
+                                                    const std::string& newVersion,
+                                                    uint32_t parentPid,
+                                                    std::wstring* outError) {
+    uint64_t payloadSize = 0;
+    if (newExePath.empty() || !VerifyPePayloadFile(newExePath, payloadSize)) {
+        if (outError) {
+            *outError = L"Tệp cập nhật tải về không tồn tại hoặc không hợp lệ.";
+        }
+        return false;
+    }
+
+    if (targetExePath.empty()) {
+        if (outError) {
+            *outError = L"Đường dẫn SoraUtility.exe đích trống.";
+        }
+        return false;
+    }
+
+    const std::filesystem::path targetPathObj(targetExePath);
+    const std::wstring targetLeaf = targetPathObj.filename().wstring();
+    if (::_wcsicmp(targetLeaf.c_str(), L"SoraUtility.exe") != 0) {
+        if (outError) {
+            *outError = L"Từ chối thay thế tệp đích không phải SoraUtility.exe.";
+        }
+        return false;
+    }
+
+    const std::wstring targetDir = targetPathObj.parent_path().wstring();
+    if (targetDir.empty()) {
+        if (outError) {
+            *outError = L"Không xác định được thư mục cài đặt SoraUtility.exe.";
+        }
+        return false;
+    }
+
+    // When invoked as elevated --apply-update helper, wait up to 5s for parent to exit cleanly.
+    if (parentPid != 0U && parentPid != ::GetCurrentProcessId()) {
+        ScopedHandle hParent(::OpenProcess(SYNCHRONIZE, FALSE, parentPid));
+        if (hParent) {
+            ::WaitForSingleObject(hParent.Get(), 5000U);
+        }
+    }
+
+    const bool elevated = IsProcessElevated();
+    const std::string verShort = SanitizeVersionToken(newVersion);
+    const std::wstring verShortW = Utf8ToWide(verShort);
+
+    // Stage the new PE in targetDir before touching the running binary so partial copies never corrupt it.
+    const std::wstring stagedExe = targetExePath + L".new.tmp";
+    ::DeleteFileW(stagedExe.c_str());
+    if (!::CopyFileW(newExePath.c_str(), stagedExe.c_str(), FALSE)) {
+        const DWORD err = ::GetLastError();
+        BackupManager::Instance().LogError("AutoUpdate", "CopyFileW(staged)", err, WideToUtf8(stagedExe));
+        if (outError) {
+            *outError = L"Không thể sao chép bản cập nhật vào thư mục cài đặt (err=" + std::to_wstring(err) + L").";
+        }
+        return false;
+    }
+
+    uint64_t stagedSize = 0;
+    if (!VerifyPePayloadFile(stagedExe, stagedSize)) {
+        ::DeleteFileW(stagedExe.c_str());
+        BackupManager::Instance().LogError("AutoUpdate", "VerifyPePayloadFile(staged)", ERROR_BAD_FORMAT, WideToUtf8(stagedExe));
+        if (outError) {
+            *outError = L"Tệp cập nhật tạm sau khi sao chép bị lỗi hoặc không đầy đủ.";
+        }
+        return false;
+    }
+
+    // Move existing targetExe (works even while running on the same volume) to .bak for instant rollback.
+    std::wstring bakExe = targetExePath + L".bak";
+    bool movedOldToBak = false;
+    if (::GetFileAttributesW(targetExePath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        if (!::DeleteFileW(bakExe.c_str()) &&
+            ::GetFileAttributesW(bakExe.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            bakExe = targetExePath + L"." + std::to_wstring(::GetTickCount64()) + L".bak";
+        }
+
+        DWORD moveBakErr = ERROR_SUCCESS;
+        movedOldToBak = MoveFileWithRetry(
+            targetExePath,
+            bakExe,
+            MOVEFILE_REPLACE_EXISTING,
+            10,
+            moveBakErr);
+        if (!movedOldToBak) {
+            bakExe = targetExePath + L"." + std::to_wstring(::GetTickCount64()) + L".bak";
+            movedOldToBak = MoveFileWithRetry(
+                targetExePath,
+                bakExe,
+                MOVEFILE_REPLACE_EXISTING,
+                3,
+                moveBakErr);
+        }
+        if (!movedOldToBak) {
+            ::DeleteFileW(stagedExe.c_str());
+            BackupManager::Instance().LogError("AutoUpdate", "MoveFileExW(target->bak)", moveBakErr, WideToUtf8(targetExePath));
+            if (outError) {
+                *outError = L"Không thể đổi tên bản SoraUtility.exe hiện tại để sao lưu (err=" + std::to_wstring(moveBakErr) + L").";
+            }
+            return false;
+        }
+    }
+
+    // Atomically swap staged new binary into targetExePath; roll back immediately on failure.
+    DWORD swapErr = ERROR_SUCCESS;
+    if (!MoveFileWithRetry(
+            stagedExe,
+            targetExePath,
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            10,
+            swapErr)) {
+        ::DeleteFileW(stagedExe.c_str());
+        if (movedOldToBak) {
+            DWORD rollbackErr = ERROR_SUCCESS;
+            (void)MoveFileWithRetry(bakExe, targetExePath, MOVEFILE_REPLACE_EXISTING, 5, rollbackErr);
+        }
+        BackupManager::Instance().LogError("AutoUpdate", "MoveFileExW(staged->target)", swapErr, WideToUtf8(targetExePath));
+        if (outError) {
+            *outError = L"Không thể thay thế tệp SoraUtility.exe mới (đã tự động hoàn tác, err=" + std::to_wstring(swapErr) + L").";
+        }
+        return false;
+    }
+
+    // Best-effort cleanup of legacy VOLT.exe when migrating to SoraUtility.exe.
+    const std::wstring legacyVoltExe = targetDir + L"\\VOLT.exe";
+    if (::_wcsicmp(legacyVoltExe.c_str(), targetExePath.c_str()) != 0 &&
+        ::GetFileAttributesW(legacyVoltExe.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        if (!::DeleteFileW(legacyVoltExe.c_str()) && elevated) {
+            ::MoveFileExW(legacyVoltExe.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+        }
+    }
+
+    // Best-effort registry version update via native Win32 API (no reg.exe).
+    UpdateUninstallRegistryEntryBestEffort(targetExePath, verShort);
+
+    // Launch updated GUI app (NO CREATE_NO_WINDOW).
+    std::wstring cmdLine = L"\"" + targetExePath + L"\" --updated-to " + verShortW + L" --cleanup-old";
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!::CreateProcessW(
+            targetExePath.c_str(),
+            cmdLine.data(),
+            nullptr,
+            nullptr,
+            FALSE,
+            0,
+            nullptr,
+            targetDir.c_str(),
+            &si,
+            &pi)) {
+        const DWORD err = ::GetLastError();
+        BackupManager::Instance().LogError("AutoUpdate", "CreateProcessW(newSoraUtility)", err, WideToUtf8(targetExePath));
+        if (outError) {
+            *outError = L"Đã thay thế tệp nhưng không thể khởi chạy lại SoraUtility.exe (err=" + std::to_wstring(err) + L").";
+        }
+        return false;
+    }
+
+    ScopedHandle hProc(pi.hProcess);
+    ScopedHandle hThr(pi.hThread);
+    return true;
+}
+
+void AutoUpdateEngine::CleanupOldUpdateFilesBestEffort() noexcept {
+    try {
+        const bool elevated = IsProcessElevated();
+        const std::wstring curExePath = GetCurrentExePath();
+        if (!curExePath.empty()) {
+            const std::filesystem::path curPathObj(curExePath);
+            const std::wstring curLeaf = curPathObj.filename().wstring();
+            const std::wstring exeDir = curPathObj.parent_path().wstring();
+            if (!exeDir.empty()) {
+                DeleteFileBestEffort(exeDir + L"\\SoraUtility.exe.bak", elevated);
+                DeleteFileBestEffort(exeDir + L"\\SoraUtility.exe.new.tmp", elevated);
+                DeleteFileBestEffort(exeDir + L"\\VOLT.exe.bak", elevated);
+
+                if (::_wcsicmp(curLeaf.c_str(), L"VOLT.exe") != 0) {
+                    DeleteFileBestEffort(exeDir + L"\\VOLT.exe", elevated);
+                }
+
+                // Clean any timestamped fallback backup files (SoraUtility.exe.<tick>.bak).
+                std::error_code ec;
+                for (const auto& entry : std::filesystem::directory_iterator(
+                         std::filesystem::path(exeDir),
+                         std::filesystem::directory_options::skip_permission_denied,
+                         ec)) {
+                    if (ec) {
+                        break;
+                    }
+                    const std::wstring name = entry.path().filename().wstring();
+                    std::wstring lowName;
+                    lowName.reserve(name.size());
+                    for (wchar_t ch : name) {
+                        lowName.push_back((ch >= L'A' && ch <= L'Z') ? static_cast<wchar_t>(ch - L'A' + L'a') : ch);
+                    }
+                    if (lowName.size() > 20U &&
+                        lowName.rfind(L"sorautility.exe.", 0) == 0 &&
+                        lowName.compare(lowName.size() - 4U, 4U, L".bak") == 0) {
+                        DeleteFileBestEffort(entry.path().wstring(), elevated);
+                    }
+                }
+            }
+        }
+
+        CleanupDirectoryRecursiveBestEffort(GetTempUpdateDir(), elevated);
+    } catch (...) {
+    }
 }
 
 bool AutoUpdateEngine::ApplyUpdateAndRestart(const UpdateReleaseInfo& info,
                                              const std::wstring& downloadedPath,
                                              std::wstring* outError) {
+    if (!info.downloadUrl.empty() && !IsAllowedDownloadUrl(info.downloadUrl)) {
+        if (outError) {
+            *outError = L"Nguồn tải bản cập nhật không hợp lệ (bị từ chối bởi chính sách bảo mật).";
+        }
+        return false;
+    }
+
     uint64_t payloadSize = 0;
     if (downloadedPath.empty() || !VerifyPePayloadFile(downloadedPath, payloadSize)) {
         if (outError) {
@@ -3191,7 +3435,8 @@ bool AutoUpdateEngine::ApplyUpdateAndRestart(const UpdateReleaseInfo& info,
 
     // Case 2: Setup package (SoraUtility_Setup.exe) -> invoke silent upgrade directly
     if (info.isSetupPackage) {
-        std::wstring cmdLine = L"\"" + downloadedPath + L"\" --silent-upgrade \"" + exeDir + L"\"";
+        const std::wstring setupParams = L"--silent-upgrade \"" + exeDir + L"\"";
+        std::wstring cmdLine = L"\"" + downloadedPath + L"\" " + setupParams;
         STARTUPINFOW si{};
         si.cb = sizeof(si);
         si.dwFlags = STARTF_USESHOWWINDOW;
@@ -3209,6 +3454,27 @@ bool AutoUpdateEngine::ApplyUpdateAndRestart(const UpdateReleaseInfo& info,
                 &si,
                 &pi)) {
             const DWORD err = ::GetLastError();
+            if (err == ERROR_ELEVATION_REQUIRED) {
+                SHELLEXECUTEINFOW sei{};
+                sei.cbSize = sizeof(sei);
+                sei.fMask = SEE_MASK_NOASYNC;
+                sei.lpVerb = L"runas";
+                sei.lpFile = downloadedPath.c_str();
+                sei.lpParameters = setupParams.c_str();
+                sei.lpDirectory = exeDir.c_str();
+                sei.nShow = SW_HIDE;
+                if (::ShellExecuteExW(&sei)) {
+                    return true;
+                }
+                const DWORD shErr = ::GetLastError();
+                BackupManager::Instance().LogError("AutoUpdate", "ShellExecuteExW(SetupUpgrade)", shErr, WideToUtf8(downloadedPath));
+                if (outError) {
+                    *outError = (shErr == ERROR_CANCELLED)
+                                    ? L"Bạn đã hủy cấp quyền Admin để cài bản cập nhật."
+                                    : (L"Không thể khởi chạy bộ cài nâng cấp SoraUtility_Setup (err=" + std::to_wstring(shErr) + L").");
+                }
+                return false;
+            }
             BackupManager::Instance().LogError("AutoUpdate", "CreateProcessW(SetupUpgrade)", err, WideToUtf8(downloadedPath));
             if (outError) {
                 *outError = L"Không thể khởi chạy bộ cài nâng cấp SoraUtility_Setup (err=" + std::to_wstring(err) + L").";
@@ -3220,55 +3486,38 @@ bool AutoUpdateEngine::ApplyUpdateAndRestart(const UpdateReleaseInfo& info,
         return true;
     }
 
-    // Case 1: Direct VOLT.exe replacement via hidden atomic rollback batch script
-    const std::wstring updateDir = GetTempUpdateDir();
-    std::error_code ec;
-    std::filesystem::create_directories(std::filesystem::path(updateDir), ec);
-    const std::wstring batchPath = updateDir + L"\\volt_apply.cmd";
+    // Case 1: Direct SoraUtility.exe replacement via native Win32 atomic swap (ZERO .cmd / cmd.exe).
+    const std::wstring targetExe =
+        exeDir.empty() ? std::wstring(L"SoraUtility.exe") : (exeDir + L"\\SoraUtility.exe");
+    const std::string verShort = SanitizeVersionToken(info.version);
 
-    const std::string script = BuildApplyBatchScript(
-        curExePath,
-        downloadedPath,
-        updateDir,
-        static_cast<uint32_t>(::GetCurrentProcessId()),
-        info.version);
-
-    std::wstring writeErr;
-    if (!AtomicWriteUtf8File(batchPath, script, &writeErr)) {
-        if (outError) {
-            *outError = L"Không thể tạo kịch bản cập nhật: " + writeErr;
-        }
-        return false;
+    if (IsDirectoryWritable(exeDir) || IsProcessElevated()) {
+        return PerformNativeApplyUpdateSync(downloadedPath, targetExe, verShort, 0U, outError);
     }
 
-    const std::wstring cmdExe = GetSystem32Tool(L"cmd.exe");
-    std::wstring cmdLine = L"\"" + cmdExe + L"\" /c \"" + batchPath + L"\"";
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-    PROCESS_INFORMATION pi{};
-    if (!::CreateProcessW(
-            cmdExe.c_str(),
-            cmdLine.data(),
-            nullptr,
-            nullptr,
-            FALSE,
-            CREATE_NO_WINDOW,
-            nullptr,
-            exeDir.c_str(),
-            &si,
-            &pi)) {
+    // Install dir is not writable and process is unelevated -> relaunch current exe elevated with --apply-update.
+    const std::wstring params =
+        L"--apply-update \"" + downloadedPath + L"\" \"" + targetExe + L"\" \"" +
+        Utf8ToWide(verShort) + L"\" " + std::to_wstring(::GetCurrentProcessId());
+    SHELLEXECUTEINFOW sei{};
+    sei.cbSize = sizeof(sei);
+    sei.fMask = SEE_MASK_NOASYNC;
+    sei.lpVerb = L"runas";
+    sei.lpFile = curExePath.c_str();
+    sei.lpParameters = params.c_str();
+    sei.lpDirectory = exeDir.c_str();
+    sei.nShow = SW_HIDE;
+
+    if (!::ShellExecuteExW(&sei)) {
         const DWORD err = ::GetLastError();
-        BackupManager::Instance().LogError("AutoUpdate", "CreateProcessW(volt_apply.cmd)", err, WideToUtf8(batchPath));
+        BackupManager::Instance().LogError("AutoUpdate", "ShellExecuteExW(runas --apply-update)", err, WideToUtf8(curExePath));
         if (outError) {
-            *outError = L"Không thể khởi chạy tiến trình thay thế cập nhật (err=" + std::to_wstring(err) + L").";
+            *outError = (err == ERROR_CANCELLED)
+                ? L"Người dùng đã hủy cấp quyền Administrator để áp dụng bản cập nhật."
+                : (L"Không thể khởi chạy trình cập nhật với quyền Administrator (err=" + std::to_wstring(err) + L").");
         }
         return false;
     }
-
-    ScopedHandle hProc(pi.hProcess);
-    ScopedHandle hThr(pi.hThread);
     return true;
 }
 
@@ -3416,7 +3665,7 @@ bool AutoUpdateEngine::RunGate5SelfTestSync(const std::string& mockBaseUrl,
             (dlProg.phase == UpdateDownloadPhase::ReadyToRestart) &&
             !dlProg.downloadedFilePath.empty() &&
             VerifyPePayloadFile(dlProg.downloadedFilePath, sz) &&
-            EqualsIgnoreCaseA(ComputeFileSha256Hex(dlProg.downloadedFilePath), tier3Release.sha256);
+            EqualsIgnoreCaseA(AutoUpdateEngine::ComputeFileSha256Hex(dlProg.downloadedFilePath), tier3Release.sha256);
         report += "MockTest2d_GoodDownloadBytes = " + std::to_string(sz) + "\n";
         if (!dlProg.downloadedFilePath.empty()) {
             ::DeleteFileW(dlProg.downloadedFilePath.c_str());
@@ -3444,20 +3693,24 @@ bool AutoUpdateEngine::RunGate5SelfTestSync(const std::string& mockBaseUrl,
     }
     report += std::string("MockTest2d_BadSha256RejectedAndDeleted = ") + (badShaRejectedOk ? "PASS\n" : "FAIL\n");
 
-    const std::string applyScript = BuildApplyBatchScript(
-        L"C:\\Program Files\\VOLT Engine\\VOLT.exe",
-        L"C:\\Temp\\VOLT_Update\\SoraUtility_new.exe",
-        L"C:\\Temp\\VOLT_Update",
-        4321U,
-        "3.3.0");
-    const bool applyScriptOk =
-        (applyScript.find(".bak") != std::string::npos) &&
-        (applyScript.find("SoraUtility.exe") != std::string::npos) &&
-        (applyScript.find("VOLT.exe") != std::string::npos) &&
-        (applyScript.find("SoraUtility.exe\" --updated-to 3.3.0") != std::string::npos) &&
-        (applyScript.find("DisplayVersion") != std::string::npos) &&
-        (applyScript.find("VOLT_Update") != std::string::npos);
-    report += std::string("MockTest2d_ApplyBatchScriptAudit = ") + (applyScriptOk ? "PASS\n" : "FAIL\n");
+    std::wstring guardErr;
+    const bool rejectMissingOk = !PerformNativeApplyUpdateSync(
+        GetTempUpdateDir() + L"\\nonexistent_payload.exe",
+        L"C:\\Program Files\\Sora Utility\\SoraUtility.exe",
+        "3.3.0",
+        0U,
+        &guardErr);
+    const bool rejectBadTargetOk = !PerformNativeApplyUpdateSync(
+        GetCurrentExePath(),
+        GetTempUpdateDir() + L"\\evil_target.exe",
+        "3.3.0",
+        0U,
+        &guardErr);
+    const bool rejectBadUrlOk =
+        !IsAllowedDownloadUrl("http://evil.example/SoraUtility.exe") &&
+        IsAllowedDownloadUrl("https://github.com/baodeptrai8102/voltultility/releases/download/v3.3.5/SoraUtility.exe");
+    const bool applyScriptOk = rejectMissingOk && rejectBadTargetOk && rejectBadUrlOk;
+    report += std::string("MockTest2d_NativeApplyGuardAudit = ") + (applyScriptOk ? "PASS\n" : "FAIL\n");
 
     // Clean up %TEMP%\VOLT_Update\ cleanly
     {
@@ -3578,6 +3831,318 @@ bool AutoUpdateEngine::RunUpdateFixAuditSync(std::wstring& outReport) {
 
     outReport = Utf8ToWide(report);
     return allPassed;
+}
+
+std::string AutoUpdateEngine::ComputeFileSha256Hex(const std::wstring& filePath) {
+    ScopedHandle hFile;
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        hFile.Reset(::CreateFileW(
+            filePath.c_str(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
+            nullptr));
+        if (hFile) {
+            break;
+        }
+        const DWORD err = ::GetLastError();
+        if (err != ERROR_SHARING_VIOLATION &&
+            err != ERROR_LOCK_VIOLATION &&
+            err != ERROR_ACCESS_DENIED) {
+            return {};
+        }
+        if (attempt + 1 < 5) {
+            ::Sleep(100);
+        }
+    }
+    if (!hFile) {
+        return {};
+    }
+
+    ScopedBCryptAlg alg;
+    if (!NtOk(::BCryptOpenAlgorithmProvider(alg.Put(), BCRYPT_SHA256_ALGORITHM, nullptr, 0))) {
+        return {};
+    }
+
+    DWORD hashObjSize = 0;
+    DWORD cbResult = 0;
+    if (!NtOk(::BCryptGetProperty(
+            alg.Get(),
+            BCRYPT_OBJECT_LENGTH,
+            reinterpret_cast<PUCHAR>(&hashObjSize),
+            sizeof(hashObjSize),
+            &cbResult,
+            0)) ||
+        hashObjSize == 0) {
+        return {};
+    }
+
+    std::vector<UCHAR> hashObj(hashObjSize, 0);
+    ScopedBCryptHash hHash;
+    if (!NtOk(::BCryptCreateHash(
+            alg.Get(),
+            hHash.Put(),
+            hashObj.data(),
+            static_cast<ULONG>(hashObj.size()),
+            nullptr,
+            0,
+            0))) {
+        return {};
+    }
+
+    std::vector<UCHAR> chunk(kDownloadBufferBytes, 0);
+    for (;;) {
+        DWORD bytesRead = 0;
+        if (!::ReadFile(hFile.Get(), chunk.data(), static_cast<DWORD>(chunk.size()), &bytesRead, nullptr)) {
+            return {};
+        }
+        if (bytesRead == 0) {
+            break;
+        }
+        if (!NtOk(::BCryptHashData(hHash.Get(), chunk.data(), bytesRead, 0))) {
+            return {};
+        }
+    }
+
+    std::array<UCHAR, 32> digest{};
+    if (!NtOk(::BCryptFinishHash(hHash.Get(), digest.data(), static_cast<ULONG>(digest.size()), 0))) {
+        return {};
+    }
+
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string hex;
+    hex.reserve(64);
+    for (UCHAR b : digest) {
+        hex.push_back(kHex[(b >> 4) & 0x0FU]);
+        hex.push_back(kHex[b & 0x0FU]);
+    }
+    return hex;
+}
+
+FileSafetyEntry AutoUpdateEngine::InspectBinarySafetySync(const std::wstring& filePath,
+                                                          const std::wstring& displayName) {
+    FileSafetyEntry entry{};
+    entry.displayName = displayName;
+    entry.filePath = filePath;
+    entry.signatureStatusText = L"Chưa kiểm tra";
+
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!::GetFileAttributesExW(filePath.c_str(), GetFileExInfoStandard, &fad)) {
+        return entry;
+    }
+    entry.exists = true;
+    ULARGE_INTEGER sz{};
+    sz.LowPart = fad.nFileSizeLow;
+    sz.HighPart = fad.nFileSizeHigh;
+    entry.sizeBytes = static_cast<uint64_t>(sz.QuadPart);
+
+    FILETIME localFt{};
+    SYSTEMTIME st{};
+    if (::FileTimeToLocalFileTime(&fad.ftLastWriteTime, &localFt) &&
+        ::FileTimeToSystemTime(&localFt, &st)) {
+        wchar_t dateBuf[64]{};
+        swprintf_s(dateBuf, L"%02u/%02u/%04u %02u:%02u",
+                   st.wDay, st.wMonth, st.wYear, st.wHour, st.wMinute);
+        entry.modifiedTimeStr = dateBuf;
+    }
+
+    DWORD verHandle = 0;
+    const DWORD verSize = ::GetFileVersionInfoSizeW(filePath.c_str(), &verHandle);
+    if (verSize > 0) {
+        std::vector<BYTE> verBuf(verSize);
+        if (::GetFileVersionInfoW(filePath.c_str(), verHandle, verSize, verBuf.data())) {
+            VS_FIXEDFILEINFO* ffi = nullptr;
+            UINT ffiLen = 0;
+            if (::VerQueryValueW(verBuf.data(), L"\\", reinterpret_cast<void**>(&ffi), &ffiLen) &&
+                ffi && ffiLen >= sizeof(VS_FIXEDFILEINFO)) {
+                wchar_t vBuf[64]{};
+                swprintf_s(vBuf, L"%u.%u.%u.%u",
+                           HIWORD(ffi->dwFileVersionMS), LOWORD(ffi->dwFileVersionMS),
+                           HIWORD(ffi->dwFileVersionLS), LOWORD(ffi->dwFileVersionLS));
+                entry.versionStr = vBuf;
+            }
+        }
+    }
+
+    entry.sha256Hex = ComputeFileSha256Hex(filePath);
+
+    WINTRUST_FILE_INFO fileInfo{};
+    fileInfo.cbStruct = sizeof(fileInfo);
+    fileInfo.pcwszFilePath = filePath.c_str();
+
+    WINTRUST_DATA wtd{};
+    wtd.cbStruct = sizeof(wtd);
+    wtd.dwUIChoice = WTD_UI_NONE;
+    wtd.fdwRevocationChecks = WTD_REVOKE_NONE; // offline-safe, fast
+    wtd.dwUnionChoice = WTD_CHOICE_FILE;
+    wtd.pFile = &fileInfo;
+    wtd.dwStateAction = WTD_STATEACTION_VERIFY;
+    wtd.dwProvFlags = WTD_CACHE_ONLY_URL_RETRIEVAL | WTD_REVOCATION_CHECK_NONE;
+
+    GUID policyGuid = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    const LONG trustRes = ::WinVerifyTrust(nullptr, &policyGuid, &wtd);
+    if (trustRes == ERROR_SUCCESS) {
+        entry.isSigned = true;
+        std::wstring publisher;
+        if (wtd.hWVTStateData) {
+            if (CRYPT_PROVIDER_DATA* pData = ::WTHelperProvDataFromStateData(wtd.hWVTStateData)) {
+                if (CRYPT_PROVIDER_SGNR* pSgnr = ::WTHelperGetProvSignerFromChain(pData, 0, FALSE, 0)) {
+                    if (CRYPT_PROVIDER_CERT* pCert = ::WTHelperGetProvCertFromChain(pSgnr, 0)) {
+                        if (pCert->pCert) {
+                            wchar_t nameBuf[256]{};
+                            if (::CertGetNameStringW(pCert->pCert, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0,
+                                                     nullptr, nameBuf, static_cast<DWORD>(std::size(nameBuf))) > 1) {
+                                publisher = nameBuf;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        entry.signatureStatusText = publisher.empty()
+            ? L"Đã ký số (hợp lệ)"
+            : (L"Đã ký số: " + publisher);
+    } else if (trustRes == TRUST_E_NOSIGNATURE) {
+        entry.isSigned = false;
+        entry.signatureStatusText = L"Chưa ký số";
+    } else {
+        wchar_t errHex[32]{};
+        swprintf_s(errHex, L"0x%08lX", static_cast<unsigned long>(trustRes));
+        entry.isSigned = false;
+        entry.signatureStatusText = std::wstring(L"Chữ ký không hợp lệ (") + errHex + L")";
+    }
+
+    wtd.dwStateAction = WTD_STATEACTION_CLOSE;
+    (void)::WinVerifyTrust(nullptr, &policyGuid, &wtd);
+    return entry;
+}
+
+std::vector<FileSafetyEntry> AutoUpdateEngine::InspectAppBinariesSafetySync() {
+    std::vector<FileSafetyEntry> out;
+    wchar_t selfPathBuf[MAX_PATH]{};
+    const DWORD len = ::GetModuleFileNameW(nullptr, selfPathBuf, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) {
+        return out;
+    }
+    const std::filesystem::path selfPath(selfPathBuf);
+    out.push_back(InspectBinarySafetySync(selfPath.wstring(), L"SoraUtility.exe"));
+
+    const std::filesystem::path dir = selfPath.parent_path();
+    const std::array<std::filesystem::path, 2> setupCandidates = {
+        dir / L"SoraUtility_Setup.exe",
+        dir.parent_path() / L"release" / L"SoraUtility_Setup.exe"
+    };
+    for (const auto& cand : setupCandidates) {
+        std::error_code ec;
+        if (std::filesystem::exists(cand, ec) && !ec) {
+            out.push_back(InspectBinarySafetySync(cand.wstring(), L"SoraUtility_Setup.exe"));
+            break;
+        }
+    }
+    return out;
+}
+
+static std::vector<uint64_t> ParsePlatformVersionComponents(const std::wstring& folderName) {
+    std::vector<uint64_t> parts;
+    uint64_t cur = 0;
+    bool inNum = false;
+    for (wchar_t ch : folderName) {
+        if (ch >= L'0' && ch <= L'9') {
+            const uint64_t digit = static_cast<uint64_t>(ch - L'0');
+            if (cur <= (UINT64_MAX - digit) / 10ULL) {
+                cur = cur * 10ULL + digit;
+            }
+            inNum = true;
+        } else if (inNum) {
+            parts.push_back(cur);
+            cur = 0;
+            inNum = false;
+        }
+    }
+    if (inNum) {
+        parts.push_back(cur);
+    }
+    return parts;
+}
+
+bool AutoUpdateEngine::RunDefenderQuickScanSync(const std::wstring& filePath,
+                                                std::wstring& outSummary,
+                                                const std::atomic<bool>* cancelFlag) {
+    if (filePath.empty()) {
+        outSummary = L"Đường dẫn tệp trống.";
+        return false;
+    }
+    if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
+        outSummary = L"Đã hủy quét.";
+        return false;
+    }
+    std::wstring mpCmd;
+    wchar_t progData[MAX_PATH]{};
+    if (::GetEnvironmentVariableW(L"ProgramData", progData, MAX_PATH) > 0) {
+        const std::filesystem::path platDir =
+            std::filesystem::path(progData) / L"Microsoft" / L"Windows Defender" / L"Platform";
+        std::error_code ec;
+        std::filesystem::path best;
+        std::vector<uint64_t> bestVer;
+        for (const auto& de : std::filesystem::directory_iterator(
+                 platDir, std::filesystem::directory_options::skip_permission_denied, ec)) {
+            if (ec) break;
+            std::error_code itemEc;
+            if (!de.is_directory(itemEc) || itemEc) continue;
+            const std::filesystem::path cand = de.path() / L"MpCmdRun.exe";
+            if (std::filesystem::exists(cand, itemEc) && !itemEc) {
+                const std::vector<uint64_t> ver = ParsePlatformVersionComponents(de.path().filename().wstring());
+                if (best.empty() || ver > bestVer || (ver == bestVer && cand.wstring() > best.wstring())) {
+                    best = cand;
+                    bestVer = ver;
+                }
+            }
+        }
+        if (!best.empty()) {
+            mpCmd = best.wstring();
+        }
+    }
+    if (mpCmd.empty()) {
+        wchar_t progFiles[MAX_PATH]{};
+        if (::GetEnvironmentVariableW(L"ProgramFiles", progFiles, MAX_PATH) > 0) {
+            const std::filesystem::path p = std::filesystem::path(progFiles) / L"Windows Defender" / L"MpCmdRun.exe";
+            std::error_code ec;
+            if (std::filesystem::exists(p, ec) && !ec) {
+                mpCmd = p.wstring();
+            }
+        }
+    }
+    if (mpCmd.empty()) {
+        outSummary = L"Không tìm thấy Windows Defender (MpCmdRun.exe) trên máy.";
+        return false;
+    }
+    if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
+        outSummary = L"Đã hủy quét.";
+        return false;
+    }
+
+    const std::wstring args = L"-Scan -ScanType 3 -File \"" + filePath + L"\"";
+    const CommandResult cr = RunHidden(mpCmd, args, 60000, cancelFlag);
+    if ((cancelFlag && cancelFlag->load(std::memory_order_acquire)) || cr.win32Error == ERROR_CANCELLED) {
+        outSummary = L"Đã hủy quét.";
+        return false;
+    }
+    if (cr.timedOut || !cr.launched) {
+        outSummary = L"Quét Windows Defender bị lỗi hoặc quá thời gian.";
+        return false;
+    }
+    if (cr.exitCode == 0) {
+        outSummary = L"Windows Defender không phát hiện mối đe dọa (exitCode=0).";
+        return true;
+    }
+    if (cr.exitCode == 2) {
+        outSummary = L"Windows Defender phát hiện cảnh báo (exitCode=2) — hãy mở Windows Security kiểm tra.";
+        return false;
+    }
+    outSummary = L"Windows Defender trả mã " + std::to_wstring(cr.exitCode) + L" (có thể bị tắt hoặc thiếu dịch vụ).";
+    return false;
 }
 
 } // namespace volt

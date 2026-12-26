@@ -776,6 +776,7 @@ bool ThermalGuardMonitor::Start(int intensityLevel, StepDownCallback onStepChang
     HANDLE rawStopEvt = stopEvent_;
 
     worker_ = std::thread([this, rawStopEvt, tempWarnC, tempCoolC, perfWarnPct, clockWarnPct, cb = std::move(onStepChange)]() {
+        ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         ScopedPdhQueryOd pdhQuery;
         PDH_HCOUNTER perfCounter = nullptr;
         bool pdhOk = false;
@@ -797,7 +798,7 @@ bool ThermalGuardMonitor::Start(int intensityLevel, StepDownCallback onStepChang
         bool isSteppedDown = false;
 
         for (;;) {
-            const DWORD w = ::WaitForSingleObject(rawStopEvt, 2000U);
+            const DWORD w = ::WaitForSingleObject(rawStopEvt, 4000U);
             if (w == WAIT_OBJECT_0) {
                 break;
             }
@@ -1056,6 +1057,7 @@ bool EtwFpsMonitor::Start() {
     running_.store(true, std::memory_order_release);
 
     worker_ = std::thread([this, hTrace]() {
+        ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         TRACEHANDLE handles[1] = {hTrace};
         (void)::ProcessTrace(handles, 1U, nullptr, nullptr);
         running_.store(false, std::memory_order_release);

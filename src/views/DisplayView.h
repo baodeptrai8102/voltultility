@@ -184,8 +184,14 @@ private:
         D2D1_RECT_F modalKeepBtnRect{};
     };
 
+    struct HzCandidate {
+        uint32_t hz = 60U;
+        bool hwSupported = false;
+    };
+
     const DisplayMonitorInfo* ActiveMonitor() const noexcept;
     const DisplayResolutionGroup* SelectedResGroup() const noexcept;
+    const std::vector<HzCandidate>& GetCachedCandidateHzList(const DisplayResolutionGroup* grp) const;
     std::wstring ActiveDeviceName() const;
     bool HasPendingModeChange() const noexcept;
     bool HasNonDefaultColor() const noexcept;
@@ -263,6 +269,11 @@ private:
     uint32_t selectedH_ = 0;
     uint32_t selectedHz_ = 60;
     DisplayScalingMode selectedScaling_ = DisplayScalingMode::NoScaling;
+    mutable std::vector<HzCandidate> cachedHzCandidates_;
+    mutable int cachedHzMonIdx_ = -1;
+    mutable uint32_t cachedHzW_ = 0;
+    mutable uint32_t cachedHzH_ = 0;
+    mutable bool cachedHzDirty_ = true;
 
     SmoothScrollController resScroll_;
     bool draggingResScrollbar_ = false;

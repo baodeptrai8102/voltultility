@@ -51,19 +51,21 @@ struct TurboOptions {
     bool cpuCoreIsolation      = false; // 13: Phân vùng nhân CPU riêng cho Game (>= 6 luồng)
     bool freezeBgApps          = false; // 14: Đóng băng ứng dụng nền (ALWAYS opt-in)
     bool quietNotifications    = true;  // 15: Tắt thông báo Windows khi bật Overdrive
-    bool eventLowMemPurge      = true;  // 16: Tự xả RAM theo sự kiện thiếu bộ nhớ (cooldown 90s)
+    bool eventLowMemPurge      = false; // 16: Tự xả RAM theo sự kiện thiếu bộ nhớ (opt-in, cooldown 180s)
     bool thermalGuard          = true;  // 17: Giám sát & bảo vệ nhiệt độ chủ động
     bool gameQosDscp           = true;  // 18: Ưu tiên gói tin Game QoS DSCP 46
     bool etwFpsMonitor         = false; // 19: Đo FPS & Frametime ETW (chỉ chạy khi game foreground)
     bool batteryUnplugGuard    = true;  // 20: Tự hạ mức điện năng khi rút sạc laptop
+    bool tempSecurityRelief    = false; // 21: Tạm giảm tải bảo mật trong phiên (ALWAYS opt-in)
 
     TurboProfile profile = TurboProfile::WorkStudy;
-    std::array<TurboIntensity, 20> intensities = {
+    std::array<TurboIntensity, 21> intensities = {
         TurboIntensity::Light, TurboIntensity::Light, TurboIntensity::Light, TurboIntensity::Light,
         TurboIntensity::Light, TurboIntensity::Light, TurboIntensity::Light, TurboIntensity::Light,
         TurboIntensity::Light, TurboIntensity::Light, TurboIntensity::Light, TurboIntensity::Light,
         TurboIntensity::Light, TurboIntensity::Light, TurboIntensity::Light, TurboIntensity::Light,
         TurboIntensity::Light, TurboIntensity::Light, TurboIntensity::Light, TurboIntensity::Light,
+        TurboIntensity::Light,
     };
     std::vector<std::wstring> freezeTargetExes;
 
@@ -74,6 +76,7 @@ struct TurboOptions {
         o.profile = targetProfile;
         o.freezeBgApps = false;      // ALWAYS opt-in across every preset!
         o.ultraLightMode = false;    // ALWAYS opt-in across every preset!
+        o.tempSecurityRelief = false;// ALWAYS opt-in across every preset!
         o.cacheAndTempFlush = false; // Never sweep %TEMP% synchronously on preset activate!
         o.etwFpsMonitor = false;     // Opt-in; only starts when game/emu is foreground!
         o.intensities.fill(TurboIntensity::Light);
@@ -90,7 +93,7 @@ struct TurboOptions {
             o.dynamicGamePriority = true;
             o.cpuCoreIsolation = false;
             o.quietNotifications = true;
-            o.eventLowMemPurge = true;
+            o.eventLowMemPurge = false;
             o.thermalGuard = true;
             o.gameQosDscp = true;
             o.batteryUnplugGuard = true;
@@ -116,7 +119,7 @@ struct TurboOptions {
             o.dynamicGamePriority = false;
             o.cpuCoreIsolation = false;
             o.quietNotifications = true;
-            o.eventLowMemPurge = true;
+            o.eventLowMemPurge = false;
             o.thermalGuard = true;
             o.gameQosDscp = true;
             o.batteryUnplugGuard = true;
@@ -134,7 +137,7 @@ struct TurboOptions {
             o.dynamicGamePriority = false;
             o.cpuCoreIsolation = false;
             o.quietNotifications = true;
-            o.eventLowMemPurge = true;
+            o.eventLowMemPurge = false;
             o.thermalGuard = true;
             o.gameQosDscp = false;
             o.batteryUnplugGuard = true;
@@ -166,6 +169,7 @@ struct TurboOptions {
             case 17: return gameQosDscp;
             case 18: return etwFpsMonitor;
             case 19: return batteryUnplugGuard;
+            case 20: return tempSecurityRelief;
             default: return false;
         }
     }
@@ -192,13 +196,14 @@ struct TurboOptions {
             case 17: gameQosDscp = on; break;
             case 18: etwFpsMonitor = on; break;
             case 19: batteryUnplugGuard = on; break;
+            case 20: tempSecurityRelief = on; break;
             default: break;
         }
     }
 
     int EnabledCount() const noexcept {
         int total = 0;
-        for (int i = 0; i < 20; ++i) {
+        for (int i = 0; i < 21; ++i) {
             if (GetModuleEnabled(i)) ++total;
         }
         return total;
@@ -341,6 +346,8 @@ public:
 
     bool IsActive() const noexcept;
     bool IsUltraLightActive() const noexcept;
+    void RequestCancelActivate() noexcept { cancelActivate_.store(true, std::memory_order_release); }
+    void ClearCancelActivate() noexcept { cancelActivate_.store(false, std::memory_order_release); }
 
 private:
     struct ModifiedProcessState {
@@ -369,6 +376,8 @@ private:
     void StopLowMemGuard() noexcept;
 
     mutable std::mutex mutex_;
+    mutable std::mutex opMutex_; // Serializes Activate/Deactivate without blocking UI/callback readers of mutex_
+    std::atomic<bool> cancelActivate_{false};
     std::mutex lowMemMutex_;
     HANDLE lowMemStopEvent_ = nullptr;
     HANDLE lowMemNotifyHandle_ = nullptr;
@@ -379,6 +388,10 @@ private:
     std::atomic<bool> ultraLightActive_{false};
     std::atomic<int> lastProcessesReduced_{0};
     bool timerResActive_ = false;
+    bool timerRes1msActive_ = false;
+    bool win7DwmDisabledByUs_ = false;
+    bool hasOrigGameDvr_ = false;
+    bool hasOrigAppCapture_ = false;
     bool explorerPaused_ = false;
     bool powerPlanChanged_ = false;
     GUID prevPowerScheme_{};
@@ -431,6 +444,10 @@ private:
     std::wstring origGamesSchedCatVal_;
     std::vector<std::wstring> pausedServices_;
     std::vector<std::wstring> pausedMaintenanceTasks_;
+    bool hasOrigSmartScreenWeb_ = false;
+    bool origSmartScreenWebExisted_ = false;
+    uint32_t origSmartScreenWebVal_ = 1;
+    std::vector<std::wstring> pausedSecurityServices_;
     std::vector<ModifiedProcessState> modifiedProcesses_;
     DynamicPriorityEngine dynamicPriorityEngine_;
 

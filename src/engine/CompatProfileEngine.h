@@ -43,6 +43,7 @@ struct CompatProfile {
     bool isIntelCpu = false;
     bool isAmdCpu = false;
     bool isHybridCpu = false;
+    uint32_t logicalThreads = 0;
     std::unordered_set<std::string> supportedPowerGuids; // lowercase canonical GUID strings
 
     // GPU topology (DXGI, excluding software/WARP adapters)

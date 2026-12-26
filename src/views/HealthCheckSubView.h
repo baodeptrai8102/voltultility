@@ -199,7 +199,7 @@ private:
     IDWriteTextFormat* fmtSmallBold_ = nullptr;
 
     // Cached device-dependent brushes
-    ID2D1HwndRenderTarget* cachedRt_ = nullptr;
+    ID2D1RenderTarget* cachedRt_ = nullptr;
     ID2D1LinearGradientBrush* brPrimaryBtn_ = nullptr;
     ID2D1LinearGradientBrush* brPrimaryBtnHover_ = nullptr;
 };

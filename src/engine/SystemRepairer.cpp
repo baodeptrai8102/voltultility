@@ -9,20 +9,26 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <iphlpapi.h>
+#include <netfw.h>
+#include <objbase.h>
+#include <oleauto.h>
 #include <shlobj.h>
 #include <tlhelp32.h>
 #include <winsvc.h>
+#include <wrl/client.h>
 
 #include "engine/SystemRepairer.h"
 
 #include "core/BackupManager.h"
 #include "core/CommandRunner.h"
 #include "core/Win32Guards.h"
+#include "core/WinCompat.h"
 #include "engine/ToolRunner.h"
 
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdio>
 #include <cwchar>
 #include <string>
 #include <string_view>
@@ -1660,6 +1666,12 @@ RepairResult RunRepairWinSxS(const RepairItemDef& item) {
     res.id = item.id;
     res.title = item.title;
 
+    if (compat::GetWindowsVersionQuick().build < 9200u) {
+        res.success = false;
+        res.detail = L"DISM dọn WinSxS chỉ hỗ trợ từ Windows 8 / 10 / 11 trở lên.";
+        return res;
+    }
+
     const std::wstring dism = GetSystem32Tool(L"DISM.exe");
     const CommandResult r = RunHidden(dism, L"/Online /Cleanup-Image /StartComponentCleanup", 180000);
 
@@ -1693,6 +1705,12 @@ RepairResult RunRepairMsStore(const RepairItemDef& item) {
     RepairResult res{};
     res.id = item.id;
     res.title = item.title;
+
+    if (compat::GetWindowsVersionQuick().build < 9200u) {
+        res.success = false;
+        res.detail = L"Windows 7 không có Microsoft Store để sửa chữa.";
+        return res;
+    }
 
     const std::wstring wsreset = GetSystem32Tool(L"wsreset.exe");
     const CommandResult rWs = RunHidden(wsreset, L"", 15000);
@@ -1757,13 +1775,48 @@ RepairResult RunRepairFirewall(const RepairItemDef& item) {
     EnsureServiceStartType(item.id, L"mpssvc", SERVICE_AUTO_START, true, errMps, false);
     const SvcOpStatus mpsStart = StartServiceSync(item.id, L"mpssvc", 10000, errMps);
 
-    const std::wstring netsh = GetSystem32Tool(L"netsh.exe");
-    const CommandResult rFw = RunHidden(netsh, L"advfirewall reset", 20000);
-    const bool fwResetOk = rFw.launched && !rFw.timedOut && rFw.exitCode == 0;
+    struct LocalComInit {
+        HRESULT hr = E_FAIL;
+        LocalComInit() noexcept {
+            hr = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        }
+        ~LocalComInit() noexcept {
+            if (SUCCEEDED(hr)) {
+                ::CoUninitialize();
+            }
+        }
+        bool Ready() const noexcept {
+            return SUCCEEDED(hr) || hr == RPC_E_CHANGED_MODE;
+        }
+    } comScope;
+
+    HRESULT fwHr = comScope.Ready() ? E_FAIL : comScope.hr;
+    if (comScope.Ready()) {
+        Microsoft::WRL::ComPtr<INetFwPolicy2> fwPolicy;
+        fwHr = ::CoCreateInstance(
+            CLSID_NetFwPolicy2,
+            nullptr,
+            CLSCTX_INPROC_SERVER,
+            IID_INetFwPolicy2,
+            reinterpret_cast<void**>(fwPolicy.GetAddressOf()));
+        if (SUCCEEDED(fwHr)) {
+            if (fwPolicy) {
+                fwHr = fwPolicy->RestoreLocalFirewallDefaults();
+            } else {
+                fwHr = E_POINTER;
+            }
+        }
+    }
+    const bool fwResetOk = SUCCEEDED(fwHr);
     if (!fwResetOk) {
+        char hrMsg[96]{};
+        std::snprintf(
+            hrMsg, sizeof(hrMsg),
+            "INetFwPolicy2::RestoreLocalFirewallDefaults failed (hr=0x%08lX)",
+            static_cast<unsigned long>(fwHr));
         BackupManager::Instance().LogError(
-            item.id, "netsh advfirewall reset", rFw.launched ? rFw.exitCode : rFw.win32Error,
-            DescribeCmdFailure("netsh advfirewall reset", rFw));
+            item.id, "INetFwPolicy2::RestoreLocalFirewallDefaults",
+            static_cast<DWORD>(fwHr), hrMsg);
     }
 
     // Re-verify BFE and mpssvc are running after reset (start again if reset stopped either).
@@ -1778,7 +1831,14 @@ RepairResult RunRepairFirewall(const RepairItemDef& item) {
 
     if (!fwResetOk || !bfeRunning || !mpsRunning || bfeStart == SvcOpStatus::NotFound || mpsStart == SvcOpStatus::NotFound) {
         res.success = false;
-        res.detail = L"Khôi phục tường lửa Windows Defender Firewall chưa hoàn tất (kiểm tra config/errors.log).";
+        if (!fwResetOk) {
+            wchar_t hrHex[24]{};
+            swprintf_s(hrHex, L"0x%08lX", static_cast<unsigned long>(fwHr));
+            res.detail = std::wstring(L"Khôi phục tường lửa Windows Defender Firewall thất bại (HRESULT ") +
+                         hrHex + L", kiểm tra config/errors.log).";
+        } else {
+            res.detail = L"Khôi phục tường lửa Windows Defender Firewall chưa hoàn tất (kiểm tra config/errors.log).";
+        }
         return res;
     }
 

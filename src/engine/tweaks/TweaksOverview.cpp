@@ -920,6 +920,8 @@ std::vector<TweakDef> BuildOverviewTweaks() {
         {
             MakeSvcHostRamSplitAuto(),
         });
+    list.back().minOsBuild = 15063u;
+    list.back().lowSpecRecommended = true;
 
     // 46. ov_svc_diag_wer
     AddTweak(list,
@@ -1448,6 +1450,142 @@ std::vector<TweakDef> BuildOverviewTweaks() {
             MakeRegDword(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\CDPSvc", L"Start", 3, 2, false),
             MakeRegDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Windows\\System", L"EnableCdp", 0, 1, false),
         });
+
+    // 90. ov_apps_start_web_exp_off (Disable Start Experiences / WebExperience background content delivery)
+    AddTweak(list,
+        "ov_apps_start_web_exp_off",
+        L"Tắt nội dung đề xuất Start Experiences chạy ngầm",
+        L"Ngăn Windows tự tải gợi ý nội dung, thẻ tiện ích và ứng dụng tài trợ trong Start Menu để giảm tiến trình nền.",
+        TweakSubGroup::Apps, TweakRisk::Safe, false, false, IconType::Apps,
+        {
+            MakeRegDword(HKEY_CURRENT_USER, kCdmKey, L"ContentDeliveryAllowed", 0, 1, true),
+            MakeRegDword(HKEY_CURRENT_USER, kCdmKey, L"PreInstalledAppsEverEnabled", 0, 1, true),
+            MakeRegDword(HKEY_CURRENT_USER, kCdmKey, L"SubscribedContent-338388Enabled", 0, 1, false),
+            MakeRegDword(HKEY_CURRENT_USER, kCdmKey, L"SubscribedContent-353694Enabled", 0, 1, false),
+        });
+
+    // 91. ov_apps_meetnow_chat_off (Disable MeetNow & Teams Chat taskbar background host)
+    AddTweak(list,
+        "ov_apps_meetnow_chat_off",
+        L"Tắt MeetNow và biểu tượng Chat chạy nền",
+        L"Gỡ tiến trình nền họp trực tuyến MeetNow và Teams Chat trên thanh tác vụ khi không sử dụng.",
+        TweakSubGroup::Apps, TweakRisk::Safe, false, false, IconType::BellOff,
+        {
+            MakeRegDword(HKEY_CURRENT_USER, kExplorerAdvKey, L"TaskbarMn", 0, 1, false),
+            MakeRegDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer", L"HideSCAMeetNow", 1, 0, false),
+        });
+
+    // 92. ov_apps_phonelink_bg_off (Opt-in: disable Phone Link / Cross-Device background sync)
+    AddTweak(list,
+        "ov_apps_phonelink_bg_off",
+        L"Tắt tiến trình nền Liên kết điện thoại (Phone Link)",
+        L"Ngăn Windows chạy nền dịch vụ đồng bộ điện thoại và thiết bị chéo (chỉ bật nếu không dùng Phone Link).",
+        TweakSubGroup::Apps, TweakRisk::Caution, false, true, IconType::Globe,
+        {
+            MakeRegDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Windows\\System", L"EnableMmx", 0, 1, false),
+            MakeRegDword(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Mobility", L"OptedIn", 0, 1, false),
+        });
+
+    // Legacy Windows 7 / 8 / 8.1 optimizations (auto-gated by minOsBuild/maxOsBuild in TweakEngine & CompatProfile)
+    auto addLegacy = [&](const char* id, const wchar_t* title, const wchar_t* desc,
+                         TweakSubGroup sg, TweakRisk risk, bool reboot, bool optIn,
+                         uint32_t minB, uint32_t maxB, IconType ico, std::vector<TweakAction> acts) {
+        AddTweak(list, id, title, desc, sg, risk, reboot, optIn, ico, std::move(acts));
+        list.back().minOsBuild = minB;
+        list.back().maxOsBuild = maxB;
+        list.back().lowSpecRecommended = !optIn;
+    };
+
+    addLegacy("ov_legacy_aero_lite",
+        L"Giao diện nhẹ Aero Lite (Win 7/8)",
+        L"Tắt mờ kính Aero, Peek và cache ảnh thu nhỏ taskbar nặng giúp máy GPU yếu mượt hơn, giữ ClearType rõ nét.",
+        TweakSubGroup::Core, TweakRisk::Safe, false, false, 0u, 9600u, IconType::Layers,
+        {
+            MakeRegDword(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\DWM", L"ColorizationOpaqueBlend", 1, 0, false),
+            MakeRegDword(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\DWM", L"EnableAeroPeek", 0, 1, true),
+            MakeRegDword(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\DWM", L"AlwaysHibernateThumbnails", 0, 1, false),
+        });
+
+    addLegacy("ov_win7_sidebar_off",
+        L"Tắt Windows Sidebar & Gadgets (Win 7)",
+        L"Vô hiệu hóa thanh tiện ích Sidebar.exe cũ để giải phóng RAM và giảm tiến trình nền trên Windows 7.",
+        TweakSubGroup::Apps, TweakRisk::Safe, false, false, 0u, 7601u, IconType::Layout,
+        {
+            MakeRegDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\Windows\\Sidebar", L"TurnOffSidebar", 1, 0, false),
+        });
+
+    addLegacy("ov_win7_media_center_off",
+        L"Tắt dịch vụ Windows Media Center nền (Win 7)",
+        L"Dừng lịch thu phát và tiến trình nền ehRecvr/ehSched của Media Center khi không sử dụng.",
+        TweakSubGroup::Services, TweakRisk::Safe, false, false, 0u, 7601u, IconType::Apps,
+        {
+            MakeService(L"ehRecvr", SERVICE_DISABLED, SERVICE_DEMAND_START, true),
+            MakeService(L"ehSched", SERVICE_DISABLED, SERVICE_DEMAND_START, true),
+        });
+
+    addLegacy("ov_win8_charms_hints_off",
+        L"Tắt gợi ý góc màn hình & Charms (Win 8/8.1)",
+        L"Giảm pop-up và kiểm tra cạnh màn hình liên tục khi rê chuột chơi game trên Windows 8/8.1.",
+        TweakSubGroup::Core, TweakRisk::Safe, false, false, 9200u, 9600u, IconType::Mouse,
+        {
+            MakeRegDword(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\ImmersiveShell\\EdgeUI", L"DisableCharmsHint", 1, 0, false),
+            MakeRegDword(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\ImmersiveShell\\EdgeUI", L"DisableTLCorner", 1, 0, false),
+            MakeRegDword(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\ImmersiveShell\\EdgeUI", L"DisableTRCorner", 1, 0, false),
+        });
+
+    addLegacy("ov_win8_tiles_anim_off",
+        L"Tắt cập nhật Live Tiles nền (Win 8/8.1)",
+        L"Ngăn các ô Live Tiles trên màn hình Start tự tải dữ liệu liên tục tốn RAM và băng thông.",
+        TweakSubGroup::Apps, TweakRisk::Safe, false, false, 9200u, 9600u, IconType::BellOff,
+        {
+            MakeRegDword(HKEY_CURRENT_USER, L"Software\\Policies\\Microsoft\\Windows\\CurrentVersion\\PushNotifications", L"NoTileApplicationNotification", 1, 0, false),
+        });
+
+    addLegacy("ov_win8_skydrive_off",
+        L"Tắt đồng bộ SkyDrive/OneDrive nền (Win 8/8.1)",
+        L"Chặn tiến trình đồng bộ đám mây mặc định trên Windows 8/8.1 (chỉ bật nếu không dùng SkyDrive).",
+        TweakSubGroup::Apps, TweakRisk::Caution, false, true, 9200u, 9600u, IconType::Globe,
+        {
+            MakeRegDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Windows\\Skydrive", L"DisableFileSync", 1, 0, false),
+        });
+
+    addLegacy("ov_legacy_homegroup_off",
+        L"Tắt dịch vụ HomeGroup chia sẻ cũ (Win 7/8)",
+        L"Tắt HomeGroupListener và HomeGroupProvider dư thừa giúp giảm dịch vụ nền và RAM trên Windows 7/8.",
+        TweakSubGroup::Services, TweakRisk::Safe, false, false, 0u, 16299u, IconType::Globe,
+        {
+            MakeService(L"HomeGroupListener", SERVICE_DISABLED, SERVICE_DEMAND_START, true),
+            MakeService(L"HomeGroupProvider", SERVICE_DISABLED, SERVICE_DEMAND_START, true),
+        });
+
+    addLegacy("ov_legacy_ceip_off",
+        L"Tắt chương trình đo đạc CEIP (Win 7/8)",
+        L"Vô hiệu hóa gửi báo cáo trải nghiệm người dùng nền về máy chủ trên Windows 7/8/8.1.",
+        TweakSubGroup::Privacy, TweakRisk::Safe, false, false, 0u, 9600u, IconType::EyeOff,
+        {
+            MakeRegDword(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\SQMClient\\Windows", L"CEIPEnable", 0, 1, false),
+        });
+
+    addLegacy("ov_legacy_action_center_msgs",
+        L"Ẩn thông báo bảo trì Action Center cũ (Win 7/8)",
+        L"Giảm biểu tượng và cảnh báo nhắc nhở bảo trì không cần thiết ở khay hệ thống Windows 7/8.",
+        TweakSubGroup::Core, TweakRisk::Safe, false, false, 0u, 9600u, IconType::BellOff,
+        {
+            MakeRegDword(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer", L"HideSCAHealth", 1, 0, false),
+        });
+
+    // Security Opt-In Overview tweaks (default OFF, NEVER auto-enabled!)
+    AddTweak(list,
+        "ov_sec_zone_check_off",
+        L"Tắt cảnh báo mở tệp tải về từ Internet",
+        L"Tắt gắn cờ kiểm duyệt tệp tải về và hộp thoại hỏi trước khi mở bộ cài. Cảnh báo: tăng rủi ro mở nhầm tệp lạ/mã độc.",
+        TweakSubGroup::Core, TweakRisk::Advanced, false, true, IconType::Shield,
+        {
+            MakeRegDword(HKEY_CURRENT_USER, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\Attachments", L"SaveZoneInformation", 1, 2, false),
+            MakeRegDword(HKEY_CURRENT_USER, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\Attachments", L"ScanWithAntiVirus", 1, 3, false),
+        });
+    list.back().minOsBuild = 7601u;
+    list.back().expertOnly = true;
 
     ApplyWave53ClassificationToList(list);
     return list;
