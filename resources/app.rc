@@ -26,7 +26,7 @@ BEGIN
         BLOCK "040904b0"
         BEGIN
             VALUE "CompanyName", "Sora Utility\0"
-            VALUE "FileDescription", "Sora Utility v3.3.5 — Windows Performance & Hybrid VSS\0"
+            VALUE "FileDescription", "Sora Utility v3.3.6 — Windows Performance & Hybrid VSS\0"
             VALUE "FileVersion", VOLT_VERSION_FULL_RC_STR
             VALUE "InternalName", "SoraUtility\0"
             VALUE "LegalCopyright", "Copyright (C) 2026 Sora Utility\0"

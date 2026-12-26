@@ -27,7 +27,7 @@ BEGIN
         BLOCK "040904b0"
         BEGIN
             VALUE "CompanyName", "Sora Utility\0"
-            VALUE "FileDescription", "Sora Utility v3.3.5 Setup — Native C++20 Installer\0"
+            VALUE "FileDescription", "Sora Utility v3.3.6 Setup — Native C++20 Installer\0"
             VALUE "FileVersion", VOLT_VERSION_FULL_RC_STR
             VALUE "InternalName", "SoraUtility_Setup\0"
             VALUE "LegalCopyright", "Copyright (C) 2026 Sora Utility\0"
